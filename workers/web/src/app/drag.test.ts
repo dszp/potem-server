@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { announce, dropIndex, dropRelation, dropZone, sidebarDrop, startsDrag } from "./drag.ts";
+import { announce, dropIndex, dropRelation, dropZone, pointerFraction, sidebarDrop, startsDrag } from "./drag.ts";
 import { sidebarDragModel } from "./views/Sidebar.tsx";
 import { draggableTasks } from "./views/TaskList.tsx";
 
@@ -324,5 +324,26 @@ describe("sidebarDragModel with a grouped default list", () => {
     expect(layout.groups.get("G")).toEqual(["HOME", "A"]);
     expect([...(layout.fixed ?? [])]).toEqual(["HOME"]);
     expect(refs.get("HOME")).toEqual({ kind: "default", id: "HOME", groupId: "G" });
+  });
+});
+
+describe("sidebarDrop below a group whose only list is the dragged one", () => {
+  const layout = { top: ["G", "L"], groups: new Map<string, string[]>([["G", ["A"]]]) };
+  it("goes below the group, at the top level: with A out, its lists don't show", () => {
+    // The page says G shows lists (it is open and holds A); the drop leaves A out.
+    expect(sidebarDrop(layout, { kind: "list", id: "A", groupId: "G" }, { kind: "group", id: "G", groupId: null }, 0.9, () => true)).toEqual({
+      kind: "list", sid: "A", groupId: null, index: 1, shown: ["G", "L"], relation: "below",
+    });
+  });
+});
+
+describe("pointerFraction", () => {
+  it("is the pointer's height within the row, or null without a pointer or a row", () => {
+    const rect = { top: 100, height: 40 };
+    expect(pointerFraction({ x: 0, y: 110 }, rect)).toBe(0.25);
+    expect(pointerFraction({ x: 0, y: 150 }, rect)).toBe(1.25);
+    expect(pointerFraction(null, rect)).toBeNull();
+    expect(pointerFraction({ x: 0, y: 110 }, undefined)).toBeNull();
+    expect(pointerFraction({ x: 0, y: 110 }, { top: 100, height: 0 })).toBeNull();
   });
 });

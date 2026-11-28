@@ -8,7 +8,6 @@ import {
   pointerWithin,
   useDroppable,
 } from "@dnd-kit/core";
-import { getEventCoordinates } from "@dnd-kit/utilities";
 import { SortableContext } from "@dnd-kit/sortable";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SmartList } from "../../sync/feed.ts";
@@ -21,6 +20,7 @@ import {
   type SidebarPlacement,
   announcements,
   screenReaderInstructions,
+  pointerFraction,
   sidebarDrop,
   swallowClickAfterDrop,
   useDragSensors,
@@ -248,15 +248,18 @@ export function Sidebar({
   // The placement the last move computed: the drop and the announcements use
   // it, since they don't see the pointer.
   const last = useRef<{ active: string; over: string; p: SidebarPlacement | null } | null>(null);
-  const showsLists = (id: string) => !closed.has(id) && (drag.layout.groups.get(id)?.length ?? 0) > 0;
+  const showsLists = (id: string) => !closed.has(id);
+  // Where the pointer is on the row it is over, as the collision check last
+  // saw it: from dnd-kit's pointer and row rects, which agree while the list
+  // autoscrolls (the event's delta counts the scroll too, so a pointer worked
+  // out from it drifts by a row or more).
+  const pointerOn = useRef<{ id: string; fraction: number | null } | null>(null);
   const placement = (e: DragMoveEvent): SidebarPlacement | null => {
     const { active, over } = e;
     if (over === null) return null;
     const a = drag.refs.get(String(active.id)), o = drag.refs.get(String(over.id));
     if (a === undefined || o === undefined) return null;
-    // The pointer's height within the row; none for a keyboard drag.
-    const start = getEventCoordinates(e.activatorEvent);
-    const fraction = start === null || over.rect.height === 0 ? null : (start.y + e.delta.y - over.rect.top) / over.rect.height;
+    const fraction = pointerOn.current?.id === String(over.id) ? pointerOn.current.fraction : null;
     return sidebarDrop(drag.layout, a, o, fraction, showsLists);
   };
   const track = (e: DragMoveEvent) => {
@@ -276,7 +279,11 @@ export function Sidebar({
     const group = drag.refs.get(String(args.active.id))?.kind === "group";
     const a = group ? { ...args, droppableContainers: args.droppableContainers.filter((c) => drag.refs.get(String(c.id))?.groupId === null) } : args;
     const under = pointerWithin(a);
-    return under.length > 0 ? under : closestCenter(a);
+    const hits = under.length > 0 ? under : closestCenter(a);
+    const id = hits[0]?.id;
+    pointerOn.current =
+      id === undefined ? null : { id: String(id), fraction: pointerFraction(args.pointerCoordinates, args.droppableRects.get(id)) };
+    return hits;
   };
   const endDrag = () => {
     swallowClickAfterDrop();
@@ -436,7 +443,10 @@ export function Sidebar({
           sensors={sensors}
           collisionDetection={collision}
           accessibility={a11y}
-          onDragStart={({ active }) => setDragging(String(active.id))}
+          onDragStart={({ active }) => {
+            pointerOn.current = null;
+            setDragging(String(active.id));
+          }}
           // Rows can change size and place while the list scrolls.
           measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
           onDragMove={track}

@@ -76,12 +76,29 @@ export function dropZone(over: SideRef, fraction: number | null, into: boolean):
   return fraction < 0.5 ? "above" : "below";
 }
 
+/**
+ * The pointer's height within a row, 0 at its top and 1 at its bottom (a
+ * pointer outside the row gives a value outside 0–1), or null without a
+ * pointer (a keyboard drag) or a measured row. Both in viewport coordinates,
+ * as dnd-kit's collision detection gets them: the drag event's delta also
+ * counts scrolling, so a pointer worked out from it drifts once the list
+ * autoscrolls.
+ */
+export function pointerFraction(
+  pointer: { x: number; y: number } | null,
+  row: { top: number; height: number } | undefined,
+): number | null {
+  if (pointer === null || row === undefined || row.height === 0) return null;
+  return (pointer.y - row.top) / row.height;
+}
+
 const without = (ids: readonly string[], id: string) => ids.filter((x) => x !== id);
 
 /**
  * Where a drop of `active` on `over` puts it, as Edits.placeList or
  * placeGroup take it. `fraction` is as for dropZone; `showsLists` says whether
- * a group's lists are shown under its row (open and not empty).
+ * a group is open (its lists show under its row unless the dragged list is
+ * its only one).
  *
  * - On the default list: just below it, never above.
  * - A list on a group's row: above the group, into it at the top (below any
@@ -154,7 +171,9 @@ function place(layout: SidebarLayout, active: SideRef, over: SideRef, zone: Zone
       : list(over.groupId, near(without(members(over.groupId), active.id), over.id, "below"), "below");
   }
   if (over.kind === "group") {
-    if (zone === null || zone === "into" || (zone === "below" && showsLists(over.id))) return list(over.id, groupTop(over.id), "into");
+    // Below a group whose lists show is its top; the dragged list doesn't count as one.
+    const listsShow = showsLists(over.id) && without(members(over.id), active.id).length > 0;
+    if (zone === null || zone === "into" || (zone === "below" && listsShow)) return list(over.id, groupTop(over.id), "into");
     return list(null, near(top, over.id, zone), zone);
   }
   const ids = over.groupId === null ? layout.top : members(over.groupId);
