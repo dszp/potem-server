@@ -45,6 +45,7 @@ import {
 } from "./sql";
 import { applyMigrations, seedAppSettings } from "./migrations";
 import {
+  bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
   type FeedResult, type FeedThemeImage, type ImageStyle, type SmartList, type SmartListTheme,
 } from "./change-feed";
@@ -1851,6 +1852,39 @@ export class IndexCore implements TokenProvider {
         day,
       )
       .toArray() as unknown as TaskRow[];
+    return { rows };
+  }
+
+  // The set myday.reorder positions against: the day's My Day (as
+  // queryMyDayForDate) plus, when `day` is today, the open tasks due that day.
+  // To Do shows those in My Day under "Show tasks due today in My Day" and
+  // stores a drag of one as CommittedOrder alone, without committing it. A
+  // task postponed to `day` (removed from My Day for it) stays out either way.
+  // Same sort as queryMyDayForDate.
+  queryMyDayReorderSet(day: string, timeZone: string, includeDue: boolean): { rows: TaskRow[] } {
+    if (!includeDue) return this.queryMyDayForDate(day);
+    // due_at is an instant; bareDate reads it as To Do does. The SQL window is
+    // a superset (a day either side covers every UTC offset); JS decides.
+    const dayMs = Date.parse(`${day}T00:00:00Z`);
+    const rows = (
+      this.#sql
+        .exec(
+          `SELECT * FROM tasks
+           WHERE (postponed_day IS NULL OR postponed_day <> ?)
+             AND (committed_day = ?
+                  OR (LOWER(status) <> 'completed' AND due_at >= ? AND due_at < ?))
+           ORDER BY committed_order IS NULL,
+                    committed_order DESC,
+                    order_datetime IS NULL,
+                    order_datetime DESC,
+                    task_id DESC`,
+          day,
+          day,
+          dayMs - 86_400_000,
+          dayMs + 2 * 86_400_000,
+        )
+        .toArray() as unknown as TaskRow[]
+    ).filter((r) => r.committed_day === day || bareDate(r.due_at, timeZone) === day);
     return { rows };
   }
 

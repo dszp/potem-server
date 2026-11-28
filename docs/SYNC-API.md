@@ -781,7 +781,7 @@ ascending, so every client shows one order.
 
 | List | Holds | Order | A task created here gets |
 |---|---|---|---|
-| `my_day` | `my_day.committed_day == today`, any status. With the client's "show tasks due today in My Day" preference (default off), also open tasks with `due == today` | `my_day.committed_order` desc, then `order` desc | `myday.add` after the create |
+| `my_day` | `my_day.committed_day == today`, any status. With the client's "show tasks due today in My Day" preference (default off), also open tasks with `due == today` and `postponed_day != today` | `my_day.committed_order` desc, then `order` desc | `myday.add` after the create |
 | `important` | open, `importance == "high"` | `order` desc, then `created_at` desc | `importance: "high"` |
 | `planned` | open, `due` not null (a reminder alone does not count) | `due` asc, then `order` desc | `due: today` |
 | `all` | open | `order` desc, then `created_at` desc | nothing extra |
@@ -889,7 +889,7 @@ Content-Type: application/json
 | `task.reorder` | `position` | Substrate `OrderDateTime`, via `reorder.ts` |
 | `myday.add` | optional `position` | Substrate `CommittedDay`, then `CommittedOrder` when `position` isn't `top` |
 | `myday.remove` | — | Substrate `CommittedDay` |
-| `myday.reorder` | `position` | Substrate `CommittedOrder`, via `my-day-order.ts` |
+| `myday.reorder` | `position` | Substrate `CommittedOrder`, via `my-day-order.ts`. The task and the `position` neighbour must be in today's My Day: committed to today, or open and due today (the "show tasks due today" clause in section 4.10's `my_day` row), and not postponed to today. A due-today task gets only `committed_order` and keeps `committed_day: null`. Otherwise the mutation is rejected with `task_not_on_my_day` or `reference_not_on_my_day` |
 | `step.create` | `task_id`, `title`, `checked` | Graph `POST checklistItems` |
 | `step.update` | any subset of: `title`, `checked` | Graph `PATCH` with only those fields |
 | `step.delete` | — | Graph `DELETE` |
