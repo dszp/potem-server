@@ -207,6 +207,7 @@ const NOTICE_ACTIONS: Partial<Record<Op, string>> = {
   "step.create": "add the step",
   "step.update": "save the step",
   "step.delete": "delete the step",
+  "attachment.delete": "delete the file",
 };
 
 /**
@@ -235,7 +236,7 @@ const FIELD_NAMES: Record<string, string> = {
  */
 export function noticeText(op: Op, error: string, fields: readonly string[] = []): string {
   const action = NOTICE_ACTIONS[op] ?? "save";
-  const subject = op.startsWith("step.") ? "step" : "task";
+  const subject = op.startsWith("step.") ? "step" : op.startsWith("attachment.") ? "file" : "task";
   if (error === "superseded") {
     const names = op.startsWith("task.") ? fields.map((f) => FIELD_NAMES[f] ?? f) : [`the ${subject}`];
     const what = names.length > 0 ? names.join(" and ") : `the ${subject}`;
@@ -263,6 +264,20 @@ export function editStatusText(unsent: boolean, online: boolean): string | null 
   if (!unsent) return null;
   return online ? "Saving…" : "Offline — changes will be sent when you reconnect.";
 }
+
+// SYNC-API 5.6's refusals the owner can act on. The rest (sid_in_use, a
+// bad_request, a Graph refusal) have nothing for them to change, so they get
+// the generic line.
+const UPLOAD_FAILURES: Record<string, string> = {
+  too_large: "Files can be at most 25 MB.",
+  list_excluded: "This list doesn't sync.",
+  ambiguous_create: "The server couldn't tell which copy was yours. Check the task.",
+  unknown_task: "The task was deleted.",
+};
+
+/** Why an upload failed, for "Couldn't upload: …". */
+export const uploadFailureText = (error: string | undefined): string =>
+  (error !== undefined && Object.hasOwn(UPLOAD_FAILURES, error) ? UPLOAD_FAILURES[error] : undefined) ?? "Try again later.";
 
 /** The signed-out screen's line for edits sign-out dropped; null when none were. */
 export function unsavedEditsText(count: number | null): string | null {

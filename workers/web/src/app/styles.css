@@ -460,6 +460,18 @@ button { font: inherit; color: inherit; }
 .detail-line.file a { flex: 1; color: var(--text); text-decoration: none; font-weight: 500; }
 .detail-line.file a:hover { text-decoration: underline; }
 .file-size { color: var(--text-2); font-size: 13px; }
+/* The upload rows sit in their own live region (a div), so the separator
+   rule above doesn't reach them or the "Add file" line after them. */
+.detail-line + .uploads > .detail-line:first-child,
+.uploads > .detail-line + .detail-line,
+.uploads:has(> .detail-line) + .detail-line,
+.detail-line + .uploads:empty + .detail-line { border-top: 1px solid var(--separator); }
+.detail-line.upload { color: var(--text-2); }
+.upload-name { font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+.upload-state { flex: 1; }
+.detail-line.upload.failed .upload-state { color: var(--overdue); }
+/* A drag carrying files is over the pane: it takes the drop. */
+.detail-pane.dropping { outline: 2px dashed var(--accent-default); outline-offset: -6px; }
 .note { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 14px; min-height: 64px; }
 .detail-footer {
   display: flex;

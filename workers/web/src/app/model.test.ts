@@ -17,6 +17,7 @@ import {
   titleEdit,
   msUntilNextDay,
   noticeText,
+  uploadFailureText,
   editStatusText,
   reminderFromInput,
   reminderInputValue,
@@ -565,7 +566,23 @@ describe("editStatusText", () => {
   });
 });
 
+describe("uploadFailureText", () => {
+  it("says each upload failure in plain words", () => {
+    expect(uploadFailureText("too_large")).toBe("Files can be at most 25 MB.");
+    expect(uploadFailureText("list_excluded")).toBe("This list doesn't sync.");
+    expect(uploadFailureText("ambiguous_create")).toBe("The server couldn't tell which copy was yours. Check the task.");
+    expect(uploadFailureText("unknown_task")).toBe("The task was deleted.");
+    expect(uploadFailureText("sid_in_use")).toBe("Try again later.");
+    expect(uploadFailureText("http_404")).toBe("Try again later.");
+  });
+});
+
 describe("noticeText", () => {
+  it("names a file for a refused attachment.delete", () => {
+    expect(noticeText("attachment.delete", "deleted")).toBe("Couldn't delete the file: it was deleted elsewhere.");
+    expect(noticeText("attachment.delete", "list_excluded")).toBe("Couldn't delete the file: that list doesn't sync.");
+  });
+
   it("names the action and the reason for each rejected error", () => {
     expect(noticeText("task.update", "deleted")).toBe("Couldn't save: the task was deleted elsewhere.");
     expect(noticeText("step.update", "deleted")).toBe("Couldn't save the step: it was deleted elsewhere.");

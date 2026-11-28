@@ -40,6 +40,8 @@ export interface Edits {
   /** A blank title does nothing. */
   renameStep(stepSid: string, title: string): void;
   removeStep(stepSid: string): void;
+  /** Deletes a file from its task (§5.2: the attachment's sid alone; the server knows its task). */
+  removeAttachment(sid: string): void;
 
   /**
    * Creates a list; returns its sid, or null for a blank name. In a group (and
@@ -213,6 +215,8 @@ export function createEdits(
     },
 
     removeStep: (stepSid) => send({ op: "step.delete", sid: stepSid }),
+
+    removeAttachment: (sid) => send({ op: "attachment.delete", sid }),
 
     createList(name, groupId = null) {
       const n = name.trim();

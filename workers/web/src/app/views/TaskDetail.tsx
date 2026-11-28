@@ -1,6 +1,6 @@
 import { DndContext, type DragEndEvent, closestCenter } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { type DragEvent, type ReactNode, type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { MirrorStore, MirrorTask } from "../../sync/store.ts";
 import { caretFromClick, focusAt } from "../caret.ts";
 import { announcements, dropIndex, dropRelation, screenReaderInstructions, swallowClickAfterDrop, useDragSensors } from "../drag.ts";
@@ -24,7 +24,9 @@ import {
   sidebarTree,
   sizeLabel,
   splitListName,
+  uploadFailureText,
 } from "../model.ts";
+import type { Upload, Uploader } from "../uploads.ts";
 import { useStoreKey } from "../use-store.ts";
 import { AddTask } from "./AddTask.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
@@ -51,8 +53,7 @@ import { CompleteButton, StarButton } from "./TaskRow.tsx";
  * One task: title and steps, My Day, reminder, due date, repeat, links and
  * files, the note, and the list and creation date. With `edits` the title,
  * steps, My Day, reminder, due date, a text note and the list can be changed
- * and the task deleted; repeat, links and files stay read-only (milestone
- * 3b), as does an HTML note (a flagged email's formatting would be lost if it
+ * and the task deleted; repeat and links stay read-only, as does an HTML note (a flagged email's formatting would be lost if it
  * were sent back as text). Without `edits` (a task that isn't in the store)
  * everything is read-only. The note and every title are untrusted and render
  * as text; only http:, https: and mailto: URLs become links. `task` shows a
@@ -61,7 +62,10 @@ import { CompleteButton, StarButton } from "./TaskRow.tsx";
  * a file calls `onOpenAttachment` instead of navigating, so the session can
  * be checked before the download starts; the link still works without
  * script. `onDeleted` runs after the task is deleted here, to close the pane.
- * With `edits` and `stepOrder` the steps reorder by dragging.
+ * With `edits` and `stepOrder` the steps reorder by dragging. With `edits`
+ * each file can be deleted; with `uploads` too, files can be added ("Add
+ * file", or dropped on the pane) and the task's uploads are listed under its
+ * files until they arrive or, failed, are dismissed.
  */
 export function TaskDetail({
   store,
@@ -74,6 +78,7 @@ export function TaskDetail({
   onDeleted,
   myDay,
   stepOrder = false,
+  uploads,
   task,
   placeholder,
 }: {
@@ -89,12 +94,21 @@ export function TaskDetail({
   myDay: boolean;
   /** Whether steps can be reordered (canReorderSteps). */
   stepOrder?: boolean;
+  /** The uploader, when the server takes uploads (canUploadAttachments); used only with `edits`. */
+  uploads?: Uploader;
   task?: MirrorTask;
   placeholder?: ReactNode;
 }) {
   useStoreKey(store, { task: id });
   const listsV = useStoreKey(store, "lists");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmFile, setConfirmFile] = useState<{ id: string; name: string } | null>(null);
+  const [dropping, setDropping] = useState(false);
+  // Files refused in the page (over 25 MiB): they never reach the uploader,
+  // so their rows are kept here, per task, until dismissed.
+  const [refused, setRefused] = useState<readonly { key: number; taskId: string; name: string }[]>([]);
+  const refusedKey = useRef(0);
+  const allUploads = useSyncExternalStore(uploads?.subscribe ?? noSubscribe, uploads?.pending ?? noUploads);
   // After a step is deleted, focus goes to the next step (else the previous),
   // or the add-step box: the deleted step's button is gone, and focus would
   // otherwise fall to the page.
@@ -141,9 +155,40 @@ export function TaskDetail({
   const listName = list ? splitListName(list.name ?? "Untitled list") : null;
   const listAccent = accentOf(list?.theme.color);
   const created = createdLabel(t.created_at, today, timeZone);
+  const uploader = edits ? uploads : undefined;
+  const addFiles = (files: Iterable<File>) => {
+    if (!uploader) return;
+    for (const f of files) {
+      const r = uploader.add(t.id, f);
+      if ("refused" in r && r.refused === "too_large") {
+        setRefused((prev) => [...prev, { key: ++refusedKey.current, taskId: t.id, name: f.name }]);
+      }
+    }
+  };
+  // Only a drag carrying files is taken; text or a link dragged over the
+  // pane is left to the browser.
+  const dropProps = uploader
+    ? {
+        onDragOver: (e: DragEvent) => {
+          if (!carriesFiles(e)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          setDropping(true);
+        },
+        onDragLeave: (e: DragEvent) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+        },
+        onDrop: (e: DragEvent) => {
+          if (!carriesFiles(e)) return;
+          e.preventDefault();
+          setDropping(false);
+          addFiles(Array.from(e.dataTransfer.files));
+        },
+      }
+    : {};
 
   return (
-    <aside className="detail-pane" aria-label="Task">
+    <aside className={`detail-pane${dropping ? " dropping" : ""}`} aria-label="Task" {...dropProps}>
       {header}
       <div className="detail-scroll">
         <section className="card">
@@ -257,47 +302,17 @@ export function TaskDetail({
           </p>
         </section>
 
-        {(t.links.length > 0 || t.attachments.length > 0) && (
-          <section className="card">
-            {t.links.map((l) => {
-              const href = safeHref(l.url);
-              const text = l.title ?? l.app ?? l.url ?? "Link";
-              return (
-                <p key={l.id} className="detail-line">
-                  <LinkIcon />{" "}
-                  {href !== null ? (
-                    <a href={href} target="_blank" rel="noopener noreferrer">
-                      {text}
-                    </a>
-                  ) : (
-                    <span>{text}</span>
-                  )}
-                </p>
-              );
-            })}
-            {t.attachments.map((a) => {
-              const name = a.name ?? "File";
-              const size = sizeLabel(a.size);
-              const href = attachmentHref(a.id);
-              return (
-                <p key={a.id} className="detail-line file">
-                  <FileIcon />{" "}
-                  <a
-                    href={href}
-                    download={name}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onOpenAttachment(href, name);
-                    }}
-                  >
-                    {name}
-                  </a>
-                  {size !== null && <span className="file-size">{size}</span>}
-                </p>
-              );
-            })}
-          </section>
-        )}
+        <FilesCard
+          links={t.links}
+          attachments={t.attachments}
+          uploads={allUploads.filter((u) => u.taskId === t.id)}
+          refused={refused.filter((r) => r.taskId === t.id)}
+          onOpen={onOpenAttachment}
+          onDelete={edits && ((a) => setConfirmFile(a))}
+          onAdd={uploader && addFiles}
+          onDismissUpload={(sid) => uploads?.dismiss(sid)}
+          onDismissRefused={(key) => setRefused((prev) => prev.filter((r) => r.key !== key))}
+        />
 
         {noteEditable ? (
           <NoteEditor key={t.id} text={note} onSave={(text) => edits!.setNotes(t.id, text)} />
@@ -356,6 +371,17 @@ export function TaskDetail({
           </button>
         )}
       </footer>
+      {edits && confirmFile && (
+        <ConfirmDialog
+          message={`Delete “${confirmFile.name}”?`}
+          confirmLabel="Delete"
+          onCancel={() => setConfirmFile(null)}
+          onConfirm={() => {
+            setConfirmFile(null);
+            edits.removeAttachment(confirmFile.id);
+          }}
+        />
+      )}
       {edits && confirmDelete && (
         <ConfirmDialog
           message={`Delete "${t.title}"?`}
@@ -369,6 +395,133 @@ export function TaskDetail({
         />
       )}
     </aside>
+  );
+}
+
+const noSubscribe = () => () => {};
+const NO_UPLOADS: readonly Upload[] = [];
+const noUploads = () => NO_UPLOADS;
+
+const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
+
+/**
+ * The links and files card: each link, each file (a click downloads it;
+ * with `onDelete` a Delete button asks first), then the task's uploads and
+ * the files refused for size, then "Add file" with `onAdd`. Hidden when it
+ * would be empty.
+ */
+function FilesCard({
+  links,
+  attachments,
+  uploads,
+  refused,
+  onOpen,
+  onDelete,
+  onAdd,
+  onDismissUpload,
+  onDismissRefused,
+}: {
+  links: MirrorTask["links"];
+  attachments: MirrorTask["attachments"];
+  uploads: readonly Upload[];
+  refused: readonly { key: number; name: string }[];
+  onOpen: (href: string, name: string) => void;
+  onDelete?: (a: { id: string; name: string }) => void;
+  onAdd?: (files: Iterable<File>) => void;
+  onDismissUpload: (sid: string) => void;
+  onDismissRefused: (key: number) => void;
+}) {
+  const picker = useRef<HTMLInputElement>(null);
+  if (links.length + attachments.length + uploads.length + refused.length === 0 && !onAdd) return null;
+  return (
+    <section className="card">
+      {links.map((l) => {
+        const href = safeHref(l.url);
+        const text = l.title ?? l.app ?? l.url ?? "Link";
+        return (
+          <p key={l.id} className="detail-line">
+            <LinkIcon />{" "}
+            {href !== null ? (
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                {text}
+              </a>
+            ) : (
+              <span>{text}</span>
+            )}
+          </p>
+        );
+      })}
+      {attachments.map((a) => {
+        const name = a.name ?? "File";
+        const size = sizeLabel(a.size);
+        const href = attachmentHref(a.id);
+        return (
+          <p key={a.id} className="detail-line file">
+            <FileIcon />{" "}
+            <a
+              href={href}
+              download={name}
+              onClick={(e) => {
+                e.preventDefault();
+                onOpen(href, name);
+              }}
+            >
+              {name}
+            </a>
+            {size !== null && <span className="file-size">{size}</span>}
+            {onDelete && (
+              <button type="button" className="icon-button" aria-label={`Delete file: ${name}`} onClick={() => onDelete({ id: a.id, name })}>
+                <TrashIcon />
+              </button>
+            )}
+          </p>
+        );
+      })}
+      {/* A live region, so a screen reader hears an upload fail. */}
+      <div className="uploads" aria-live="polite">
+        {uploads.map((u) => (
+          <p key={u.sid} className={`detail-line file upload${u.state === "failed" ? " failed" : ""}`}>
+            <FileIcon /> <span className="upload-name">{u.name}</span>
+            <span className="upload-state">
+              — {u.state === "failed" ? `Couldn't upload: ${uploadFailureText(u.error)}` : "Uploading…"}
+            </span>
+            {u.state === "failed" && (
+              <button type="button" className="text-button" onClick={() => onDismissUpload(u.sid)}>
+                Dismiss
+              </button>
+            )}
+          </p>
+        ))}
+        {refused.map((r) => (
+          <p key={r.key} className="detail-line file upload failed">
+            <FileIcon /> <span className="upload-name">{r.name}</span>
+            <span className="upload-state">— Couldn't upload: {uploadFailureText("too_large")}</span>
+            <button type="button" className="text-button" onClick={() => onDismissRefused(r.key)}>
+              Dismiss
+            </button>
+          </p>
+        ))}
+      </div>
+      {onAdd && (
+        <>
+          <button type="button" className="detail-line detail-button" onClick={() => picker.current?.click()}>
+            <FileIcon /> Add file
+          </button>
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const files = Array.from(e.currentTarget.files ?? []);
+              // Cleared, so choosing the same file again fires change again.
+              e.currentTarget.value = "";
+              onAdd(files);
+            }}
+          />
+        </>
+      )}
+    </section>
   );
 }
 

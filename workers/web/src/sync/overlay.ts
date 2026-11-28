@@ -26,19 +26,24 @@ export interface OverlayContext extends PendingContext {
   stepKeys?: (m: Mutation) => ReadonlyMap<string, string> | undefined;
 }
 
-// The task and step ops the overlay shows. List and group ops are shown by
-// overlay-lists.ts; the link, attachment, theme image and settings ops are
-// left to the server's answer.
+// The task, step and attachment-delete ops the overlay shows. List and group
+// ops are shown by overlay-lists.ts; the link, theme image and settings ops
+// are left to the server's answer. An upload isn't a mutation (SYNC-API 5.6):
+// the page lists it beside the task's files (app/uploads.ts).
 const TASK_OPS = new Set([
   "task.create", "task.update", "task.delete", "task.move", "task.reorder", "myday.add", "myday.remove", "myday.reorder",
 ]);
 const STEP_OPS = new Set(["step.create", "step.update", "step.delete", "step.reorder"]);
 
-/** The task a mutation edits, when the overlay shows that op; else undefined. */
-export function mutationTask(m: Mutation, stepParent: (stepSid: string) => string | undefined): string | undefined {
+/**
+ * The task a mutation edits, when the overlay shows that op; else undefined.
+ * `childParent` finds the task holding a step or attachment sid (sids are
+ * unique across kinds, so one index serves both).
+ */
+export function mutationTask(m: Mutation, childParent: (sid: string) => string | undefined): string | undefined {
   if (TASK_OPS.has(m.op)) return m.sid;
   if (m.op === "step.create") return str(m.fields?.["task_id"]);
-  if (STEP_OPS.has(m.op)) return stepParent(m.sid);
+  if (STEP_OPS.has(m.op) || m.op === "attachment.delete") return childParent(m.sid);
   return undefined;
 }
 
@@ -145,6 +150,10 @@ export function applyOptimistic(
   ctx: OverlayContext,
 ): MirrorTask | null | undefined {
   if (STEP_OPS.has(m.op)) return base === undefined ? undefined : withStep(base, m, ctx);
+  if (m.op === "attachment.delete") {
+    if (base === undefined || !base.attachments.some((a) => a.id === m.sid)) return undefined;
+    return { ...base, attachments: base.attachments.filter((a) => a.id !== m.sid) };
+  }
   if (!TASK_OPS.has(m.op)) return undefined;
   if (base === undefined) return m.op === "task.create" ? newTask(m, ctx) : undefined;
   if (base.id !== m.sid) return undefined;

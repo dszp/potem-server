@@ -59,6 +59,12 @@ const MAX_FAILED_ANSWERS = 5;
 const MAX_FAILING_MS = 5 * 60_000;
 const PULL_RETRY_START_MS = 2000;
 
+/** The wait before retry number `failures` (from 1) of a send: 1 s, 2 s, 4 s … capped at 30 s. */
+export const retryDelayMs = (failures: number): number => Math.min(BACKOFF_START_MS * 2 ** (failures - 1), BACKOFF_CAP_MS);
+/** The wait before retry number `failures` (from 1) of a failed pull: 2 s, 4 s … capped at 30 s. */
+export const pullRetryDelayMs = (failures: number): number =>
+  Math.min(PULL_RETRY_START_MS * 2 ** (failures - 1), BACKOFF_CAP_MS);
+
 // UTF-8 length of a string. The engine's ES2022 lib has no TextEncoder.
 function utf8Bytes(s: string): number {
   let n = 0;
@@ -179,7 +185,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
   const backOff = () => {
     if (queue.length === 0) return;
     failures += 1;
-    later(Math.min(BACKOFF_START_MS * 2 ** (failures - 1), BACKOFF_CAP_MS), true);
+    later(retryDelayMs(failures), true);
   };
 
   // Removes mutations that are still queued and reports the rejected ones.
@@ -211,7 +217,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
             pullTimer = null;
             void retryPull();
           },
-          Math.min(PULL_RETRY_START_MS * 2 ** (pullFailures - 1), BACKOFF_CAP_MS),
+          pullRetryDelayMs(pullFailures),
         );
       }
       return;

@@ -3,7 +3,7 @@ import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError, createBffFetch } from "./api.ts";
 import { createSessionClient } from "./session.ts";
-import { changesFetchPage, createLoader, myDayOn, todayIn, watchFocus, watchVisiblePoll } from "./loader.ts";
+import { canUploadAttachments, changesFetchPage, createLoader, myDayOn, todayIn, watchFocus, watchVisiblePoll } from "./loader.ts";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -205,6 +205,15 @@ describe("createLoader", () => {
     paths.length = 0;
     await Promise.all([loader.reload(), loader.reload()]);
     expect(paths).toHaveLength(1);
+  });
+});
+
+describe("canUploadAttachments", () => {
+  it("is on only when capabilities.attachment_upload is true", () => {
+    expect(canUploadAttachments({ timezone: "UTC", capabilities: { attachment_upload: true } })).toBe(true);
+    expect(canUploadAttachments({ timezone: "UTC", capabilities: { attachment_upload: "yes" } })).toBe(false);
+    expect(canUploadAttachments({ timezone: "UTC", capabilities: {} })).toBe(false);
+    expect(canUploadAttachments(null)).toBe(false);
   });
 });
 

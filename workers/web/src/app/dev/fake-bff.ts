@@ -24,6 +24,12 @@
 // { id: sid, name, size, content_type } to the task's attachments and appends
 // the task to the feed. A repeat of a sid answers duplicate, as the server's
 // does (docs/SYNC-API.md section 5.6). The bytes are counted and dropped.
+// Each upload is logged ("[fake-bff] upload: <sid> …"). The mutation
+// attachment.delete removes the file from its task.
+//
+// POST /bff/dev/fail-next-upload?status=503 (X-Potem: 1) makes the next
+// upload answer that status once, after reading its body, so a check can
+// watch the page retry with the same sid. Dev only, like everything here.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
@@ -178,7 +184,7 @@ const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 const UPLOAD_SID = /^[0-9A-Za-z-]{1,64}$/;
 const FAKE_OPS = [
   "task.create", "task.update", "task.delete", "task.move", "task.reorder", "myday.add", "myday.remove", "myday.reorder",
-  "step.create", "step.update", "step.delete", "step.reorder",
+  "step.create", "step.update", "step.delete", "step.reorder", "attachment.delete",
 ];
 const TASK_FIELDS = ["title", "body", "status", "completed_at", "importance", "due", "start", "reminder", "categories", "recurrence"];
 
@@ -190,13 +196,15 @@ const TASK_FIELDS = ["title", "body", "status", "completed_at", "importance", "d
  * neighbours (SYNC-API 5.2): a task among its list's tasks, a My Day task
  * among today's committed My Day tasks, which is the only kind it accepts
  * (the server's task_not_on_my_day and reference_not_on_my_day). The list
- * and group ops go to applySidebarMutation; the others the web client doesn't
- * send yet (links, attachments) are rejected.
+ * and group ops go to applySidebarMutation; attachment.delete takes the file
+ * off the task holding it; the others the web client doesn't send yet
+ * (links) are rejected.
  */
 function applyMutation(
   m: Mutation,
   find: (sid: string) => TaskChange | undefined,
   findStep: (sid: string) => TaskChange | undefined,
+  findAttachment: (sid: string) => TaskChange | undefined,
   all: () => TaskChange[],
   today: string,
   now: string,
@@ -224,6 +232,11 @@ function applyMutation(
         ...(pick(TASK_FIELDS) as Partial<FeedTask>),
       }),
     };
+  }
+  if (m.op === "attachment.delete") {
+    const owner = findAttachment(sid);
+    if (!owner) return "not_found";
+    return { sid: owner.id, data: { ...owner.data, attachments: owner.data.attachments.filter((a) => a.id !== sid), modified_at: now } };
   }
   if (m.op.startsWith("step.")) {
     const owner = m.op === "step.create" ? find(typeof f.task_id === "string" ? f.task_id : "") : findStep(sid);
@@ -458,6 +471,8 @@ export function fakeBff(): Plugin {
     const isTask = (c: FeedChange): c is TaskChange => c.kind === "task" && !c.deleted;
     const find = (sid: string) => everything.find((c): c is TaskChange => isTask(c) && c.id === sid);
     const findStep = (sid: string) => everything.find((c): c is TaskChange => isTask(c) && c.data.steps.some((s) => s.id === sid));
+    const findAttachment = (sid: string) =>
+      everything.find((c): c is TaskChange => isTask(c) && c.data.attachments.some((a) => a.id === sid));
     const results: Result[] = [];
     const all = () => everything.filter(isTask);
     const ops = Array.isArray(batch.mutations) ? batch.mutations : [];
@@ -481,7 +496,7 @@ export function fakeBff(): Plugin {
         results.push({ id: m.id, status: "applied", sid: m.sid as string });
         continue;
       }
-      const out = applyMutation(m, find, findStep, all, today, new Date().toISOString());
+      const out = applyMutation(m, find, findStep, findAttachment, all, today, new Date().toISOString());
       if (typeof out === "string") {
         results.push({ id: m.id, status: "rejected", error: out });
         continue;
@@ -531,6 +546,8 @@ export function fakeBff(): Plugin {
 
   /** Upload sids already applied, so a repeat answers duplicate. */
   const uploaded = new Set<string>();
+  /** The status the next upload answers instead of being applied (fail-next-upload). */
+  let failNextUpload: number | null = null;
 
   async function postUpload(req: IncomingMessage, res: ServerResponse, params: URLSearchParams): Promise<void> {
     // The BFF's checks, in its order. Origin isn't checked: the dev server's origin varies.
@@ -553,7 +570,12 @@ export function fakeBff(): Plugin {
 
     const changes = feed();
     const cursor = String(changes.length);
-    console.log(`[fake-bff] upload: ${sid.slice(0, 8)} to ${taskId.slice(0, 8)}, ${size} bytes`);
+    console.log(`[fake-bff] upload: ${sid} to ${taskId.slice(0, 8)}, ${size} bytes${failNextUpload !== null ? `, answered ${failNextUpload}` : ""}`);
+    if (failNextUpload !== null) {
+      const status = failNextUpload;
+      failNextUpload = null;
+      return send(res, status, { error: "fake_failure", retry: true });
+    }
     if (uploaded.has(sid)) return send(res, 200, { status: "duplicate", sid, cursor });
     const everything = cached!.everything;
     const at = everything.findIndex((c) => c.kind === "task" && !c.deleted && c.id === taskId);
@@ -620,6 +642,13 @@ export function fakeBff(): Plugin {
       case "POST /bff/api/sync/mutations":
         postMutations(req, res).catch(next);
         return;
+      case "POST /bff/dev/fail-next-upload": {
+        if (req.headers["x-potem"] !== "1") return send(res, 403, { error: "forbidden" });
+        const status = Number(url.searchParams.get("status") ?? "503");
+        if (!Number.isInteger(status) || status < 400 || status > 599) return send(res, 400, { error: "bad_request" });
+        failNextUpload = status;
+        return send(res, 204);
+      }
       case "POST /bff/api/attachments":
         postUpload(req, res, url.searchParams).catch(next);
         return;

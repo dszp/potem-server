@@ -307,6 +307,12 @@ describe("step edits", () => {
     edits.removeStep("s1");
     expect(sent).toEqual([{ op: "step.delete", sid: "s1" }]);
   });
+
+  it("removeAttachment sends attachment.delete with only the file's sid", () => {
+    const { edits, sent } = setup();
+    edits.removeAttachment("f1");
+    expect(sent).toEqual([{ op: "attachment.delete", sid: "f1" }]);
+  });
 });
 
 // Later keys sit nearer the top.

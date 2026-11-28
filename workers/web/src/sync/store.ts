@@ -45,8 +45,8 @@ export class MirrorStore {
   // The overlaid task for each sid whose edits change it; null when an edit
   // deletes it. A sid not here shows its base.
   #view = new Map<string, MirrorTask | null>();
-  // Step sid -> task sid over the base tasks, built when a step edit needs it.
-  #stepIndex: Map<string, string> | null = null;
+  // Step and attachment sid -> task sid over the base tasks, built when an edit needs it.
+  #childIndex: Map<string, string> | null = null;
   // The lists and groups with their pending ops; null when none is pending.
   #listView: ListView | null = null;
 
@@ -69,7 +69,7 @@ export class MirrorStore {
       switch (c.kind) {
         case "task":
           if (c.deleted ? this.#tasks.delete(c.id) : (this.#tasks.set(c.id, { id: c.id, ...c.data }), true)) {
-            this.#baseArr = this.#taskArr = this.#stepIndex = null;
+            this.#baseArr = this.#taskArr = this.#childIndex = null;
             taskSids.add(c.id);
             dirty.add("tasks").add(MirrorStore.#k({ task: c.id }));
           }
@@ -145,7 +145,7 @@ export class MirrorStore {
     this.#groups.clear();
     this.#view.clear();
     this.#edits = new Map();
-    this.#baseArr = this.#taskArr = this.#listArr = this.#groupArr = this.#stepIndex = null;
+    this.#baseArr = this.#taskArr = this.#listArr = this.#groupArr = this.#childIndex = null;
     for (const k of this.#refreshLists()) dirty.add(k);
     for (const k of this.#refresh(new Set(), true)) dirty.add(k);
     this.#notify(dirty);
@@ -270,12 +270,17 @@ export class MirrorStore {
     return dirty;
   }
 
-  #stepParent(stepSid: string): string | undefined {
-    if (this.#stepIndex === null) {
-      this.#stepIndex = new Map();
-      for (const t of this.#tasks.values()) for (const s of t.steps) this.#stepIndex.set(s.id, t.id);
+  // The task holding a step or attachment: step edits and attachment.delete
+  // name only their own sid.
+  #childParent(sid: string): string | undefined {
+    if (this.#childIndex === null) {
+      this.#childIndex = new Map();
+      for (const t of this.#tasks.values()) {
+        for (const s of t.steps) this.#childIndex.set(s.id, t.id);
+        for (const a of t.attachments) this.#childIndex.set(a.id, t.id);
+      }
     }
-    return this.#stepIndex.get(stepSid);
+    return this.#childIndex.get(sid);
   }
 
   #inReferenceList(t: MirrorTask): boolean {
@@ -291,10 +296,10 @@ export class MirrorStore {
     const ctx = this.#ctx;
     if (ctx === null) return dirty;
     const old = this.#edits;
-    const next = groupByTask(this.#pending, (s) => this.#stepParent(s));
+    const next = groupByTask(this.#pending, (s) => this.#childParent(s));
     this.#edits = next;
     const overlayCtx = standIns(
-      { pending: this.#pending, tasks: this.#tasks, stepParent: (s) => this.#stepParent(s), inReferenceList: (t) => this.#inReferenceList(t) },
+      { pending: this.#pending, tasks: this.#tasks, stepParent: (s) => this.#childParent(s), inReferenceList: (t) => this.#inReferenceList(t) },
       ctx,
     );
 

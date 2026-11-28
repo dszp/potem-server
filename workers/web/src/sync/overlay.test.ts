@@ -177,6 +177,15 @@ describe("pending edits in the store", () => {
     expect(s.task("b")).toBe(s.baseTask("b"));
   });
 
+  it("a pending attachment.delete hides the file on the task that holds it", () => {
+    const file = (id: string) => ({ id, name: `${id}.txt`, size: 10, content_type: "text/plain" });
+    const s = store(task("a", { attachments: [file("f1"), file("f2")] }), task("b"));
+    s.setPending([mut("attachment.delete", "f1")], CTX);
+    expect(s.task("a")?.attachments.map((f) => f.id)).toEqual(["f2"]);
+    expect(s.baseTask("a")?.attachments.map((f) => f.id)).toEqual(["f1", "f2"]);
+    expect(s.task("b")).toBe(s.baseTask("b"));
+  });
+
   it("a pending create sorts first in its list, newest first", () => {
     const s = store(task("a", { order: "2026-11-20T00:00:00.000Z" }), task("b", { order: "2026-11-25T00:00:00.000Z" }));
     s.setPending([mut("task.create", "n1", { list_id: "L1", title: "One" }), mut("task.create", "n2", { list_id: "L1", title: "Two" })], CTX);

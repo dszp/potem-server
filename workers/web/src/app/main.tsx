@@ -2,7 +2,7 @@ import { createRoot } from "react-dom/client";
 import "./styles.css";
 import { MirrorStore } from "../sync/store.ts";
 import { App, AppContext, type AppDeps } from "./App.tsx";
-import { createBffFetch, withTimeout } from "./api.ts";
+import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
 import { dirtyEditors } from "./edit-session.ts";
 import { createEditing, watchOnline } from "./editing.ts";
 import { createLoader } from "./loader.ts";
@@ -26,14 +26,18 @@ try {
 } catch {
   /* no storage */
 }
+// Uploads get their own BffFetch with a longer timeout (UPLOAD_TIMEOUT_MS):
+// 30 s is too short to send 25 MiB on a slow link.
+const uploadBff = createBffFetch(withTimeout((input, init) => fetch(input, init), UPLOAD_TIMEOUT_MS), session);
 // Created before the app renders: its sign-out listener must run before the
 // app's, so the signed-out screen can show how many edits were not sent.
-const editing = createEditing({ bff, store, loader, session, storage });
-// Closing or reloading the tab while edits wait to be sent, or while an edit
-// box holds a change it hasn't saved, asks first: the outbox lives in memory
-// only, and unloading doesn't unmount the boxes, so they can't save.
+const editing = createEditing({ bff, store, loader, session, storage, upload: (req) => sendUpload(uploadBff, req) });
+// Closing or reloading the tab while edits or uploads wait to be sent, or
+// while an edit box holds a change it hasn't saved, asks first: the outbox
+// and the uploader live in memory only, and unloading doesn't unmount the
+// boxes, so they can't save.
 window.addEventListener("beforeunload", (e) => {
-  if (editing.outbox.unsent().length === 0 && !dirtyEditors.any()) return;
+  if (editing.unsent() === 0 && !dirtyEditors.any()) return;
   e.preventDefault();
   e.returnValue = "";
 });

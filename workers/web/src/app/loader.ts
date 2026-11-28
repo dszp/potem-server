@@ -47,6 +47,11 @@ export function canArrangeLists(info: ServerInfo | null): boolean {
   return info?.capabilities["list_appearance_write"] === true;
 }
 
+/** Whether files can be uploaded: capabilities.attachment_upload is true (SYNC-API 5.6). */
+export function canUploadAttachments(info: ServerInfo | null): boolean {
+  return info?.capabilities["attachment_upload"] === true;
+}
+
 /** Whether steps can be reordered: on unless capabilities.step_order is false. */
 export function canReorderSteps(info: ServerInfo | null): boolean {
   return info?.capabilities["step_order"] !== false;

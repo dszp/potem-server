@@ -69,7 +69,7 @@ function setup(opts: { answer?: (body: Posted["body"]) => Response | Promise<Res
   const posted: Posted[] = [];
   const answer = opts.answer ?? ((b) => json(applied(b.mutations)));
   const bff: BffFetch = async (path, init) => {
-    const body = JSON.parse(init?.body ?? "null") as Posted["body"];
+    const body = JSON.parse(String(init?.body ?? "null")) as Posted["body"];
     posted.push({ path, method: init?.method, body });
     return answer(body);
   };
@@ -87,6 +87,7 @@ function setup(opts: { answer?: (body: Posted["body"]) => Response | Promise<Res
     random: () => `u${++n}`,
     now: () => new Date("2026-11-27T12:00:00.000Z"),
     schedule: () => () => {}, // timers never fire; tests flush
+    upload: () => new Promise<Response>(() => {}), // never answers
   });
   return { store, posted, loader, session, storage, editing, setToday: (d: string) => (today = d) };
 }
@@ -293,6 +294,26 @@ describe("createEditing: sign-out", () => {
     await editing.outbox.flush();
     expect(posted).toEqual([]);
     expect(editing.discarded()).toBe(0);
+  });
+
+  it("unsent() counts unsent edits and uploads, for the leave-page warning", () => {
+    const { editing } = setup();
+    expect(editing.unsent()).toBe(0);
+    editing.uploads.add("t1", new File(["made-up"], "a.txt"));
+    expect(editing.unsent()).toBe(1);
+    editing.edits.rename("t1", "A");
+    expect(editing.unsent()).toBe(2);
+  });
+
+  it("drops unsent uploads too and counts them with the edits", async () => {
+    const { editing, session } = setup();
+    editing.edits.rename("t1", "A");
+    editing.uploads.add("t1", new File(["made-up"], "a.txt"));
+    editing.uploads.add("t1", new File(["made-up"], "b.txt"));
+    session.end();
+    expect(editing.uploads.pending()).toEqual([]);
+    expect(editing.discarded()).toBe(3);
+    expect(editing.uploads.add("t1", new File(["x"], "c.txt"))).toEqual({ refused: "stopped" });
   });
 
   it("counts zero when nothing was pending", () => {
