@@ -1,4 +1,4 @@
-# Potem for Windows: design
+# Potem for Windows, then Android: design
 
 Status: design only, nothing is built. Written 2026-11-28.
 
@@ -8,9 +8,15 @@ web client's React app (`workers/web/src/app`) and its TypeScript sync engine
 behaves like a Windows app. It works offline and syncs with a Potem server. A local-only
 mode, with no server, is undecided; the storage design leaves room for it.
 
+Android comes later, as a phase of the same design rather than a separate project: Tauri
+2's Android target runs the same web client and the same Rust shell. Windows is built
+first. Where a part of the design differs on Android, the difference is stated in the
+section that owns that part, and "Android later" collects what is specific to Android.
+
 This document is for the developer who builds it. It covers where the code lives, the
 seams the web client needs, how the Rust shell takes the place of the web client's
-backend-for-frontend (BFF), sign-in, storage, Windows behaviour, and the build phases.
+backend-for-frontend (BFF), the platform boundaries in that shell, sign-in, storage,
+background behaviour, Windows behaviour, and the build phases.
 The server contract is `docs/SYNC-API.md`; the web client's current architecture is the
 "Web client" section of `CLAUDE.md`.
 
@@ -27,7 +33,7 @@ The other options were rejected before this design:
   needs the web Worker deployed.
 
 That leaves two sync engines in all: Swift (SyncKit, for the Apple apps) and TypeScript
-(web and Windows). Anything Windows needs from the engine goes into `src/sync`, so the
+(web, Windows and Android). Anything Windows or Android needs from the engine goes into `src/sync`, so the
 web client gets it too.
 
 ## Where the code lives
@@ -36,13 +42,14 @@ web client gets it too.
 | --- | --- |
 | `workers/web/src/sync/` | The engine, unchanged in kind: host-free, plus the storage interface (below). |
 | `workers/web/src/app/` | The React app, plus the host interfaces (`host.ts`) it is given at start. |
-| `workers/web/src/hosts/tauri/` | The desktop host's page side: the Transport, Session, socket and storage implementations over Tauri commands, and the desktop entry (`index.html`, `main.tsx`). |
-| `apps/desktop/` | The Rust shell: `Cargo.toml`, `src/`, `tauri.conf.json`, `capabilities/`, icons. |
+| `workers/web/src/hosts/tauri/` | The Tauri host's page side, for Windows and Android alike: the Transport, Session, socket and storage implementations over Tauri commands, and the entry (`index.html`, `main.tsx`). |
+| `apps/tauri/` | The Rust shell: `Cargo.toml`, `src/` (with `src/platform/windows.rs` and `src/platform/android.rs`), `tauri.conf.json`, `capabilities/`, icons; later `gen/android/` (the Android project Tauri generates) and `plugins/` (the small Kotlin plugins Android needs). |
 
 The page-side code goes under `workers/web/src/hosts/`, next to `hosts/cloudflare`,
 because that folder already means "the code that knows one runtime". The Rust crate does
 not go under `workers/`: ROADMAP section 12 keeps one folder there per Worker, and the
-crate is not a Worker. It has its own toolchain (Cargo, a Windows build machine), its own
+crate is not a Worker. It has its own toolchain (Cargo, a Windows build machine, later
+the Android SDK), its own
 version and its own release cycle. It stays in this repository for the reason section 12
 gives for the web client: it uses `src/app` and `src/sync` as source, so a contract
 change and every consumer land in one commit.
@@ -57,8 +64,9 @@ not `tsconfig.worker.json`. A boundary test, like the existing ones, holds these
 Tauri's `build.frontendDist` points at `workers/web/dist-desktop`, built by a second Vite
 entry (`src/hosts/tauri/index.html`). The web build and its wrangler deploy don't change.
 `@tauri-apps/cli` and `@tauri-apps/api` join the root `package.json` as development and
-runtime dependencies. The desktop app gets its own version and CHANGELOG, tagged
-`desktop-vX.Y.Z`, as section 12's versioning rule asks for each deployable.
+runtime dependencies. The Tauri app gets its own version and CHANGELOG, tagged
+`app-vX.Y.Z` for Windows and Android together, as section 12's versioning rule asks for
+each deployable.
 
 ## The Rust shell plays the BFF's role
 
@@ -67,15 +75,16 @@ them and an injected script can't steal them. The desktop app keeps that propert
 moving the same job into Rust:
 
 - Rust holds the access token, the refresh token and, on servers behind Cloudflare
-  Access, the Access token. They live in Windows Credential Manager and in Rust memory,
-  never in files, logs, webview storage or an IPC message to the page.
+  Access, the Access token. They live in the platform's secret store (see "Platform
+  boundaries") and in Rust memory, never in plain files, logs, webview storage or an IPC
+  message to the page.
 - Rust attaches `Authorization: Bearer` (and `cf-access-token` when there is one) to
   each request, and only to the account's own origin. This is the host pin the server's
   Graph clients use (`assertGraphUrl`), applied to the server.
 - Rust refreshes the access token, with the same `resource`, before it expires and once
   after a 401. Refreshes are single-flight: one refresh runs at a time, and requests
   waiting on it reuse its result. Refresh tokens rotate, so Rust writes the new refresh
-  token to Credential Manager **before** it uses the new access token. If that write
+  token to the secret store **before** it uses the new access token. If that write
   fails, Rust keeps the new token in memory, retries the write, and never falls back to
   the old one.
 - Rust exposes Tauri commands with the same shape the app's BFF transport has: a fetch
@@ -93,9 +102,46 @@ match, so they can't drift.
 What this protects, stated plainly: a script injected into the webview can't read or
 send away a token. It can still call the commands while the app runs, and so act as the
 owner through the allowlist, exactly as it could call `/bff/api/*` on the web.
-Credential Manager protects the tokens from other Windows users and from a copied disk;
-it does not protect them from malware running as the same user, which can read any
-generic credential that user owns.
+
+### Platform boundaries
+
+The Rust shell's core (transport, refresh, socket relay, storage commands, the
+allowlist) is the same on every platform. What differs sits behind five Rust traits,
+each with a Windows and an Android implementation in `src/platform/`:
+
+| Trait | Windows | Android |
+| --- | --- | --- |
+| `SecretStore`: put, get and delete a secret by name | Credential Manager | A key in the Android Keystore that never leaves it, wrapping secrets kept as ciphertext in app-private storage |
+| `DataDir`: where accounts and databases live | The per-user local data folder (under `%LOCALAPPDATA%`), readable only by that Windows user | The app's private internal storage, readable only by the app |
+| `RedirectReceiver`: receives the OAuth redirect | A listener on `http://127.0.0.1:<port>/cb` | An https App Link, or a custom scheme, through an Auth Tab (see "Sign-in") |
+| `ReminderScheduler`: shows reminders at their times | In-process timers while the app runs, plus Windows scheduled toasts if an unpackaged app may use them (phase 3) | Exact alarms (`AlarmManager`), rescheduled after a reboot |
+| `BackgroundSync`: pulls while the app isn't in front | Nothing extra: the process keeps running in the tray | Periodic WorkManager work |
+
+**Secret store layout.** One secret per entry, keyed by account:
+`potem/<server_id>/refresh`, `potem/<server_id>/access-cf`. On Windows, Microsoft limits
+a credential's secret to 2,560 bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`,
+[CREDENTIAL structure](https://learn.microsoft.com/windows/win32/api/wincred/ns-wincred-credentialw)),
+so each token gets its own entry rather than one JSON blob; an Access JWT alone can be
+over a kilobyte. The `keyring` crate is at 4.x and now sits on `keyring-core` with
+per-platform store crates (`windows-native-keyring-store` for Credential Manager;
+[keyring on docs.rs](https://docs.rs/keyring/latest/keyring/)); the Windows
+implementation can use `keyring-core` with that store directly. On Android, don't use
+Jetpack's `EncryptedSharedPreferences`: the whole `security-crypto` library is deprecated
+as of 1.1.0, and its reference points to the Keystore with `javax.crypto` instead
+([security-crypto reference](https://developer.android.com/reference/androidx/security/crypto/package-summary)).
+The Android implementation is a small Kotlin plugin that keeps an AES-GCM key in the
+Keystore and stores each secret's ciphertext in a private file. The non-secret account
+record (origin, `server_id`, `client_id`, display email) goes in an accounts file under
+`DataDir`.
+
+The secret stores protect the tokens from other users and from a copied disk. On
+Windows they don't protect against malware running as the same user, which can read any
+generic credential that user owns. On Android the app sandbox gives other apps no access
+to the app's files or Keystore key.
+
+`ReminderScheduler` and `BackgroundSync` read from the account database directly
+("Storage" says what it holds for them), so they work while no page is loaded. The
+reminders and the background sections say how each platform uses them.
 
 ### The rejected alternative: fetch from the webview
 
@@ -177,6 +223,15 @@ interface Host {
 }
 ```
 
+**These interfaces must not depend on the shell.** They name what the page needs, not
+how Tauri provides it: no Tauri types, no command names, no event names cross them, and
+only `src/hosts/tauri` knows that Tauri exists. The reason is the Android fallback. If
+Tauri on Android proves too rough, the plan is Capacitor around the same web UI, which
+means a new native layer (Kotlin in place of the Rust shell) but the same page. That is
+only cheap if `src/app` and `src/sync` reach the shell solely through `Transport`,
+`Session`, `openSocket` and `SyncStorage`, so that a `src/hosts/capacitor` could
+implement them without a change above it.
+
 `api` keeps returning a `Response`, so the call sites in `loader.ts`, `editing.ts` and
 `remote.ts` don't change. The desktop implementation builds a `Response` from the
 command's status, headers and body.
@@ -214,15 +269,17 @@ The two hosts differ behind the interfaces in these ways:
 
 ## Sign-in
 
-The desktop app signs in as the Mac app does (potem-apple `docs/HANDOFF.md`, "Sign-in";
-`SyncKit/Auth/LoopbackReceiver.swift`). All of it runs in Rust.
+The app signs in as the Mac app does (potem-apple `docs/HANDOFF.md`, "Sign-in";
+`SyncKit/Auth/LoopbackReceiver.swift`). All of it runs in Rust; only the redirect
+receiver differs by platform (Windows here, Android under "The Android redirect").
 
 1. The person types the server's URL. It is never built in. Rust accepts `https`
    origins only, plus `http` on a loopback host for development builds.
 2. Rust calls `GET /api/v1/sync/info` without a token and reads `server_id`. A redirect
    to a `cloudflareaccess.com` login instead of JSON means Access is in front (SYNC-API
    section 8.1); Rust then uses the Access sign-in path in step 5.
-3. Rust starts a listener on `127.0.0.1` on a free port, serving one path, `/cb`.
+3. The `RedirectReceiver` gets ready. On Windows, Rust starts a listener on `127.0.0.1`
+   on a free port, serving one path, `/cb`.
 4. If this server has no stored client, Rust registers one: `POST /register` with
    `token_endpoint_auth_method: "none"`, a fixed `client_name` (for example "Potem for
    Windows", so the consent page and the grant list show it the same way on every
@@ -244,7 +301,7 @@ The desktop app signs in as the Mac app does (potem-apple `docs/HANDOFF.md`, "Si
    page that says to return to the app, and stops listening.
 7. Rust redeems the code at `/token` with the verifier, the same `redirect_uri` and
    `resource=<origin>/api/v1`. It stores the refresh token (and `cf_access_token` with
-   `cf_access_expires_at` when present) in Credential Manager, keeps the access token in
+   `cf_access_expires_at` when present) in the secret store, keeps the access token in
    memory, and brings the window to the front.
 
 Access tokens last one hour; refresh tokens slide to 14 days from last use. An app left
@@ -261,21 +318,50 @@ desktop app, fails whenever another program holds that port. Servers without Acc
 no change. The Mac app's loopback redirect would meet the same check if it signed in
 through `/app/signin`.
 
-**Credential Manager layout.** One generic credential per secret, keyed by account:
-`potem/<server_id>/refresh`, `potem/<server_id>/access-cf`. Microsoft limits a
-credential's secret to 2,560 bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`,
-[CREDENTIAL structure](https://learn.microsoft.com/windows/win32/api/wincred/ns-wincred-credentialw)),
-so each token gets its own entry rather than one JSON blob; an Access JWT alone can be
-over a kilobyte. The `keyring` crate is at 4.x and now sits on `keyring-core` with
-per-platform store crates (`windows-native-keyring-store` for Credential Manager;
-[keyring on docs.rs](https://docs.rs/keyring/latest/keyring/)); the shell can use
-`keyring-core` with that store directly. The non-secret account record (origin,
-`server_id`, `client_id`, display email) goes in an accounts file in the app's data
-folder.
+### The Android redirect
 
-**Sign-out** revokes the refresh token at `/token` with `token_type_hint` (the web BFF's
-`revoke` in `src/bff/auth.ts` does the same as a confidential client; the desktop sends
-its public `client_id`), deletes the account's credentials, and deletes the account's
+A `127.0.0.1` listener is a poor fit on Android: the app can be suspended while the
+browser is in front, so the listener may not be running when the redirect arrives. The
+Android `RedirectReceiver` opens the authorization URL in an Auth Tab, a Custom Tab made
+for sign-in that hands the redirect back to the app. Auth Tab needs Chrome 137 or later
+and falls back to a plain Custom Tab otherwise
+([Auth Tab guide](https://developer.chrome.com/docs/android/custom-tabs/guide-auth-tab)).
+It takes one of two redirect kinds; here is what each needs from the server, checked
+against the OAuth library (`validateRedirectUri` in `oauth-provider.js`) and SYNC-API
+section 8:
+
+- **An https App Link (recommended).** The redirect is an https URL on a domain the
+  app's publisher owns, for example `https://app.example.com/oauth/callback`; Auth Tab
+  verifies through Digital Asset Links that the domain and the app belong together. The
+  library accepts any https redirect URI at `/register`, so the server needs no change.
+  The domain serves `/.well-known/assetlinks.json` naming the app's package and signing
+  certificate fingerprint ([Tauri deep linking](https://v2.tauri.app/plugin/deep-linking/)).
+  This is the Android form of the plan section 8 already sets for iOS: one fixed
+  callback domain the app owns, not one per server. A static file there is enough. If
+  that domain were a Potem server instead, the server would need a small change: serve
+  `assetlinks.json` from configuration, as it serves `apple-app-site-association` from
+  `APPLE_TEAM_ID` and `APPLE_BUNDLE_IDS`. With Access in front, list the exact URI in
+  `ACCESS_HANDOFF_REDIRECT_URIS`; an https URI has no port problem.
+- **A custom scheme** (for example `com.example.potem:/oauth/callback`). The library
+  refuses private-use schemes unless the server sets `allowPrivateUseRedirectUris`, and
+  section 8 keeps that off deliberately: any app can claim the same scheme and receive
+  the code. PKCE stops that app redeeming the code, but the https link stops it receiving
+  the code at all. Choosing this needs that server option turned on, and a revision of
+  section 8.
+
+The App Link has one open risk: whether a server-side 302 at the end of the sign-in
+(consent page, then Microsoft, then the server's redirect to the callback) reliably
+lands in the app. With Auth Tab the browser watches for the redirect host itself, so it
+should; in the plain Custom Tab fallback, Android's handling of App Links after a chain
+of redirects is the part I couldn't confirm. The first Android sign-in tests it. If it
+fails, the callback page on the app's domain can show a button that opens the same App
+Link, which counts as a user gesture.
+
+### Sign-out
+
+Sign-out revokes the refresh token at `/token` with `token_type_hint` (the web BFF's
+`revoke` in `src/bff/auth.ts` does the same as a confidential client; the app sends its
+public `client_id`), deletes the account's secrets, and deletes the account's
 database (SYNC-API section 14.2: removing an account deletes its file). If edits are
 unsent, it first says how many will be lost and gives the outbox up to 3 seconds to send
 them, as the web client's Sign out button does.
@@ -314,6 +400,16 @@ interface Commit {
   complete?: boolean;
   putMutations?: readonly StoredMutation[];
   dropMutations?: readonly string[];
+  /** The reminder schedule for the tasks this commit touched (see below). */
+  reminders?: { tasks: readonly string[]; due: readonly DueReminder[] };
+}
+
+/** One reminder a native scheduler can show without the page. */
+interface DueReminder {
+  taskSid: string;
+  at: number;                    // epoch ms
+  title: string;                 // what the notification shows
+  listName: string;
 }
 
 interface SyncStorage {
@@ -357,7 +453,23 @@ The rules this interface carries:
 - **Applied, waiting for a pull.** A mutation the server answered but whose pull hasn't
   landed is stored as `applied`. After a restart it stays in the overlay until the first
   pull succeeds, as it does in memory.
-
+- **The reminder schedule is stored, not computed by whoever shows it.** The
+  `ReminderScheduler` on each platform runs when no page is loaded (an Android alarm
+  after a reboot, a Windows process started at login), so it can't ask the page. With
+  every commit that changes tasks, the engine writes, in the same transaction, the
+  reminders for the tasks it touched: each open task whose `reminder.on` is true and
+  whose `reminder.at` is in the future gives one `DueReminder`, computed with the overlay
+  applied, so an unsent edit that moves a reminder moves the alarm too. Completing or
+  deleting a task removes its row. The scheduler reads the table and arms the next ones;
+  Rust tells it when a commit changed the table.
+- **One writer at a time.** While a page is loaded, it is the only writer: it holds the
+  mirror the commits must agree with. A background pull with no page loaded (Android,
+  under "Background and resume") is done by Rust alone, which can apply feed rows
+  without interpreting them because the schema below is generic. It also recomputes the
+  reminder rows for the tasks it pulled, by a Rust copy of the rule above held to the
+  TypeScript one by shared test cases (the pattern the web engine already uses for a
+  body's plain text), and leaves alone the rows of tasks that have unsent edits; the page
+  stores that set of task sids in `meta` whenever the outbox changes.
 The engine changes this needs are small. `pullAll` gains a storage argument and commits
 before `applyPage`. `createOutbox` gains a persistence hook and an initial queue, and
 `send` waits for the enqueue's commit. Both keep working with the in-memory
@@ -365,11 +477,11 @@ implementation, so the web's behaviour doesn't change.
 
 The desktop schema stays generic so that task logic stays in TypeScript, in one engine:
 an `entities` table of `(kind, id, data_json)`, an `outbox` table of
-`(seq, id, state, mutation_json)`, and a `meta` table. Rust doesn't interpret task
-fields, and search stays the engine's local search over the in-memory mirror (SYNC-API
+`(seq, id, state, mutation_json)`, a `reminders` table of
+`(task_sid, at, title, list_name)` indexed by `at`, and a `meta` table. Apart from the
+reminder rule, Rust doesn't interpret task fields, and search stays the engine's local search over the in-memory mirror (SYNC-API
 section 4.10), so the database needs no full-text index. Each command runs one SQLite
-transaction. The files live in the app's per-user local data folder (under
-`%LOCALAPPDATA%`), which only that Windows user can read.
+transaction. The files live under `DataDir` ("Platform boundaries").
 
 **Rust commands or the SQL plugin.** `tauri-plugin-sql` would let the page run SQL
 directly. The shell uses its own `rusqlite` commands instead: the page can then only
@@ -379,8 +491,41 @@ page) are enforced in one place.
 
 **Local accounts.** A local-only account (phase 4) is a `StoredAccount` with
 `kind: "local"`, the reserved `server_id` `local` as the Mac app uses, no cursor, and
-`complete` true. Its engine commits each edit's resulting rows and drops the mutation in
-one `Commit`, which the interface already allows.
+`complete` true. Its engine commits each edit's resulting rows, their reminders, and the
+mutation's removal in one `Commit`, which the interface already allows.
+
+## Background and resume
+
+Assume the socket and the timers stop whenever the app isn't in front. Windows suspends
+nothing for a tray app, but the machine sleeps, the network changes, and WebView2 may
+throttle timers in a hidden window; Android stops the process's work in the background
+and can kill it. So **a pull on resume is the normal path, on both platforms**, and the
+socket only shortens the wait while the app is in front:
+
+- On window focus, on `visibilitychange` to visible, on `online`, and on the shell's
+  resume event (Windows wake from sleep; Android's activity resume), the page pulls
+  once (`loader.pullAfter`) and flushes the outbox. `watchFocus` and `watchOnline`
+  already do part of this on the web.
+- The push client reconnects as it does after any drop; its `hello` pulls again only if
+  the cursor moved.
+- Nothing assumes a timer kept running: the session's refresh and the outbox's backoff
+  are recomputed from the clock on resume.
+
+On Android, periodic background sync is WorkManager work through a small Kotlin plugin
+(`BackgroundSync`): a headless pull by Rust, as "Storage" describes, then a reschedule
+of the reminders it changed. WorkManager's shortest period is 15 minutes, and Android
+decides when the work actually runs
+([alarms and background work](https://developer.android.com/develop/background-work/services/alarms/schedule)).
+It doesn't send unsent edits: those wait for the page, whose outbox owns the retry and
+rejection rules.
+
+Instant updates while the app is closed would need the server to push through Firebase
+Cloud Messaging. That is a later server phase, the Android counterpart of SYNC-API
+section 7.4's Apple push: a second `ChangeNotifier` that sends a data message to each
+registered device without an open socket, registered by the same planned
+`POST /api/v1/devices`, so the app wakes and pulls. Section 7.4 describes only APNs
+today; FCM would be added beside it. Reminders don't depend on it: they are local alarms
+from synced data.
 
 ## Windows behaviour
 
@@ -477,7 +622,7 @@ the test server, with live sync and edits. It is built and run on that machine
 
 Changes:
 
-- `apps/desktop/`: the shell with sign-in, Credential Manager, the transport and
+- `apps/tauri/`: the shell with sign-in, the Windows platform traits, the transport and
   socket commands, the path allowlist and the host pin.
 - `src/hosts/tauri/`: the desktop `Host`, with in-memory storage.
 - A second Vite entry for `dist-desktop`.
@@ -506,19 +651,19 @@ a pull never leaves a page applied without its cursor.
 Delivers reminders, the tray, Open at Login, a global quick-add shortcut, an installer,
 code signing and automatic updates.
 
-- **Reminders.** `tauri-plugin-notification` shows a toast at once, but its desktop
-  code ignores scheduling ("the scheduling and grouping options are ignored", in the
+- **Reminders.** The Windows `ReminderScheduler` reads the `reminders` table
+  ("Storage"). `tauri-plugin-notification` shows a toast at once, but its desktop code
+  ignores scheduling ("the scheduling and grouping options are ignored", in the
   plugin's
   [desktop source](https://docs.rs/crate/tauri-plugin-notification/latest/source/src/desktop.rs)),
   and its documentation says that on Windows it "only works for installed apps"
-  ([notification plugin](https://v2.tauri.app/plugin/notification/)). So reminders need
-  a running process: the page computes the next 48 hours of reminders whenever the
-  mirror changes and hands Rust the list; Rust keeps the timers and shows each toast;
-  at start, it shows reminders missed in the last few hours once. With the tray and Open
-  at Login, the process is normally running. Reminders that fire with the app quit need
-  Windows' own scheduled toasts (`ToastNotifier.AddToSchedule`). Microsoft's
-  documentation disagrees with itself about whether an unpackaged desktop app may use
-  them: the
+  ([notification plugin](https://v2.tauri.app/plugin/notification/)). So the baseline is
+  a running process: Rust arms a timer for the next reminder in the table, shows the
+  toast when it fires, and at start shows once any reminder missed in the last few
+  hours. With the tray and Open at Login, the process is normally running. Reminders
+  that fire with the app quit need Windows' own scheduled toasts
+  (`ToastNotifier.AddToSchedule`), filled from the same table. Microsoft's documentation
+  disagrees with itself about whether an unpackaged desktop app may use them: the
   [`CreateToastNotifier` remarks](https://learn.microsoft.com/uwp/api/windows.ui.notifications.toastnotificationmanager.createtoastnotifier)
   say "Desktop apps cannot schedule a toast", while
   [Schedule an app notification](https://learn.microsoft.com/windows/apps/develop/notifications/app-notifications/app-notifications-scheduled)
@@ -574,11 +719,98 @@ too:
 The port reuses SyncKit's tests as its test cases, so the two engines agree. Done when
 those cases pass in TypeScript and a local account survives restarts.
 
+### Phase 5: Android later
+
+Delivers Potem on Android phones, after Windows has shipped. It uses Tauri 2's Android
+target with the same `apps/tauri` crate, the same `src/hosts/tauri` page code and the
+same web UI. The Android implementations of the platform traits, the Android redirect,
+background sync and the stored reminder schedule are described in the sections that own
+them. What is specific to Android:
+
+- **Kotlin plugins.** Three small ones under `apps/tauri/plugins/`: the Keystore-backed
+  `SecretStore`, the `ReminderScheduler` (exact alarms, a boot receiver, and the
+  notification channel), and `BackgroundSync` (WorkManager). Each exposes a narrow Rust
+  interface; none of them is called from the page.
+- **Reminders.** Exact alarms need the "Alarms & reminders" special access:
+  `SCHEDULE_EXACT_ALARM` is not pre-granted to fresh installs targeting Android 13 or
+  higher, the person grants it in system settings, and either the person or the system
+  can revoke it, which cancels every exact alarm
+  ([schedule alarms](https://developer.android.com/develop/background-work/services/alarms/schedule)).
+  So the app checks `canScheduleExactAlarms()` before arming, explains and links to the
+  settings screen (`ACTION_REQUEST_SCHEDULE_EXACT_ALARM`) when reminders are first
+  used, re-arms everything on `ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` and
+  on `BOOT_COMPLETED` (alarms don't survive a reboot), and falls back to inexact alarms
+  (`setAndAllowWhileIdle`) while access is refused. `USE_EXACT_ALARM` is granted
+  automatically but limited to alarm-clock and calendar apps under a Google Play policy;
+  don't count on a task app qualifying. Android 13 and higher also asks for the
+  notification permission at runtime.
+- **The back button and gestures.** System back closes the detail pane, then the list,
+  then leaves the app, matching the one-pane navigation below. Long-press opens the same
+  context menus that right-click opens on Windows.
+- **Phone layout.** See "Phone layout: what to build now".
+- **Distribution.** Google Play charges a one-time $25 registration fee, and Google's
+  developer verification now reaches apps installed outside Play: from September 30,
+  2026 it is enforced for installs from participating stores in Brazil, Indonesia,
+  Singapore and Thailand on certified devices running Android 8 or higher, with a
+  global rollout in 2027; outside Play, the Android Developer Console's full account
+  also costs $25, a limited distribution account shares an app with up to 20 devices
+  without a fee or ID, and installs through ADB need no verification
+  ([developer verification](https://developer.android.com/developer-verification),
+  [FAQ](https://developer.android.com/developer-verification/guides/faq)). The rollout's
+  2027 dates for regions and stores outside that first list aren't published as of this
+  writing, and I didn't re-check Play's current closed-testing requirement for new
+  personal accounts before a first production release; check both when this phase
+  starts. Registration ties the package name to a signing key, so pick both once and
+  keep the key safe: a lost key can't register the package again.
+- **Testing.** The Android emulator runs on the owner's Apple silicon Mac (an arm64
+  system image), installed over ADB, so verification doesn't apply during development.
+  A real phone is borrowed for the parts an emulator can't settle: exact alarms through
+  Doze and a reboot, the Auth Tab or Custom Tab sign-in with the device's own browser,
+  background sync under a real battery manager, and touch on a real screen. Tests use the
+  test server and the recognizable prefix, as on Windows.
+- **Fallback: Capacitor.** If Tauri's Android target proves rough in the first weeks
+  (build tooling, WebView behaviour, plugin gaps), Capacitor around the same web UI is
+  the fallback. It replaces the Rust shell with Kotlin plugins, so the shell's core
+  (transport, refresh, socket relay, storage commands, allowlist) is written again for
+  Android; the page doesn't change, because of the rule in "The seams".
+
+Done when the app on a real phone signs in to the test server, starts offline from its
+database, shows reminders on time with the app swiped away and after a reboot, and
+picks up changes made elsewhere within one background period or at once on resume.
+
+### Phone layout: what to build now
+
+The web UI is desktop-first, but below 900 px it already shows one pane at a time
+(`styles.css`). The iPhone app is the reference for a narrow layout. These are cheap to
+build in the web client now and save rework on Android:
+
+- Touch targets of at least 44 by 44 CSS pixels on rows, checkboxes and buttons in the
+  narrow layout.
+- No action that needs hover: anything a hover reveals is also reachable by tap or
+  long-press.
+- `env(safe-area-inset-*)` padding on the fixed edges, and the viewport meta tag's
+  `viewport-fit=cover`.
+- The add-task field stays visible above the on-screen keyboard, by sizing to
+  `visualViewport` rather than `100vh`.
+- Navigation between panes goes through browser history, so system back (and the
+  browser's Back on the web) moves one pane back.
+
+Larger pieces, such as swipe actions on rows and a bottom sheet for task details, wait
+for phase 5.
+
 ## Server changes
 
-Only one, and only for servers behind Cloudflare Access: loopback redirect URIs in
-`ACCESS_HANDOFF_REDIRECT_URIS` match on any port (see "Sign-in"). Everything else uses
-the sync API as it is.
+- **Windows, only behind Cloudflare Access:** loopback redirect URIs in
+  `ACCESS_HANDOFF_REDIRECT_URIS` match on any port (see "Sign-in").
+- **Android, with the recommended App Link:** none, if `assetlinks.json` lives on the
+  app's own callback domain. Serving it from a Potem server instead needs a small
+  configuration-driven route, like `apple-app-site-association`.
+- **Android, with a custom scheme instead:** `allowPrivateUseRedirectUris` turned on,
+  and SYNC-API section 8 revised.
+- **Later, for instant updates while the app is closed:** an FCM `ChangeNotifier` and
+  device registration, beside the planned Apple push (SYNC-API section 7.4).
+
+Everything else uses the sync API as it is.
 
 ## Open questions for the owner
 
@@ -589,6 +821,13 @@ the sync API as it is.
    MSIX, or accept reminders only while the app runs (it sits in the tray and opens at
    login)?
 4. **Encrypting the local database:** rely on the Windows profile's file permissions
-   and BitLocker, or encrypt the SQLite file (SQLCipher) with a key in Credential
-   Manager? Encryption guards a copied file; it doesn't guard against malware running as
-   the same user, which can read the key too.
+   and BitLocker, or encrypt the SQLite file (SQLCipher) with a key in the secret store?
+   Encryption guards a copied file; it doesn't guard against malware running as the same
+   user, which can read the key too. On Android the app sandbox already covers the
+   copied-file case on an encrypted phone, so the answer can differ by platform.
+5. **Android callback domain:** which domain the app's publisher owns should host the
+   https callback and `assetlinks.json`? The same domain can serve the iPhone app's
+   Associated Domains file, so one answer covers both.
+6. **Android distribution:** Google Play, outside Play (a verified Android Developer
+   Console account), or both? Play brings its review and testing requirements; outside
+   Play needs an update path of its own, since Tauri's updater covers desktop only.

@@ -563,9 +563,9 @@ and deleting lists and groups, drag reorder of tasks, steps, lists and groups, f
 deletes, the repeat editor, and a Light/Dark/System theme choice. Next is milestone 5, a persistent
 mirror with an installable PWA; then link editing (links are still read-only) and a Node host.
 
-**Windows desktop app (designed, not built).** A Tauri 2 app runs this web client's `src/app` and
-`src/sync` on Windows, with its Rust shell in `apps/desktop/` taking the BFF's place. `docs/DESKTOP.md`
-has the design and its phases.
+**Windows, then Android (designed, not built).** A Tauri 2 app runs this web client's `src/app` and
+`src/sync` on Windows, and later on Android, with its Rust shell in `apps/tauri/` taking the BFF's
+place. `docs/DESKTOP.md` has the design and its phases.
 
 **Dated updates above an HTML note (web client, later idea from the owner).** A task whose note
 is HTML, such as a flagged email, is read-only in the web client. This adds a plain-text section
