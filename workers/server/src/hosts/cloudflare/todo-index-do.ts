@@ -95,6 +95,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   getAccessToken(...a: Parameters<IndexCore["getAccessToken"]>) { return this.#core.getAccessToken(...a); }
   getChecklistItems(...a: Parameters<IndexCore["getChecklistItems"]>) { return this.#core.getChecklistItems(...a); }
   getLinkedResources(...a: Parameters<IndexCore["getLinkedResources"]>) { return this.#core.getLinkedResources(...a); }
+  getAttachments(...a: Parameters<IndexCore["getAttachments"]>) { return this.#core.getAttachments(...a); }
   getList(...a: Parameters<IndexCore["getList"]>) { return this.#core.getList(...a); }
   getMyDayFields(...a: Parameters<IndexCore["getMyDayFields"]>) { return this.#core.getMyDayFields(...a); }
   getMyDayScanState(...a: Parameters<IndexCore["getMyDayScanState"]>) { return this.#core.getMyDayScanState(...a); }

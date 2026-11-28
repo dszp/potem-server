@@ -13,7 +13,7 @@ import { bareDate } from "./change-feed";
 
 // What a client may set on a task: the update input without its addressing.
 export type TaskFields = Omit<UpdateTaskInput, "list_id" | "task_id" | "if_match">;
-type RuleLink = { sid: string; url: string; title: string };
+type RuleLink = { sid: string; url: string; title: string; application_name?: string; external_id?: string };
 
 // The sid for a row this server created, the Graph ID for a row inherited from
 // Graph mode (entity_map.graph_id holds the key either way).
@@ -36,8 +36,8 @@ export type LocalChange =
   | { op: "step.update"; step: RowKey; title?: string; checked?: boolean; now_ms: number }
   | { op: "step.delete"; step: RowKey }
   | { op: "step.order"; step: RowKey; order: string }
-  | { op: "link.create"; sid: string; task: RowKey; url: string; title: string }
-  | { op: "link.update"; link: RowKey; url?: string; title?: string }
+  | { op: "link.create"; sid: string; task: RowKey; url: string; title: string; application_name?: string; external_id?: string }
+  | { op: "link.update"; link: RowKey; url?: string; title?: string; application_name?: string; external_id?: string | null }
   | { op: "link.delete"; link: RowKey }
   // Writes only the keys present: absent leaves the value, null clears it.
   | { op: "myday"; task: RowKey; committed_day?: string | null; committed_order?: string | null; postponed_day?: string | null }
@@ -159,8 +159,8 @@ const TASK_WRITE_COLUMNS = [
 function insertRuleLink(sql: SqlDb, link: RuleLink, taskId: string, listId: string, nowMs: number): void {
   claimSid(sql, "link", link.sid, nowMs);
   sql.exec(
-    "INSERT INTO linked_resources (link_id, task_id, list_id, web_url, display_name) VALUES (?, ?, ?, ?, ?)",
-    link.sid, taskId, listId, link.url, link.title,
+    "INSERT INTO linked_resources (link_id, task_id, list_id, web_url, display_name, application_name, external_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    link.sid, taskId, listId, link.url, link.title, link.application_name ?? null, link.external_id ?? null,
   );
 }
 
@@ -311,7 +311,7 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
       sql.exec("DELETE FROM list_groups WHERE group_id = ?", change.group);
       return { ok: true, key: change.group };
     }
-     case "task.create": {
+    case "task.create": {
       if (!change.sid) return invalid("sid");
       if (!exists(sql, "lists", "list_id", change.list)) return notFound("list");
       const made = taskColumns(change.fields, undefined, change.now_ms, deps.timeZone);
@@ -424,15 +424,21 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
       const listId = listOf(sql, change.task);
       if (listId === undefined) return notFound();
       if (!claimSid(sql, "link", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
-      insertRuleLink(sql, { sid: change.sid, url: change.url, title: change.title }, change.task, listId, nowMs);
+      insertRuleLink(
+        sql,
+        { sid: change.sid, url: change.url, title: change.title, application_name: change.application_name, external_id: change.external_id },
+        change.task, listId, nowMs,
+      );
       return { ok: true, key: change.sid };
     }
     case "link.update": {
       if (!exists(sql, "linked_resources", "link_id", change.link)) return notFound();
       const sets: string[] = [];
-      const params: string[] = [];
+      const params: Array<string | null> = [];
       if (change.url !== undefined) { sets.push("web_url = ?"); params.push(change.url); }
       if (change.title !== undefined) { sets.push("display_name = ?"); params.push(change.title); }
+      if (change.application_name !== undefined) { sets.push("application_name = ?"); params.push(change.application_name); }
+      if (change.external_id !== undefined) { sets.push("external_id = ?"); params.push(change.external_id); }
       if (sets.length) sql.exec(`UPDATE linked_resources SET ${sets.join(", ")} WHERE link_id = ?`, ...params, change.link);
       return { ok: true, key: change.link };
     }

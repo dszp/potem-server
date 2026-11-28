@@ -1,20 +1,15 @@
 // Local forms of ops/links.ts: the same names and signatures, writing the index
-// alone. The index keeps a link's url and title; the application name and
-// external id the Graph form sends have nowhere to go yet, so a link made here
-// carries neither.
+// alone. A link keeps its url, title, application name and external id.
 import type { LinkedResource } from "../../graph/types";
 import type { OpsContext } from "../context";
 import type { LinkResult } from "../links";
 import { err, ok, type ToolResult } from "../result";
 import { applyLocal, mintSid } from "./common";
+import { rowToLink } from "./reads";
 
 async function storedLink(ctx: OpsContext, task_id: string, link_id: string): Promise<LinkedResource | null> {
   const r = (await ctx.index.getLinkedResources(task_id)).find((l) => l.link_id === link_id);
-  if (!r) return null;
-  const link: LinkedResource = { id: r.link_id, displayName: r.display_name ?? undefined, webUrl: r.web_url };
-  if (r.application_name) link.applicationName = r.application_name;
-  if (r.external_id) link.externalId = r.external_id;
-  return link;
+  return r ? rowToLink(r) : null;
 }
 
 // The link, when it belongs to that task in that list.
@@ -41,6 +36,8 @@ export function createLink(
     if (!task || task.list_id !== list_id) return err("task_not_found", { list_id, task_id });
     const r = await applyLocal(ctx, {
       op: "link.create", sid: input.sid ?? mintSid(), task: task_id, url: input.web_url ?? "", title: input.display_name ?? "",
+      application_name: input.application_name,
+      ...(input.external_id !== undefined ? { external_id: input.external_id } : {}),
     });
     if (!r.ok) return r.reason === "sid_in_use" ? err("sid_in_use", { list_id, task_id }) : err("task_not_found", { list_id, task_id });
     const linked_resource = await storedLink(ctx, task_id, r.key);
@@ -48,8 +45,7 @@ export function createLink(
   });
 }
 
-// Only url and title are stored: a null url is written as empty, and the
-// application name and external id are dropped.
+// A null url is written as empty; a null external id clears it.
 export function updateLink(
   ctx: OpsContext,
   input: {
@@ -70,6 +66,8 @@ export function updateLink(
       link: resource_id,
       ...(input.web_url !== undefined ? { url: input.web_url ?? "" } : {}),
       ...(input.display_name !== undefined ? { title: input.display_name } : {}),
+      ...(input.application_name !== undefined ? { application_name: input.application_name } : {}),
+      ...(input.external_id !== undefined ? { external_id: input.external_id } : {}),
     });
     const linked_resource = r.ok ? await storedLink(ctx, task_id, resource_id) : null;
     return linked_resource ? ok({ list_id, task_id, linked_resource }) : err("linked_resource_not_found", { list_id, task_id, resource_id });

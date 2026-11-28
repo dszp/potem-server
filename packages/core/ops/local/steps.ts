@@ -3,23 +3,14 @@
 // order included.
 import { compareOrderDateTimeDesc } from "../../graph/substrate-client";
 import type { ChecklistItem } from "../../graph/types";
-import { epochToIso, type ChecklistItemRow } from "../../index/sql";
 import type { OpsContext } from "../context";
 import { computeOrder, orderValues, type ReorderPosition } from "../position";
 import { msToOrder, ORDER_NUDGE_MS, orderToMs } from "../reorder";
 import { err, ok, type ToolResult } from "../result";
 import type { OrderedStep, StepResult } from "../steps";
 import { applyLocal, mintSid } from "./common";
+import { rowToItem, type StepRow } from "./reads";
 
-type StepRow = ChecklistItemRow & { order_datetime?: string | null };
-
-const rowToItem = (r: StepRow): ChecklistItem => ({
-  id: r.item_id,
-  displayName: r.display_name ?? undefined,
-  isChecked: !!r.is_checked,
-  createdDateTime: epochToIso(r.created_at),
-  checkedDateTime: epochToIso(r.checked_at) ?? null,
-});
 
 const stepsOf = async (ctx: OpsContext, task_id: string) => (await ctx.index.getChecklistItems(task_id)) as StepRow[];
 

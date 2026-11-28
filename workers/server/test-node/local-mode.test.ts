@@ -9,7 +9,11 @@ import { prepareNodeEnv } from "../src/hosts/node/env";
 import { IndexCore } from "@potem/core/index/index-core";
 import type { AppEnv } from "@potem/core/ports";
 import { createMcpServer } from "@potem/core/mcp/server";
-import { registerTools } from "@potem/core/mcp/register-tools";
+import { __tokenProviderForTest, reauthResponse, registerTools } from "@potem/core/mcp/register-tools";
+import { SCOPES, storeTokens } from "@potem/core/auth/microsoft";
+import { ReauthRequiredError } from "@potem/core/auth/reauth";
+import { storeLinkRules } from "@potem/core/config/loader";
+import { LinkRulesConfigSchema } from "@potem/core/config/schemas";
 import { handleDownload } from "@potem/core/upload/download-handler";
 import { handleUpload } from "@potem/core/upload/handler";
 import { handleWebhook } from "@potem/core/subscriptions/webhook-handler";
@@ -230,6 +234,102 @@ describe("local mode: the Microsoft machinery is off (node)", () => {
     const myDay = await call("list_my_day_tasks", {});
     expect(myDay.isError).toBe(false);
     expect(fetched).toEqual([]);
+  });
+
+  // Every read tool that would reach Graph answers from the index in local
+  // mode, in the Graph form's shape, with no tokens and fetch throwing.
+  it("read tools that would call Graph answer from the index", async () => {
+    const { env, core, call, fetched } = await localHarness();
+    const [L, L2, T, T2, S1, S2, K, A] = ["1", "2", "3", "4", "5", "6", "7", "8"].map((n) => n.padStart(32, "0"));
+    const now = Date.now();
+    await core.applyLocal({ op: "list.create", sid: L, name: "Errands" });
+    await core.applyLocal({ op: "list.create", sid: L2, name: "Later" });
+    await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Buy stamps", body: "at the post office" }, order: new Date(now).toISOString(), now_ms: now });
+    await core.applyLocal({ op: "task.create", sid: T2, list: L, fields: { title: "Ticket EX-42" }, order: new Date(now - 1000).toISOString(), now_ms: now });
+    await core.applyLocal({ op: "step.create", sid: S1, task: T, title: "Find wallet", checked: false, now_ms: now });
+    await core.applyLocal({ op: "step.create", sid: S2, task: T, title: "Walk there", checked: false, now_ms: now + 1 });
+    await core.applyLocal({ op: "step.order", step: S1, order: new Date(now + 5000).toISOString() });
+    await core.applyLocal({ op: "link.create", sid: K, task: T, url: "https://example.com/stamps", title: "Stamp shop" });
+    await core.applyLocal({ op: "attachment.create", sid: A, task: T, name: "list.txt", size: 12, content_type: "text/plain" });
+    const label = async (name: string, args: Record<string, unknown>) => [name, await call(name, args)] as const;
+
+    // get_task: the row with steps, links and attachments, as $expand gives them.
+    const task = await call("get_task", { task_id: T, include_my_day: true, include_checklist_order: true });
+    expect(task.isError).toBe(false);
+    expect(task.result).toMatchObject({
+      ok: true, list_id: L,
+      task: {
+        id: T, title: "Buy stamps", body: { content: "at the post office", contentType: "text" },
+        linkedResources: [{ id: K, webUrl: "https://example.com/stamps", displayName: "Stamp shop" }],
+        attachments: [{ "@odata.type": "#microsoft.graph.taskFileAttachment", id: A, name: "list.txt", contentType: "text/plain", size: 12 }],
+      },
+      my_day: { committed_day: null, committed_order: null },
+    });
+    expect(task.result.task.checklistItems.map((i: { id: string }) => i.id)).toEqual([S1, S2]);
+    expect(task.result.task.checklistItems[0].orderDateTime).not.toBeNull();
+    expect(await label("get_task", { list: "Later", task_id: T })).toEqual(["get_task", { isError: true, result: expect.objectContaining({ reason: "task_not_found" }) }]);
+    expect(await label("get_task", { task_id: "f".repeat(32) })).toEqual(["get_task", { isError: true, result: expect.objectContaining({ reason: "list_required" }) }]);
+
+    const steps = await call("list_checklist_items", { task_id: T });
+    expect(steps.result).toMatchObject({ ok: true, list_id: L, task_id: T, ordered: true, count: 2, items: [{ id: S1, displayName: "Find wallet" }, { id: S2, orderDateTime: null }] });
+
+    const links = await call("list_linked_resources", { task_id: T });
+    expect(links.result).toMatchObject({ ok: true, list_id: L, task_id: T, count: 1, linked_resources: [{ id: K, webUrl: "https://example.com/stamps" }] });
+    expect((await call("get_linked_resource", { task_id: T, resource_id: K })).result).toMatchObject({ ok: true, linked_resource: { id: K, displayName: "Stamp shop" } });
+    expect(await label("get_linked_resource", { task_id: T, resource_id: S1 })).toEqual(["get_linked_resource", { isError: true, result: expect.objectContaining({ reason: "linked_resource_not_found" }) }]);
+
+    const atts = await call("list_attachments", { task_id: T });
+    expect(atts.result).toMatchObject({ ok: true, list_id: L, task_id: T, count: 1, attachments: [{ id: A, name: "list.txt", size: 12 }] });
+
+    // extract_links: the rules run over the row; a match is written through the local link op.
+    await storeLinkRules(env, LinkRulesConfigSchema.parse({ rules: [{ id: "ticket", pattern: "EX-(\\d+)", url_template: "https://tickets.example.com/$1", application_name: "Tickets" }] }));
+    const dry = await call("extract_links", { list: "Errands", task_id: T2, dry_run: true });
+    expect(dry.result).toMatchObject({ ok: true, dry_run: true, match_count: 1 });
+    const made = await call("extract_links", { list: "Errands", task_id: T2 });
+    expect(made.result).toMatchObject({ ok: true, dry_run: false, created: [{ url: "https://tickets.example.com/42" }], skipped: [], failed: [] });
+    expect((await call("list_linked_resources", { task_id: T2 })).result).toMatchObject({
+      count: 1, linked_resources: [{ webUrl: "https://tickets.example.com/42", applicationName: "Tickets", externalId: "EX-42" }],
+    });
+    const updated = await call("update_linked_resource", { task_id: T, resource_id: K, application_name: "Shop", external_id: "S-1" });
+    expect(updated.result).toMatchObject({ ok: true, linked_resource: { id: K, applicationName: "Shop", externalId: "S-1" } });
+    expect((await call("update_linked_resource", { task_id: T, resource_id: K, external_id: null })).result.linked_resource).not.toHaveProperty("externalId");
+    expect((await call("extract_links", { list: "Errands", task_id: T })).result).toMatchObject({ ok: true, created: [], skipped: [] });
+    expect(await label("extract_links", { list: "Later", task_id: T })).toEqual(["extract_links", { isError: true, result: expect.objectContaining({ reason: "task_not_found" }) }]);
+
+    expect((await call("find_task_list", { task_id: T })).result).toMatchObject({ ok: true, source: "index", list_id: L });
+    expect(await label("find_task_list", { task_id: "f".repeat(32) })).toEqual(["find_task_list", { isError: true, result: expect.objectContaining({ reason: "task_not_found" }) }]);
+
+    // A local list never gets a delta link; list_tasks serves it from the index anyway.
+    const page = await call("list_tasks", { list: "Errands" });
+    expect(page.result).toMatchObject({ ok: true, source: "index", count: 2 });
+    expect((await call("list_tasks", { list: "Later" })).result).toMatchObject({ ok: true, source: "index", count: 0 });
+    expect((await call("get_list", { list: "Later" })).result).toMatchObject({ ok: true, list: { id: L2 } });
+
+    const manual = await call("list_tasks_by_manual_order", { list: "Errands" });
+    expect(manual.result).toMatchObject({ ok: true, list_id: L, count: 2, truncated: false });
+    expect(manual.result.tasks.map((t: { task_id: string }) => t.task_id)).toEqual([T, T2]);
+    expect(manual.result.tasks[0]).toMatchObject({ title: "Buy stamps", status: "notStarted" });
+
+    expect(fetched).toEqual([]);
+  });
+
+  it("the tool layer's token provider refuses in local mode, even with tokens stored", async () => {
+    const { env, fetched } = await localHarness();
+    await storeTokens(env, { access_token: "a", refresh_token: "r", expires_at: Date.now() + 3_600_000, scope: SCOPES, obtained_at: Date.now() });
+    const tools = __tokenProviderForTest({ env });
+    for (const [name, call] of [["getAccessToken", () => tools.getAccessToken()], ["forceRefresh", () => tools.forceRefresh()]] as const) {
+      await expect(call(), name).rejects.toThrow("unavailable_in_local_mode");
+    }
+    expect(fetched).toEqual([]);
+  });
+
+  it("a token refusal in local mode answers unavailable_in_local_mode, not a sign-in hint", () => {
+    const text = (r: ReturnType<typeof reauthResponse>) => (r.content[0] as { text: string }).text;
+    const local = JSON.parse(text(reauthResponse(new ReauthRequiredError("unavailable_in_local_mode"))));
+    expect(local).toMatchObject({ ok: false, reason: "unavailable_in_local_mode" });
+    expect(local.hint).not.toMatch(/sign in/i);
+    const graph = JSON.parse(text(reauthResponse(new ReauthRequiredError("invalid_grant"))));
+    expect(graph).toMatchObject({ ok: false, reason: "reauth_required" });
   });
 
   it("My Day tools run without ENABLE_MY_DAY or a Substrate token", async () => {

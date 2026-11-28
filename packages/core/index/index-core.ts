@@ -1118,6 +1118,23 @@ export class IndexCore implements TokenProvider {
       .toArray();
   }
 
+  // A task's attachments as stored, oldest first. In local mode this is the
+  // only record of them; the MCP attachment reads build Graph's shape from it.
+  getAttachments(taskId: string): Array<{
+    attachment_id: string; name: string | null; size: number | null; content_type: string | null;
+    kind: string | null; modified_at: number | null;
+  }> {
+    return this.#sql
+      .exec<{
+        attachment_id: string; name: string | null; size: number | null; content_type: string | null;
+        kind: string | null; modified_at: number | null;
+      }>(
+        "SELECT attachment_id, name, size, content_type, kind, modified_at FROM attachments WHERE task_id = ? ORDER BY modified_at, attachment_id",
+        taskId,
+      )
+      .toArray();
+  }
+
   // Human-readable task title + owning list name for a task id, or null if the
   // task isn't indexed. Used to label the web upload page (create_upload_link)
   // so it shows the task name instead of the opaque Graph id.
