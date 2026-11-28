@@ -109,6 +109,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   syncCursor(...a: Parameters<IndexCore["syncCursor"]>) { return this.#core.syncCursor(...a); }
   adoptSid(...a: Parameters<IndexCore["adoptSid"]>) { return this.#core.adoptSid(...a); }
   reserveSid(...a: Parameters<IndexCore["reserveSid"]>) { return this.#core.reserveSid(...a); }
+  applyLocal(...a: Parameters<IndexCore["applyLocal"]>) { return this.#core.applyLocal(...a); }
   createCandidates(...a: Parameters<IndexCore["createCandidates"]>) { return this.#core.createCandidates(...a); }
   forgetSubresources(...a: Parameters<IndexCore["forgetSubresources"]>) { return this.#core.forgetSubresources(...a); }
   setStepOrder(...a: Parameters<IndexCore["setStepOrder"]>) { return this.#core.setStepOrder(...a); }

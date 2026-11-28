@@ -27,6 +27,7 @@ import { GraphClient, looksImmutable, GraphError, type TokenProvider } from "../
 import { followToTerminal, type DeltaRow } from "../graph/delta";
 import { encodeCursor, decodeCursor } from "../util/cursor";
 import { log } from "../log";
+import { applyLocalChange, type LocalChange, type LocalResult } from "./local-writes";
 import type { AlarmScheduler, AppEnv, ChangeNotifier, SqlDb, SqlValue, StateStore, Transact } from "../ports";
 import {
   SCHEMA_DDL,
@@ -2389,6 +2390,18 @@ export class IndexCore implements TokenProvider {
       );
       return true;
     });
+  }
+
+  // Local mode: apply one write to the index itself, in one transaction, so
+  // the change and its feed rows land together or not at all. Refused unless
+  // the stored source is "local" (a Graph-mode index is written through
+  // Microsoft). The decision is async (the stored source is read from state);
+  // the transaction is synchronous.
+  async applyLocal(change: LocalChange): Promise<LocalResult> {
+    if ((await this.syncSource()).stored !== "local") return { ok: false, reason: "not_local" };
+    return this.#transact(() =>
+      applyLocalChange(this.#sql, change, { mintSid: () => crypto.randomUUID().replaceAll("-", "") }),
+    );
   }
 
   // For the ambiguous-create recovery: when the mirror first saw each Graph
