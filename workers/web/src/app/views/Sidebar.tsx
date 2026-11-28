@@ -82,6 +82,16 @@ export function afterListDelete(route: Route, deletedSid: string, openTaskList: 
   return rest;
 }
 
+/**
+ * Whether a pointerleave on the ⋯ button means the press won't end in a
+ * click. Only for a mouse: a touch or pen pointer leaves after every tap,
+ * between pointerup and the click, so clearing then would make a tap on ⋯
+ * reopen the menu it should close.
+ */
+export function leaveEndsPress(pointerType: string): boolean {
+  return pointerType === "mouse";
+}
+
 type Dialog =
   | { kind: "create_list"; groupId: string | null }
   | { kind: "create_group" }
@@ -214,8 +224,8 @@ export function Sidebar({
               pressedOpen.current = open ? entry.id : null;
             }}
             // A press dragged off the button ends with no click to clear it.
-            onPointerLeave={() => {
-              pressedOpen.current = null;
+            onPointerLeave={(e) => {
+              if (leaveEndsPress(e.pointerType)) pressedOpen.current = null;
             }}
             onPointerCancel={() => {
               pressedOpen.current = null;

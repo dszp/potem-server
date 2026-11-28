@@ -6,7 +6,7 @@ import { MirrorStore } from "../sync/store.ts";
 import type { Edits } from "./edits.ts";
 import type { Route } from "./route.ts";
 import { nameFromInput } from "./views/NamePrompt.tsx";
-import { Sidebar, afterListDelete, confirmDelete, deleteMessage, openTaskListId } from "./views/Sidebar.tsx";
+import { Sidebar, afterListDelete, confirmDelete, deleteMessage, leaveEndsPress, openTaskListId } from "./views/Sidebar.tsx";
 import { menuItems, nextItem } from "./views/SidebarMenu.tsx";
 
 function listData(over: Partial<FeedList> = {}): FeedList {
@@ -135,6 +135,17 @@ describe("openTaskListId", () => {
       today: "2026-11-27", defaultListId: "A",
     });
     expect(openTaskListId({ view: "smart", list: "all", task: "new" }, p)).toBe("A");
+  });
+});
+
+describe("leaveEndsPress", () => {
+  it("is true for a mouse, whose pointer leaving the button means the press was dragged off", () => {
+    expect(leaveEndsPress("mouse")).toBe(true);
+  });
+
+  it("is false for touch and pen, whose pointer leaves after every tap, before the click", () => {
+    expect(leaveEndsPress("touch")).toBe(false);
+    expect(leaveEndsPress("pen")).toBe(false);
   });
 });
 
