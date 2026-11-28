@@ -196,19 +196,68 @@ export function neighborAfterRemoval(ids: readonly string[], removed: string): s
 
 // ---------------------------------------------------------------- notices
 
-// What a refused edit was, for the notice: the words after "Couldn't".
+// What a refused edit was, for the notice: the words after "Couldn't". An op
+// the web app doesn't send (link.*, theme_image.delete, settings.update)
+// falls back to "save".
 const NOTICE_ACTIONS: Partial<Record<Op, string>> = {
+  "list.create": "add the list",
+  "list.update": "save the list",
+  "list.delete": "delete the list",
+  "list.reorder": "move the list",
+  "list_group.create": "add the group",
+  "list_group.update": "rename the group",
+  "list_group.delete": "delete the group",
+  "list_group.reorder": "move the group",
   "task.create": "add the task",
   "task.update": "save",
   "task.delete": "delete the task",
   "task.move": "move the task",
+  "task.reorder": "move the task",
   "myday.add": "add the task to My Day",
   "myday.remove": "remove the task from My Day",
+  "myday.reorder": "move the task in My Day",
   "step.create": "add the step",
   "step.update": "save the step",
   "step.delete": "delete the step",
+  "step.reorder": "move the step",
   "attachment.delete": "delete the file",
 };
+
+type Subject = "task" | "step" | "list" | "group" | "file";
+
+// What the op acts on, from its prefix (myday.* acts on a task).
+function subjectOf(op: Op): Subject {
+  const prefix = op.slice(0, op.indexOf("."));
+  if (prefix === "list") return "list";
+  if (prefix === "list_group") return "group";
+  if (prefix === "step") return "step";
+  if (prefix === "attachment") return "file";
+  return "task";
+}
+
+// Where to look after an ambiguous create (SYNC-API 5.4).
+const CHECK_WHERE: Record<Subject, string> = { task: "the list", step: "the task", list: "the sidebar", group: "the sidebar", file: "the task" };
+
+// The server's not-found reasons (packages/core/ops) and the thing each one
+// names: the server reports a missing group by these even on a list op.
+const NOT_FOUND: Record<string, Subject> = {
+  unknown_list_group: "group",
+  list_group_not_found: "group",
+  list_not_found: "list",
+  task_not_found: "task",
+};
+
+// A reorder whose neighbour (SYNC-API 5.2 `position`) the server couldn't use:
+// it moved, was deleted, or isn't beside the item any more.
+const POSITION_REFUSALS = new Set([
+  "unknown_reference",
+  "reference_not_sibling",
+  "reference_has_no_order",
+  "reference_not_in_list",
+  "reference_not_found",
+  "reference_not_on_my_day",
+  "reference_has_no_committed_order",
+]);
 
 /**
  * The notice for an edit the server refused (SYNC-API 5.3 `rejected`, a
@@ -236,7 +285,7 @@ const FIELD_NAMES: Record<string, string> = {
  */
 export function noticeText(op: Op, error: string, fields: readonly string[] = []): string {
   const action = NOTICE_ACTIONS[op] ?? "save";
-  const subject = op.startsWith("step.") ? "step" : op.startsWith("attachment.") ? "file" : "task";
+  const subject = subjectOf(op);
   if (error === "superseded") {
     const names = op.startsWith("task.") ? fields.map((f) => FIELD_NAMES[f] ?? f) : [`the ${subject}`];
     const what = names.length > 0 ? names.join(" and ") : `the ${subject}`;
@@ -244,10 +293,15 @@ export function noticeText(op: Op, error: string, fields: readonly string[] = []
   }
   if (error === "note_changed") return "Couldn't save your note: the task changed elsewhere.";
   if (error === "ambiguous_create") {
-    return `Couldn't confirm the new ${subject}: it may have been added twice. Check the list.`;
+    return `Couldn't confirm the new ${subject}: it may have been added twice. Check ${CHECK_WHERE[subject]}.`;
   }
+  const gone = error === "deleted" ? subject : Object.hasOwn(NOT_FOUND, error) ? NOT_FOUND[error] : undefined;
   let reason: string;
-  if (error === "deleted") reason = action.includes(subject) ? "it was deleted elsewhere" : `the ${subject} was deleted elsewhere`;
+  if (gone !== undefined) reason = gone === subject && action.includes(subject) ? "it was deleted elsewhere" : `the ${gone} was deleted elsewhere`;
+  else if (POSITION_REFUSALS.has(error)) reason = "the order changed elsewhere. Try again";
+  else if (error === "list_appearance_unavailable") reason = "this server can't change list order, groups or colors";
+  else if (error === "default_list") reason = "the default list can't be moved or grouped";
+  else if (error === "task_not_on_my_day") reason = "it's no longer in My Day";
   else if (error === "list_excluded") reason = "that list doesn't sync";
   else if (error === "too_large") reason = "the edit is too large to send";
   else if (error === "no_default_list") reason = "no default list yet";

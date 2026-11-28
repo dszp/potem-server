@@ -15,6 +15,8 @@ const tick = async () => {
 
 function harness(opts: { pull?: () => Promise<void>; holdSleeps?: boolean } = {}) {
   const sent: Sent[] = [];
+  // Tasks the server doesn't have yet; every other task is ready.
+  const notReady = new Set<string>();
   const sleeps: number[] = [];
   // With holdSleeps, a backoff lasts until wake() is called.
   const sleepers: Array<() => void> = [];
@@ -40,6 +42,7 @@ function harness(opts: { pull?: () => Promise<void>; holdSleeps?: boolean } = {}
       return opts.holdSleeps ? new Promise<void>((r) => sleepers.push(r)) : Promise.resolve();
     },
     now: () => clock,
+    ready: (taskId) => !notReady.has(taskId),
     newSid: () => `sid-${++n}`,
     onDone: (u) => done.push(`${u.sid}:${u.state}`),
   });
@@ -47,6 +50,7 @@ function harness(opts: { pull?: () => Promise<void>; holdSleeps?: boolean } = {}
     uploader, sent, sleeps, done, pulls: () => pulls,
     wake: () => sleepers.shift()?.(),
     advance: (ms: number) => (clock += ms),
+    notReady,
   };
 }
 
@@ -54,6 +58,64 @@ const file = (name: string, text = "made-up bytes") => new File([text], name, { 
 const applied = (sid: string) => ({ status: "applied", sid, cursor: "9" });
 
 describe("createUploader", () => {
+  it("holds an upload until the server has its task, then sends it on recheck", async () => {
+    const h = harness();
+    h.notReady.add("task-new");
+    const u = h.uploader.add("task-new", file("a.txt"));
+    expect(u).toMatchObject({ state: "waiting" });
+    await tick();
+    h.uploader.recheck();
+    await tick();
+    expect(h.sent).toEqual([]);
+    expect(h.uploader.unsent()).toBe(1);
+    h.notReady.delete("task-new");
+    h.uploader.recheck();
+    await tick();
+    expect(h.sent.map((s) => s.req.taskId)).toEqual(["task-new"]);
+    h.sent[0]!.answer(200, applied("sid-1"));
+    await tick();
+    h.uploader.recheck();
+    await tick();
+    expect(h.sent).toHaveLength(1);
+    expect(h.uploader.pending()).toEqual([]);
+  });
+
+  it("sends an upload for a ready task past one that is held", async () => {
+    const h = harness();
+    h.notReady.add("task-new");
+    h.uploader.add("task-new", file("held.txt"));
+    h.uploader.add("task-1", file("ready.txt"));
+    await tick();
+    expect(h.sent.map((s) => s.req.name)).toEqual(["ready.txt"]);
+    expect(h.uploader.pending().map((u) => u.state)).toEqual(["waiting", "sending"]);
+  });
+
+  it("abandon() fails a held upload as unknown_task without sending it", async () => {
+    const h = harness();
+    h.notReady.add("task-new");
+    h.uploader.add("task-new", file("a.txt"));
+    h.uploader.add("task-1", file("b.txt"));
+    await tick();
+    h.uploader.abandon("task-new");
+    await tick();
+    expect(h.sent.map((s) => s.req.taskId)).toEqual(["task-1"]);
+    expect(h.uploader.pending()[0]).toMatchObject({ sid: "sid-1", state: "failed", error: "unknown_task" });
+    expect(h.done).toEqual(["sid-1:failed"]);
+    // A later recheck doesn't revive it.
+    h.notReady.delete("task-new");
+    h.uploader.recheck();
+    await tick();
+    expect(h.sent.map((s) => s.req.taskId)).toEqual(["task-1"]);
+  });
+
+  it("abandon() leaves an upload alone once it has been sent", async () => {
+    const h = harness();
+    h.uploader.add("task-1", file("a.txt"));
+    await tick();
+    h.uploader.abandon("task-1");
+    expect(h.uploader.pending()[0]?.state).toBe("sending");
+  });
+
   it("sends one upload at a time, in the order they were added", async () => {
     const h = harness();
     const a = h.uploader.add("task-1", file("first.txt"));

@@ -63,7 +63,14 @@ interface Posted {
   body: { client_id: string; mutations: Mutation[] };
 }
 
-function setup(opts: { answer?: (body: Posted["body"]) => Response | Promise<Response>; storage?: ReturnType<typeof memoryStorage> | null } = {}) {
+function setup(
+  opts: {
+    answer?: (body: Posted["body"]) => Response | Promise<Response>;
+    storage?: ReturnType<typeof memoryStorage> | null;
+    pull?: (store: MirrorStore) => void;
+    upload?: (taskId: string) => Promise<Response>;
+  } = {},
+) {
   const store = new MirrorStore();
   store.applyPage([list("L1"), list("DEF", { wellknown: "defaultList" }), task("t1")]);
   const posted: Posted[] = [];
@@ -74,7 +81,7 @@ function setup(opts: { answer?: (body: Posted["body"]) => Response | Promise<Res
     return answer(body);
   };
   let today = "2026-11-26";
-  const loader = { today: vi.fn(() => today), pullAfter: vi.fn(async () => {}), info: () => null };
+  const loader = { today: vi.fn(() => today), pullAfter: vi.fn(async () => opts.pull?.(store)), info: () => null };
   const session = fakeSession();
   const storage = opts.storage === undefined ? memoryStorage() : opts.storage;
   let n = 0;
@@ -87,7 +94,7 @@ function setup(opts: { answer?: (body: Posted["body"]) => Response | Promise<Res
     random: () => `u${++n}`,
     now: () => new Date("2026-11-27T12:00:00.000Z"),
     schedule: () => () => {}, // timers never fire; tests flush
-    upload: () => new Promise<Response>(() => {}), // never answers
+    upload: (req) => (opts.upload ? opts.upload(req.taskId) : new Promise<Response>(() => {})), // default: never answers
   });
   return { store, posted, loader, session, storage, editing, setToday: (d: string) => (today = d) };
 }
@@ -320,6 +327,86 @@ describe("createEditing: sign-out", () => {
     const { editing, session } = setup();
     session.end();
     expect(editing.discarded()).toBe(0);
+  });
+});
+
+describe("createEditing: uploads to a task the server doesn't have yet", () => {
+  const tick = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+  const answered = () => new Promise<Response>(() => {});
+
+  it("holds the upload while the task's create is unsent, and sends it once a pull brings the task", async () => {
+    const uploaded: string[] = [];
+    let sid = "";
+    const { editing } = setup({
+      pull: (store) => store.applyPage([task(sid)]),
+      upload: (taskId) => (uploaded.push(taskId), answered()),
+    });
+    sid = editing.edits.addTask("New", { view: "list", id: "L1" })!;
+    expect(editing.uploads.add(sid, new File(["made-up"], "a.txt"))).toMatchObject({ state: "waiting" });
+    await tick();
+    expect(uploaded).toEqual([]);
+    await editing.outbox.flush();
+    await tick();
+    expect(uploaded).toEqual([sid]);
+  });
+
+  it("fails the upload without sending it when the server rejects the task's create", async () => {
+    const uploaded: string[] = [];
+    const { editing } = setup({
+      answer: (b) => json({ cursor: "c", results: b.mutations.map((m) => ({ id: m.id, status: "rejected", error: "list_excluded" })) }),
+      upload: (taskId) => (uploaded.push(taskId), answered()),
+    });
+    const sid = editing.edits.addTask("New", { view: "list", id: "L1" })!;
+    editing.uploads.add(sid, new File(["made-up"], "a.txt"));
+    await editing.outbox.flush();
+    await tick();
+    expect(uploaded).toEqual([]);
+    expect(editing.uploads.pending()).toMatchObject([{ taskId: sid, state: "failed", error: "unknown_task" }]);
+  });
+
+  it("fails the upload when the create was applied but the pull after it doesn't have the task", async () => {
+    const uploaded: string[] = [];
+    const { editing } = setup({ upload: (taskId) => (uploaded.push(taskId), answered()) });
+    const sid = editing.edits.addTask("New", { view: "list", id: "L1" })!;
+    editing.uploads.add(sid, new File(["made-up"], "a.txt"));
+    await editing.outbox.flush();
+    await tick();
+    expect(uploaded).toEqual([]);
+    expect(editing.uploads.pending()).toMatchObject([{ taskId: sid, state: "failed", error: "unknown_task" }]);
+  });
+
+  it("keeps holding an upload whose create is still unsent when an earlier batch's pull ends", async () => {
+    const uploaded: string[] = [];
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    let sid = "";
+    const { editing, loader } = setup({
+      // Every pull but the first (below) brings the new task.
+      pull: (store) => store.applyPage([task(sid)]),
+      // The first batch (the rename) waits until released; the create goes after it.
+      answer: async (b) => {
+        if (b.mutations.some((m) => m.op === "task.update")) await gate;
+        return json(applied(b.mutations));
+      },
+      upload: (taskId) => (uploaded.push(taskId), answered()),
+    });
+    editing.edits.rename("t1", "Renamed");
+    const flushing = editing.outbox.flush();
+    await tick();
+    sid = editing.edits.addTask("New", { view: "list", id: "L1" })!;
+    editing.uploads.add(sid, new File(["made-up"], "a.txt"));
+    loader.pullAfter.mockImplementationOnce(async () => {
+      // The rename's pull: the create is still in the queue.
+      expect(editing.outbox.unsent().map((m) => m.op)).toContain("task.create");
+    });
+    release();
+    await flushing;
+    await tick();
+    // Had the first pull failed it, the second pull couldn't have sent it.
+    expect(loader.pullAfter).toHaveBeenCalledTimes(2);
+    expect(uploaded).toEqual([sid]);
   });
 });
 

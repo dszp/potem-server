@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   menus (⋯ or right-click) create, rename and delete lists and groups. Drag and drop reorders
   tasks in list views and My Day, steps, lists and groups, with a keyboard handle; arranging
   lists and groups needs `capabilities.list_appearance_write`. Files can be uploaded (one at a
-  time, up to 25 MiB, retried with the same sid) and deleted after a confirmation; unsent
-  uploads count in the leave-page warning and at sign-out. A repeat editor offers the Apple
+  time, up to 25 MiB, retried with the same sid; a file added to a task still being created
+  waits until the server has the task) and deleted after a confirmation; unsent uploads count in the leave-page warning and at sign-out. A repeat editor offers the Apple
   app's five presets and Custom. An Appearance select beside Sign out picks Light, Dark or
   System, stored in the browser under `potem.theme` and applied before the first paint.
   Pending reorders and list and group edits show at once, at the place the server will put

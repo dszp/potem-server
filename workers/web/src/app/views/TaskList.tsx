@@ -363,7 +363,7 @@ export function TaskList({
       )}
       {confirmDelete !== null && (
         <ConfirmDialog
-          message={`Delete "${store.task(confirmDelete)?.title ?? "this task"}"?`}
+          message={`Delete “${store.task(confirmDelete)?.title ?? "this task"}”?`}
           confirmLabel="Delete"
           onConfirm={() => deleteTask(confirmDelete)}
           onCancel={() => setConfirmDelete(null)}

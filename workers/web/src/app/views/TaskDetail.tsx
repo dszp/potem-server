@@ -397,7 +397,7 @@ export function TaskDetail({
       )}
       {edits && confirmDelete && (
         <ConfirmDialog
-          message={`Delete "${t.title}"?`}
+          message={`Delete “${t.title}”?`}
           confirmLabel="Delete"
           onCancel={() => setConfirmDelete(false)}
           onConfirm={() => {

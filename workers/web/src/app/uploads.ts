@@ -6,6 +6,12 @@
 // no URL, header or fetch.
 //
 // - One upload is in flight at a time; the rest wait in the order added.
+// - An upload waits until the server has its task (`ready`): a task whose
+//   task.create is still in the outbox would answer 404 unknown_task. Uploads
+//   don't go through the outbox, so nothing else orders them after the
+//   create. A held upload doesn't block the ones behind it. The page calls
+//   recheck() when the store changes and abandon() when the task will never
+//   arrive (its create was rejected, or a pull after the create lacks it).
 // - A retry sends the same sid and the same bytes: the sid is what lets the
 //   server answer a repeat with the first result instead of attaching twice.
 // - A network failure (send throws), a 502 or 503, or a 409 in_progress is
@@ -67,6 +73,8 @@ export interface UploaderDeps {
   /** A pull that starts after this call (loader.pullAfter). */
   pullAfter(): Promise<void>;
   sleep(ms: number): Promise<void>;
+  /** Whether the server has the task, so an upload to it can go. */
+  ready(taskId: string): boolean;
   /** Milliseconds now, for the 5-minute give-up; defaults to Date.now. */
   now?(): number;
   newSid(): string;
@@ -81,6 +89,10 @@ export interface Uploader {
   pending(): readonly Upload[];
   /** How many the server hasn't answered yet: what closing the tab or signing out would lose. */
   unsent(): number;
+  /** Sends the held uploads whose task the server now has. */
+  recheck(): void;
+  /** Fails the not-yet-sent uploads to a task the server will never have, as unknown_task. */
+  abandon(taskId: string): void;
   /** Forgets a failed or waiting upload, cancelling its retry. One whose request is open can't be called back. */
   dismiss(sid: string): void;
   /** Forgets everything and stops; returns how many were unsent. */
@@ -212,7 +224,8 @@ export function createUploader(deps: UploaderDeps): Uploader {
       for (;;) {
         // An item not yet started: one in a backoff is `waiting` too, but its
         // own sendOne is the run's current await, so it is never picked here.
-        const next = items.find((i) => i.upload.state === "waiting" && !i.started);
+        // An upload whose task the server doesn't have yet is skipped; recheck() runs again.
+        const next = items.find((i) => i.upload.state === "waiting" && !i.started && deps.ready(i.upload.taskId));
         if (stopped || next === undefined) return;
         next.started = true;
         await sendOne(next);
@@ -236,6 +249,14 @@ export function createUploader(deps: UploaderDeps): Uploader {
       changed();
       if (!running) void run();
       return item.upload;
+    },
+    recheck() {
+      if (!running && !stopped) void run();
+    },
+    abandon(taskId) {
+      for (const i of items) {
+        if (i.upload.taskId === taskId && !i.started && i.upload.state === "waiting") fail(i, "unknown_task");
+      }
     },
     pending: () => shown,
     unsent: () => items.filter((i) => i.upload.state !== "failed" && !i.answered).length,

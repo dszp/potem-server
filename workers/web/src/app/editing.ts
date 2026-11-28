@@ -192,7 +192,8 @@ export function createEditing(deps: EditingDeps): Editing {
   const outbox = createOutbox({
     send: (batch) => sendMutations(bff, id, batch),
     // Not reload(): a pull already in flight may predate the server's write.
-    pull: () => loader.pullAfter(),
+    // After it, a held upload whose task is still missing will never go.
+    pull: () => loader.pullAfter().then(abandonLostUploads),
     now: deps.now ?? (() => new Date()),
     random,
     schedule,
@@ -217,13 +218,30 @@ export function createEditing(deps: EditingDeps): Editing {
   store.subscribe("lists", refreshContext);
 
   // A failed upload is shown beside the task's files (TaskDetail), not as a
-  // notice, so the uploader needs no onDone here.
+  // notice, so the uploader needs no onDone here. An upload waits until the
+  // base (the server's state) has its task, and is rechecked whenever the
+  // store's tasks change: the pull that brings a new task notifies "tasks".
   const uploads = createUploader({
     send: deps.upload ?? ((req) => sendUpload(bff, req)),
     pullAfter: () => loader.pullAfter(),
     sleep: (ms) => new Promise<void>((resolve) => void schedule(resolve, ms)),
+    ready: (taskId) => store.baseTask(taskId) !== undefined,
     newSid: random,
   });
+  store.subscribe("tasks", () => uploads.recheck());
+
+  // Runs after each of the outbox's pulls has succeeded. A held upload whose
+  // task the base still lacks, with no task.create for it left in the queue,
+  // is for a task the server doesn't have: the create was applied and the
+  // task deleted since, or it was rejected (onRejected below catches that
+  // sooner). Only after a successful pull: during one, a 410 resync empties
+  // the base for a moment.
+  function abandonLostUploads(): void {
+    const creating = new Set(outbox.unsent().filter((m) => m.op === "task.create").map((m) => m.sid));
+    for (const u of uploads.pending()) {
+      if (u.state === "waiting" && !creating.has(u.taskId) && store.baseTask(u.taskId) === undefined) uploads.abandon(u.taskId);
+    }
+  }
 
   // Registered before the app renders, so the count is set before the
   // signed-out screen reads it. endSession has already cleared and sealed the
@@ -243,6 +261,8 @@ export function createEditing(deps: EditingDeps): Editing {
   // would otherwise stay until dismissed.
   const recover = (text: unknown) => (typeof text === "string" && text !== "" ? { recoverText: text } : {});
   outbox.onRejected((m, r) => {
+    // The task will never reach the server, so neither will its uploads.
+    if (m.op === "task.create") uploads.abandon(m.sid);
     const body = m.op === "task.update" ? (m.fields?.["body"] as { content?: unknown } | null | undefined) : undefined;
     notices.add({ op: m.op, sid: m.sid, error: r.error, ...recover(body?.content) });
   });

@@ -57,7 +57,7 @@ const READ_PATHS = [
   "link-rules",
   "lists/excluded",
 ].map((p) => new RegExp(`^${p}$`));
-/** The one sync API path the web app writes to. */
+/** The mutations path: the web app's edits. Uploads go to UPLOAD_PATH. */
 const MUTATIONS_PATH = "sync/mutations";
 /**
  * The largest mutation batch passed on: the server's own limit

@@ -618,7 +618,62 @@ describe("noticeText", () => {
     expect(noticeText("myday.add", "refused")).toBe("Couldn't add the task to My Day: the server refused it.");
     expect(noticeText("task.update", "invalid_field:title")).toBe("Couldn't save: the server refused it.");
     expect(noticeText("step.create", "graph_403")).toBe("Couldn't add the step: the server refused it.");
-    expect(noticeText("list.create", "something_new")).toBe("Couldn't save: the server refused it.");
+    expect(noticeText("list.create", "something_new")).toBe("Couldn't add the list: the server refused it.");
+  });
+
+  it("names the action and the list, group, task or step for the sidebar and reorder ops", () => {
+    expect(noticeText("list.create", "refused")).toBe("Couldn't add the list: the server refused it.");
+    expect(noticeText("list.update", "refused")).toBe("Couldn't save the list: the server refused it.");
+    expect(noticeText("list.delete", "refused")).toBe("Couldn't delete the list: the server refused it.");
+    expect(noticeText("list.reorder", "refused")).toBe("Couldn't move the list: the server refused it.");
+    expect(noticeText("list_group.create", "refused")).toBe("Couldn't add the group: the server refused it.");
+    expect(noticeText("list_group.update", "refused")).toBe("Couldn't rename the group: the server refused it.");
+    expect(noticeText("list_group.delete", "refused")).toBe("Couldn't delete the group: the server refused it.");
+    expect(noticeText("list_group.reorder", "refused")).toBe("Couldn't move the group: the server refused it.");
+    expect(noticeText("task.reorder", "refused")).toBe("Couldn't move the task: the server refused it.");
+    expect(noticeText("myday.reorder", "refused")).toBe("Couldn't move the task in My Day: the server refused it.");
+    expect(noticeText("step.reorder", "refused")).toBe("Couldn't move the step: the server refused it.");
+  });
+
+  it("says which thing was deleted elsewhere", () => {
+    expect(noticeText("list.delete", "deleted")).toBe("Couldn't delete the list: it was deleted elsewhere.");
+    expect(noticeText("list.update", "deleted")).toBe("Couldn't save the list: it was deleted elsewhere.");
+    expect(noticeText("list_group.update", "deleted")).toBe("Couldn't rename the group: it was deleted elsewhere.");
+    expect(noticeText("task.reorder", "deleted")).toBe("Couldn't move the task: it was deleted elsewhere.");
+    expect(noticeText("step.reorder", "deleted")).toBe("Couldn't move the step: it was deleted elsewhere.");
+    expect(noticeText("list.update", "unknown_list_group")).toBe("Couldn't save the list: the group was deleted elsewhere.");
+    expect(noticeText("list.update", "list_group_not_found")).toBe("Couldn't save the list: the group was deleted elsewhere.");
+    expect(noticeText("list_group.delete", "list_group_not_found")).toBe("Couldn't delete the group: it was deleted elsewhere.");
+  });
+
+  it("confirms a new list or group in the sidebar, and a new step in its task", () => {
+    expect(noticeText("list.create", "ambiguous_create")).toBe(
+      "Couldn't confirm the new list: it may have been added twice. Check the sidebar.",
+    );
+    expect(noticeText("list_group.create", "ambiguous_create")).toBe(
+      "Couldn't confirm the new group: it may have been added twice. Check the sidebar.",
+    );
+    expect(noticeText("step.create", "ambiguous_create")).toBe(
+      "Couldn't confirm the new step: it may have been added twice. Check the task.",
+    );
+  });
+
+  it("says what to do for the sidebar's and reorder's own refusals", () => {
+    expect(noticeText("list.reorder", "list_appearance_unavailable")).toBe(
+      "Couldn't move the list: this server can't change list order, groups or colors.",
+    );
+    expect(noticeText("list_group.create", "list_appearance_unavailable")).toBe(
+      "Couldn't add the group: this server can't change list order, groups or colors.",
+    );
+    expect(noticeText("list.reorder", "default_list")).toBe("Couldn't move the list: the default list can't be moved or grouped.");
+    expect(noticeText("list.update", "default_list")).toBe("Couldn't save the list: the default list can't be moved or grouped.");
+    for (const error of [
+      "reference_not_sibling", "unknown_reference", "reference_has_no_order", "reference_not_in_list",
+      "reference_not_found", "reference_not_on_my_day", "reference_has_no_committed_order",
+    ]) {
+      expect(noticeText("list.reorder", error), error).toBe("Couldn't move the list: the order changed elsewhere. Try again.");
+    }
+    expect(noticeText("myday.reorder", "task_not_on_my_day")).toBe("Couldn't move the task in My Day: it's no longer in My Day.");
   });
 });
 
