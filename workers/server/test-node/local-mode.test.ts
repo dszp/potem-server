@@ -8,11 +8,11 @@ import { stateStore } from "../src/hosts/node/state-store";
 import { prepareNodeEnv } from "../src/hosts/node/env";
 import { IndexCore } from "@potem/core/index/index-core";
 import type { AppEnv } from "@potem/core/ports";
-import { SCOPES, storeTokens } from "@potem/core/auth/microsoft";
 import { createMcpServer } from "@potem/core/mcp/server";
 import { registerTools } from "@potem/core/mcp/register-tools";
 import { handleDownload } from "@potem/core/upload/download-handler";
 import { handleUpload } from "@potem/core/upload/handler";
+import { handleWebhook } from "@potem/core/subscriptions/webhook-handler";
 import { runLocalModeChecks } from "../test/_local-mode-checks";
 import { memoryBlobs } from "./_memory-blobs";
 
@@ -59,9 +59,6 @@ describe("local mode MCP (node)", () => {
       SYNC_SOURCE: "local",
     });
     expect((await core.syncSource()).stored).toBe("local");
-    // The tool preflight still wants Microsoft tokens; seeded after the source
-    // is decided, so the index stays local.
-    await storeTokens(env, { access_token: "a", refresh_token: "r", expires_at: Date.now() + 3_600_000, scope: SCOPES, obtained_at: Date.now() });
     await core.applyLocal({ op: "list.create", sid: "0".repeat(31) + "1", name: "Errands" });
     const fetched: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -93,7 +90,6 @@ describe("local mode MCP (node)", () => {
       TIMEZONE: "UTC", MS_TENANT_ID: "t", MS_CLIENT_ID: "c", MS_CLIENT_SECRET: "test-secret",
       OWNER_EMAIL: "test-owner@example.com", SYNC_SOURCE: "local", SERVICE_BASE_URL: "https://todo.example.com",
     }, blobs.store);
-    await storeTokens(env, { access_token: "a", refresh_token: "r", expires_at: Date.now() + 3_600_000, scope: SCOPES, obtained_at: Date.now() });
     const [L, T, A] = ["1", "2", "3"].map((n) => n.padStart(32, "0"));
     await core.applyLocal({ op: "list.create", sid: L, name: "Errands" });
     await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Hold file" }, order: new Date().toISOString(), now_ms: Date.now() });
@@ -151,5 +147,102 @@ describe("local mode MCP (node)", () => {
     ] as const) {
       expect([name, (await call(name, { ...args })).result.reason]).toEqual([name, "attachments_unavailable"]);
     }
+  });
+});
+
+describe("local mode: the Microsoft machinery is off (node)", () => {
+  async function localHarness(vars: Record<string, string> = {}) {
+    const { env, core } = await prepareNodeEnv(openDatabase(":memory:"), {
+      TIMEZONE: "America/New_York",
+      MS_TENANT_ID: "test-tenant",
+      MS_CLIENT_ID: "test-client",
+      MS_CLIENT_SECRET: "test-secret",
+      OWNER_EMAIL: "test-owner@example.com",
+      SYNC_SOURCE: "local",
+      ...vars,
+    });
+    const fetched: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      fetched.push(String(input));
+      throw new Error("local mode must not call fetch");
+    }));
+    const server = createMcpServer();
+    registerTools(server, { env });
+    const client = new Client({ name: "t", version: "0" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ text: string }>; isError?: boolean };
+      return { isError: res.isError ?? false, result: JSON.parse(res.content[0].text) as Record<string, any> };
+    };
+    return { env, core, call, fetched };
+  }
+
+  it("webhook answers 404 in local mode", async () => {
+    const { env, fetched } = await localHarness();
+    const waited: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => void waited.push(p), passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const post = new Request("https://todo.example.com/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: [{ subscriptionId: "SUB1", clientState: "x" }] }),
+    });
+    expect((await handleWebhook(post, env, ctx))!.status).toBe(404);
+    expect((await handleWebhook(new Request("https://todo.example.com/webhook"), env, ctx))!.status).toBe(404);
+    expect(waited).toEqual([]);
+    expect(fetched).toEqual([]);
+  });
+
+  it("resync, subscription_status, recreate_subscriptions answer unavailable_in_local_mode", async () => {
+    const { call, fetched } = await localHarness();
+    for (const name of ["resync", "subscription_status", "recreate_subscriptions"]) {
+      expect([name, await call(name)]).toEqual([name, { isError: true, result: expect.objectContaining({ ok: false, reason: "unavailable_in_local_mode" }) }]);
+    }
+    expect(fetched).toEqual([]);
+  });
+
+  it("sync_status reports the source and counts, whoami the owner, with no Graph resources or /me call", async () => {
+    const { core, call, fetched } = await localHarness();
+    await core.applyLocal({ op: "list.create", sid: "0".repeat(31) + "1", name: "Errands" });
+    const status = await call("sync_status");
+    expect(status.result).toMatchObject({ ok: true, source: "local", totals: { lists: 1, tasks: 0 } });
+    expect(status.result).not.toHaveProperty("resources");
+    expect(status.result).not.toHaveProperty("notifications");
+    const who = await call("whoami");
+    expect(who.result).toMatchObject({ ok: true, source: "local", mail: "test-owner@example.com" });
+    expect(fetched).toEqual([]);
+  });
+
+  it("read tools work with no tokens stored", async () => {
+    const { core, call, fetched } = await localHarness();
+    const [L, T] = ["1", "2"].map((n) => n.padStart(32, "0"));
+    await core.applyLocal({ op: "list.create", sid: L, name: "Errands" });
+    await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Buy stamps" }, order: new Date().toISOString(), now_ms: Date.now() });
+    const lists = await call("list_lists");
+    expect(lists).toMatchObject({ isError: false });
+    expect(JSON.stringify(lists.result)).toContain("Errands");
+    const q = await call("query_tasks", {});
+    expect(q.isError).toBe(false);
+    expect(JSON.stringify(q.result)).toContain("Buy stamps");
+    const found = await call("search_tasks", { query: "stamps" });
+    expect(found.isError).toBe(false);
+    expect(JSON.stringify(found.result)).toContain("Buy stamps");
+    const myDay = await call("list_my_day_tasks", {});
+    expect(myDay.isError).toBe(false);
+    expect(fetched).toEqual([]);
+  });
+
+  it("My Day tools run without ENABLE_MY_DAY or a Substrate token", async () => {
+    const { core, call, fetched } = await localHarness({ ENABLE_MY_DAY: "false" });
+    const [L, T] = ["1", "2"].map((n) => n.padStart(32, "0"));
+    await core.applyLocal({ op: "list.create", sid: L, name: "Errands" });
+    await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Buy stamps" }, order: new Date().toISOString(), now_ms: Date.now() });
+    const added = await call("add_to_my_day", { list: "Errands", task_id: T });
+    expect(added).toMatchObject({ isError: false, result: { ok: true } });
+    const day = await call("list_my_day_tasks", {});
+    expect(JSON.stringify(day.result)).toContain("Buy stamps");
+    const removed = await call("remove_from_my_day", { list: "Errands", task_id: T });
+    expect(removed).toMatchObject({ isError: false, result: { ok: true } });
+    expect(fetched).toEqual([]);
   });
 });

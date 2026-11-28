@@ -385,8 +385,24 @@ export class IndexCore implements TokenProvider {
     core.#sourceDecided = Promise.resolve();
   }
 
+  // True when the index is its own source of truth: nothing in it comes from or
+  // goes to Microsoft, so every path that would reach Graph, Substrate or the
+  // token endpoint stops here.
+  async #isLocal(): Promise<boolean> {
+    return (await this.syncSource()).stored === "local";
+  }
+
+  // The token chain is Microsoft's. Local mode has no sign-in, so a caller that
+  // reaches for a token gets a named refusal, which the tool layer reports as
+  // reauth_required, rather than "not_authenticated".
+  async #refuseTokensInLocalMode(): Promise<void> {
+    if (await this.#isLocal()) throw new ReauthRequiredError("unavailable_in_local_mode");
+  }
+
   // Both sync entry points call this first; a mismatch is logged and sync skipped.
+  // A local index has nothing to sync, mismatch or not.
   async #syncRefused(): Promise<boolean> {
+    if (await this.#isLocal()) return true;
     const s = await this.syncSource();
     if (!s.mismatch) return false;
     log.warn("sync_source_mismatch", { stored: s.stored, configured: s.configured });
@@ -489,6 +505,7 @@ export class IndexCore implements TokenProvider {
   // REFRESH_SKEW_MS of expiry. The agent already gates on freshness before
   // delegating, but the DO re-checks so its own sync loop shares the same path.
   async getAccessToken(): Promise<string> {
+    await this.#refuseTokensInLocalMode();
     const stored = await loadTokens(this.#env);
     if (!stored) throw new Error("not_authenticated");
     if (stored.expires_at > Date.now() + REFRESH_SKEW_MS) return stored.access_token;
@@ -497,6 +514,7 @@ export class IndexCore implements TokenProvider {
 
   // Forces a refresh regardless of current freshness (GraphClient 401 path).
   async refreshToken(): Promise<string> {
+    await this.#refuseTokensInLocalMode();
     const stored = await loadTokens(this.#env);
     if (!stored) throw new Error("not_authenticated");
     return this.#refreshResource("graph");
@@ -513,6 +531,7 @@ export class IndexCore implements TokenProvider {
   // one (serialized with Graph refreshes) when stale. Throws "my_day_unavailable"
   // if AAD has reported the EXO scope is not consented for this owner.
   async getSubstrateAccessToken(): Promise<string> {
+    await this.#refuseTokensInLocalMode();
     if (this.#substrateUnavailable) throw new Error("my_day_unavailable");
     const cached = this.#substrateToken;
     if (cached && cached.expires_at > Date.now() + REFRESH_SKEW_MS) return cached.access_token;
@@ -520,7 +539,8 @@ export class IndexCore implements TokenProvider {
   }
 
   // Forces a substrate re-mint (SubstrateClient 401 path).
-  forceSubstrateRefresh(): Promise<string> {
+  async forceSubstrateRefresh(): Promise<string> {
+    await this.#refuseTokensInLocalMode();
     this.#substrateToken = null;
     return this.#refreshResource("substrate");
   }
@@ -2741,6 +2761,7 @@ export class IndexCore implements TokenProvider {
       resourceId?: string;
     }>,
   ): Promise<{ accepted: number; rejected: number }> {
+    if (await this.#isLocal()) return { accepted: 0, rejected: items.length };
     let accepted = 0;
     let rejected = 0;
     const work: Array<{ listId: string; taskId?: string; changeType?: string }> = [];
@@ -2841,6 +2862,7 @@ export class IndexCore implements TokenProvider {
   async onLifecycleEvent(
     items: Array<{ subscriptionId?: string; clientState?: string; lifecycleEvent?: string }>,
   ): Promise<{ reauthorized: number; removed: number; missed: number; rejected: number }> {
+    if (await this.#isLocal()) return { reauthorized: 0, removed: 0, missed: 0, rejected: items.length };
     let reauthorized = 0;
     let removed = 0;
     let missed = 0;
@@ -2953,6 +2975,7 @@ export class IndexCore implements TokenProvider {
   // anything first: rows stay served while the baseline runs, and rows it
   // doesn't return are deleted when it completes (section 3.3).
   async resync(listId?: string): Promise<void> {
+    if (await this.#isLocal()) return;
     if (listId) {
       this.#beginSweep(`tasks:${listId}`);
     } else {

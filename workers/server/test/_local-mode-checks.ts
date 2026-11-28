@@ -11,6 +11,8 @@ import type { AppEnv, IndexBackend } from "@potem/core/ports";
 import { syncExecutor } from "@potem/core/sync/executor";
 import { applyBatch, type MutationResult } from "@potem/core/sync/mutations";
 import { storeOf } from "./_mutation-checks";
+import { SCOPES, storeTokens } from "@potem/core/auth/microsoft";
+import { ReauthRequiredError } from "@potem/core/auth/reauth";
 import { sweepBlobs } from "@potem/core/blobs";
 import { attachmentBySid } from "@potem/core/api/attachments";
 import { uploadAttachment } from "@potem/core/api/uploads";
@@ -352,6 +354,42 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       (c.source === "local" && c.my_day && c.my_day_due_today && c.step_order && c.sub_resources &&
         c.list_appearance && c.list_appearance_write &&
         c.attachment_upload && c.attachment_download && c.attachment_cache && c.theme_images) || JSON.stringify(c);
+  }
+
+  // ---- the Microsoft machinery is off ------------------------------------------
+  {
+    const { core, env } = await make("machinery-off", { SYNC_SOURCE: "local" });
+    await core.syncSource();
+    // Tokens in the store give a Graph-mode alarm every reason to sync.
+    await storeTokens(env, { access_token: "a", refresh_token: "r", expires_at: Date.now() + 3_600_000, scope: SCOPES, obtained_at: Date.now() });
+    const net = noNetwork();
+    try {
+      await core.alarm();
+      await core.ensureSyncing();
+      await core.resync();
+      const n = await core.onChangeNotification([{ subscriptionId: "SUB1", clientState: "x" }]);
+      const l = await core.onLifecycleEvent([{ subscriptionId: "SUB1", clientState: "x", lifecycleEvent: "missed" }]);
+      out["alarm makes no network call in local mode"] =
+        (net.calls.length === 0 && n.accepted === 0 && l.missed === 0) || `fetch: ${net.calls.join(",")} ${JSON.stringify([n, l])}`;
+    } finally {
+      net.restore();
+    }
+    const refused: string[] = [];
+    for (const [name, call] of [
+      ["getAccessToken", () => core.getAccessToken()],
+      ["refreshToken", () => core.refreshToken()],
+      ["forceRefresh", () => core.forceRefresh()],
+      ["getSubstrateAccessToken", () => core.getSubstrateAccessToken()],
+      ["forceSubstrateRefresh", () => core.forceSubstrateRefresh()],
+    ] as const) {
+      try {
+        await call();
+        refused.push(`${name} returned`);
+      } catch (e) {
+        if (!(e instanceof ReauthRequiredError) || e.reason !== "unavailable_in_local_mode") refused.push(`${name}: ${String(e)}`);
+      }
+    }
+    out["token methods throw unavailable_in_local_mode"] = refused.length === 0 || refused.join("; ");
   }
 
   return out;

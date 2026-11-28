@@ -57,6 +57,10 @@ export async function handleWebhook(
     return text(validationToken);
   }
 
+  // A local index has no Microsoft behind it, so there is nothing to notify it.
+  // After the handshake, which stays DO-free.
+  if ((await ownerIndex(env).syncSource()).stored === "local") return ack(404);
+
   if (req.method !== "POST") return ack(405);
 
   // (2) Real notification — parse, ack immediately, defer the rest. Basic

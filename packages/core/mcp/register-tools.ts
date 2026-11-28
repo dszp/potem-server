@@ -624,6 +624,9 @@ class ToDoTools implements TokenProvider {
   // What's left is state that doesn't depend on the caller: Microsoft re-auth
   // pending (it can be set mid-session) and tokens present.
   async #authPreflight(tool: string): Promise<McpResponse | null> {
+    // A local index has no Microsoft session to re-authorize or to be missing.
+    // The grant checks in oauth.ts still ran for this request.
+    if (await this.#localMode()) return null;
     if (await reauthPending(this.ctx.env)) {
       log.warn("tool_denied", { name: tool, reason: "reauth_required" });
       return errResponse("reauth_required", { hint: refusalDescription("reauth_required") });
@@ -646,6 +649,9 @@ class ToDoTools implements TokenProvider {
       },
       async (): Promise<McpResponse> =>
         instrument("whoami", async () => {
+          if (await this.#localMode()) {
+            return jsonResult({ ok: true, source: "local", mail: this.ctx.env.OWNER_EMAIL });
+          }
           // Pre-flight: distinguish "never authorized" (errResponse, friendly
           // hint) from "tokens present but Graph call failed" (graph_me_failed).
           // getAccessToken() would also throw on no-auth, but mapping that
@@ -1152,7 +1158,7 @@ class ToDoTools implements TokenProvider {
       "move_task",
       {
         description:
-          "Move a task between lists. Prefers a LOSSLESS in-place Substrate re-parent when ENABLE_MY_DAY/EXO is enabled: one PATCH moves the same underlying item, so checklist items, the linked resource, attachments, and My Day all ride along. Task ids are Graph's immutable form, so a re-parent keeps the same `task_id`; the result still returns `previous_task_id` (equal to `task_id` after a re-parent). When Substrate is unavailable it FALLS BACK to a non-atomic create-then-delete full copy: sub-resources are copied individually (checklist in order, the single linked resource, and attachments by round-tripping bytes through the Worker). A required-copy failure aborts with the SOURCE LEFT INTACT — an attachment >25 MiB, a reference-type attachment (no bytes to copy), or attachments that can't be enumerated aborts the move. A retried failed copy can create a second destination task (no idempotency key — documented footgun). `method` ('substrate_reparent' | 'copy_delete') tells you which path ran and whether sub-resources rode along or were copied individually; the copy/delete fallback creates a new task, so read `task_id` and `previous_task_id`. Invalidates both lists' caches. NOTE: disabling ENABLE_MY_DAY silently downgrades moves to the lossy fallback.",
+          "Move a task between lists. Prefers a LOSSLESS in-place Substrate re-parent when ENABLE_MY_DAY/EXO is enabled: one PATCH moves the same underlying item, so checklist items, the linked resource, attachments, and My Day all ride along. Task ids are Graph's immutable form, so a re-parent keeps the same `task_id`; the result still returns `previous_task_id` (equal to `task_id` after a re-parent). When Substrate is unavailable it FALLS BACK to a non-atomic create-then-delete full copy: sub-resources are copied individually (checklist in order, the single linked resource, and attachments by round-tripping bytes through the Worker). A required-copy failure aborts with the SOURCE LEFT INTACT — an attachment >25 MiB, a reference-type attachment (no bytes to copy), or attachments that can't be enumerated aborts the move. A retried failed copy can create a second destination task (no idempotency key — documented footgun). `method` ('substrate_reparent' | 'copy_delete' | 'local') tells you which path ran and whether sub-resources rode along or were copied individually; the copy/delete fallback creates a new task, so read `task_id` and `previous_task_id`. Invalidates both lists' caches. NOTE: disabling ENABLE_MY_DAY silently downgrades moves to the lossy fallback.",
         inputSchema: {
           task_id: z.string().min(1).describe("Microsoft Graph task id to move."),
           from_list: z.string().min(1).describe("Source list — alias, display name, or Graph list ID."),
@@ -2971,6 +2977,17 @@ class ToDoTools implements TokenProvider {
       async (): Promise<McpResponse> =>
         instrument("sync_status", async () => {
           const status = await this.#index().syncStatus();
+          if (await this.#localMode()) {
+            // No delta cycles, resources or notifications to report: the index
+            // is the source, so only what it holds is worth counting.
+            const { totals, attachments } = status;
+            return jsonResult({
+              ok: true,
+              source: "local",
+              totals: { tasks: totals.tasks, lists: totals.lists },
+              attachments: { files: attachments.files, bytes: attachments.bytes },
+            });
+          }
           return {
             content: [{ type: "text", text: JSON.stringify({ ok: true, ...status }) }],
           };
@@ -2992,6 +3009,7 @@ class ToDoTools implements TokenProvider {
       },
       async ({ list }): Promise<McpResponse> =>
         instrument("resync", async () => {
+          if (await this.#localMode()) return this.#unavailableInLocalMode();
           const list_id = list !== undefined ? await this.resolveList(list) : undefined;
           await this.#index().resync(list_id);
           return {
@@ -3021,6 +3039,7 @@ class ToDoTools implements TokenProvider {
       },
       async ({ include_raw }): Promise<McpResponse> =>
         instrument("subscription_status", async () => {
+          if (await this.#localMode()) return this.#unavailableInLocalMode();
           const status = await this.#index().subscriptionStatus({ includeRaw: include_raw === true });
           return {
             content: [{ type: "text", text: JSON.stringify(status) }],
@@ -3045,6 +3064,7 @@ class ToDoTools implements TokenProvider {
       },
       async ({ list }): Promise<McpResponse> =>
         instrument("recreate_subscriptions", async () => {
+          if (await this.#localMode()) return this.#unavailableInLocalMode();
           const list_id = list !== undefined ? await this.resolveList(list) : undefined;
           const r = await this.#index().recreateSubscriptions(list_id);
           return {
@@ -3606,7 +3626,10 @@ class ToDoTools implements TokenProvider {
     fn: (sub: SubstrateClient) => Promise<McpResponse>,
   ): Promise<McpResponse> {
     return instrument(tool, async () => {
-      if (!myDayEnabled(this.ctx.env)) {
+      // My Day is a column in the index in local mode: no flag, no Exchange
+      // consent. The local ops never touch the client passed here.
+      const local = await this.#localMode();
+      if (!local && !myDayEnabled(this.ctx.env)) {
         return errResponse("my_day_disabled", {
           hint: "Set ENABLE_MY_DAY=true on the Worker and re-run /authorize to consent the Exchange Online Tasks scope.",
         });
@@ -3715,7 +3738,18 @@ class ToDoTools implements TokenProvider {
   // Local mode keeps attachments in the blob store alone; the four attachment
   // tools that would reach Graph answer from the index and the store instead.
   async #localAttachments(): Promise<boolean> {
+    return this.#localMode();
+  }
+
+  // The stored source, not SYNC_SOURCE: a mismatched variable never flips it.
+  async #localMode(): Promise<boolean> {
     return (await this.#index().syncSource()).stored === "local";
+  }
+
+  #unavailableInLocalMode(): McpResponse {
+    return errResponse("unavailable_in_local_mode", {
+      hint: "This server keeps its own task data, so there is no Microsoft sync to manage.",
+    });
   }
 
   // Singleton TodoIndex DO stub — the cross-list index + sole token refresher.
