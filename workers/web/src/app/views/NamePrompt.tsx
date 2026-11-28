@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useModal } from "./ConfirmDialog.tsx";
+import { useModal } from "./use-modal.ts";
 
 /** The name as it will be sent: trimmed, or null when nothing is left. */
 export function nameFromInput(typed: string): string | null {

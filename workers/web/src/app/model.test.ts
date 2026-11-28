@@ -110,7 +110,12 @@ describe("sidebarTree", () => {
     const [two, one] = g?.kind === "group" ? g.lists : [];
     expect(one).toMatchObject({ count: 2, accent: "dark_red", emoji: null, name: "In one" });
     expect(two).toMatchObject({ count: 0, accent: null, emoji: "🛒", name: "In two" });
-    expect(tree.top[0]).toMatchObject({ kind: "list", list: { id: "DEF", icon: "home" } });
+    expect(tree.top[0]).toMatchObject({ kind: "list", list: { id: "DEF", isDefault: true } });
+  });
+
+  it("marks only the default list as default", () => {
+    const all = [...tree.top.flatMap((e) => (e.kind === "list" ? [e.list] : e.lists)), ...tree.reference];
+    expect(all.filter((l) => l.isDefault).map((l) => l.id)).toEqual(["DEF"]);
   });
 
   it("lists reference lists separately and hides their count", () => {

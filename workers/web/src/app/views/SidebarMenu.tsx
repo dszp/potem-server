@@ -34,8 +34,13 @@ export function menuItems(entry: MenuEntry, canArrange: boolean): MenuItem[] {
   ];
 }
 
-/** The item a key moves focus to (wrapping), or null for a key the menu doesn't handle. */
+/**
+ * The item a key moves focus to (wrapping), or null for a key the menu
+ * doesn't handle. `current` is -1 when no item has focus: ArrowUp then goes
+ * to the last item and ArrowDown to the first.
+ */
 export function nextItem(current: number, key: string, length: number): number | null {
+  if (current === -1 && (key === "ArrowUp" || key === "ArrowDown")) return key === "ArrowUp" ? length - 1 : 0;
   switch (key) {
     case "ArrowDown":
       return (current + 1) % length;
@@ -54,11 +59,11 @@ const EDGE = 8;
 
 /**
  * A row's menu, open at `at` (viewport coordinates) and kept inside the
- * window. The first item has focus; the arrows, Home and End move it. Escape
- * and a pick put focus back on `returnFocus` (the ⋯ button or the row) before
- * telling the caller; a click elsewhere, Tab, a scroll that moves the row or
- * a resize dismiss it without moving focus, since the user has moved on. It renders into
- * <body>: position: fixed inside the sidebar's scroller would scroll away
+ * window. The first item has focus; the arrows, Home and End move it. Escape,
+ * Tab and a pick put focus back on `returnFocus` (the ⋯ button or the
+ * row) before telling the caller; a click elsewhere, a scroll that moves the
+ * row or a resize dismiss it without moving focus, since the user has moved
+ * on. It renders into <body>: position: fixed inside the sidebar's scroller would scroll away
  * from where it opened.
  */
 export function SidebarMenu({
@@ -123,6 +128,9 @@ export function SidebarMenu({
       return;
     }
     if (e.key === "Tab") {
+      // Back to the opener, and the browser's Tab moves on from there: the
+      // menu sits at the end of <body>, past the rest of the page.
+      returnFocus?.focus();
       onDismiss();
       return;
     }

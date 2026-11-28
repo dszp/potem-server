@@ -19,7 +19,7 @@ import { type SessionClient, watchSession } from "./session.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus } from "./views/Notice.tsx";
-import { Sidebar, afterListDelete } from "./views/Sidebar.tsx";
+import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 
@@ -213,9 +213,9 @@ function Ready() {
           navigate({ view: "list", id: sid });
           setSidebarShown(false);
         }}
-        onListDeleted={(sid) => {
-          // Replaced, not pushed: Back shouldn't lead to the deleted list.
-          const next = afterListDelete(route, sid);
+        onDeletingList={(sid) => {
+          // Replaced, not pushed: Back shouldn't lead to the deleted list or task.
+          const next = afterListDelete(route, sid, openTaskListId(route, store));
           if (next !== route) replaceRoute(next);
         }}
         footer={

@@ -1,4 +1,4 @@
-import { type MouseEvent, type ReactNode, useCallback, useMemo, useRef, useState } from "react";
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SmartList } from "../../sync/feed.ts";
 import { smartCounts } from "../../sync/smart-lists.ts";
 import type { MirrorStore } from "../../sync/store.ts";
@@ -58,12 +58,28 @@ export function confirmDelete(t: Target, edits: Pick<Edits, "deleteList" | "dele
 const MY_DAY: Route = { view: "smart", list: "my_day" };
 
 /**
- * Where to go after a list is deleted: My Day, with no task open, when the
- * deleted list is the one shown (its tasks go with it); otherwise `route`
+ * The list of the task open in `route`, as shown (a pending move or create
+ * counts), or null when no task is open or the store doesn't have it. Read it
+ * before a list delete is sent: once the delete is pending, the overlay hides
+ * that list's tasks.
+ */
+export function openTaskListId(route: Route, store: Pick<MirrorStore, "task" | "baseTask">): string | null {
+  if (route.task === undefined) return null;
+  return (store.task(route.task) ?? store.baseTask(route.task))?.list_id ?? null;
+}
+
+/**
+ * Where to go after a list is deleted, given the list of the task open
+ * before the delete (`openTaskList`, from openTaskListId). The deleted list's
+ * own view goes to My Day with no task open. In any other view, a task from
+ * the deleted list closes, since it goes with its list. Otherwise `route`
  * itself, unchanged.
  */
-export function afterListDelete(route: Route, deletedSid: string): Route {
-  return route.view === "list" && route.id === deletedSid ? MY_DAY : route;
+export function afterListDelete(route: Route, deletedSid: string, openTaskList: string | null): Route {
+  if (route.view === "list" && route.id === deletedSid) return MY_DAY;
+  if (route.task === undefined || openTaskList !== deletedSid) return route;
+  const { task: _closed, ...rest } = route;
+  return rest;
 }
 
 type Dialog =
@@ -88,7 +104,7 @@ export function Sidebar({
   edits,
   canArrange,
   onListCreated,
-  onListDeleted,
+  onDeletingList,
 }: {
   store: MirrorStore;
   route: Route;
@@ -100,8 +116,12 @@ export function Sidebar({
   canArrange: boolean;
   /** A list was created here; the page opens it. */
   onListCreated: (sid: string) => void;
-  /** A list was deleted here; the page leaves it if it is open. */
-  onListDeleted: (sid: string) => void;
+  /**
+   * A list is about to be deleted here. It runs before the delete is sent,
+   * while the store still shows the list's tasks, so the page can close the
+   * list and any task of it that is open (afterListDelete).
+   */
+  onDeletingList: (sid: string) => void;
 }) {
   const tasksV = useStoreKey(store, "tasks");
   const listsV = useStoreKey(store, "lists");
@@ -130,6 +150,19 @@ export function Sidebar({
   // dismisses the menu (SidebarMenu's outside-press check runs first), and
   // the click that follows must not open it again.
   const pressedOpen = useRef<string | null>(null);
+
+  // After a delete, the row (and ⋯ button) that opened the dialog is gone and
+  // focus would fall to <body>. It goes to the selected row instead, else to
+  // New list. This effect runs after the dialog's own focus return (an
+  // unmount cleanup in the same commit), so it has the last word.
+  const navRef = useRef<HTMLElement>(null);
+  const newListRef = useRef<HTMLButtonElement>(null);
+  const [deletedCount, setDeletedCount] = useState(0);
+  useEffect(() => {
+    if (deletedCount === 0) return;
+    const selected = navRef.current?.querySelector<HTMLElement>('.side-row[aria-current="page"]');
+    (selected ?? newListRef.current)?.focus();
+  }, [deletedCount]);
 
   // The full name for a rename: the sidebar shows a leading emoji as the icon.
   const rawName = (e: MenuEntry) =>
@@ -180,6 +213,13 @@ export function Sidebar({
             onPointerDown={() => {
               pressedOpen.current = open ? entry.id : null;
             }}
+            // A press dragged off the button ends with no click to clear it.
+            onPointerLeave={() => {
+              pressedOpen.current = null;
+            }}
+            onPointerCancel={() => {
+              pressedOpen.current = null;
+            }}
             onClick={(e) => onMoreClick(entry, items, e)}
           >
             {/* An SVG rather than "⋯": not every font has the glyph. */}
@@ -193,8 +233,7 @@ export function Sidebar({
   const listLink = (l: SidebarListItem, nested = false) => (
     <li key={l.id}>
       {item(
-        // The home icon is the default list's (sidebarTree).
-        { kind: "list", id: l.id, name: l.name, isDefault: l.icon === "home" },
+        { kind: "list", id: l.id, name: l.name, isDefault: l.isDefault },
         <RouteLink
           to={{ view: "list", id: l.id }}
           className={`side-row${nested ? " nested" : ""}`}
@@ -202,7 +241,7 @@ export function Sidebar({
           onNavigate={onNavigate}
         >
           <span className={`side-icon list-icon${l.accent ? ` accent-${l.accent}` : ""}`}>
-            {l.emoji !== null ? <span className="emoji">{l.emoji}</span> : l.icon === "home" ? <HomeIcon /> : <ListIcon />}
+            {l.emoji !== null ? <span className="emoji">{l.emoji}</span> : l.isDefault ? <HomeIcon /> : <ListIcon />}
           </span>
           <span className="side-name">{l.name}</span>
           {l.count !== null && l.count > 0 && <span className="side-count">{l.count}</span>}
@@ -212,7 +251,7 @@ export function Sidebar({
   );
 
   return (
-    <nav className="sidebar" aria-label="Lists">
+    <nav ref={navRef} className="sidebar" aria-label="Lists">
       <SearchBox route={route} onSubmit={onNavigate} />
       <div className="side-scroll">
         <ul className="side-list">
@@ -268,7 +307,12 @@ export function Sidebar({
           </>
         )}
         <div className="side-new">
-          <button type="button" className="side-new-button" onClick={() => setDialog({ kind: "create_list", groupId: null })}>
+          <button
+            ref={newListRef}
+            type="button"
+            className="side-new-button"
+            onClick={() => setDialog({ kind: "create_list", groupId: null })}
+          >
             <PlusIcon />
             New list
           </button>
@@ -338,8 +382,9 @@ export function Sidebar({
           onCancel={() => setDialog(null)}
           onConfirm={() => {
             setDialog(null);
+            if (dialog.target.kind === "list") onDeletingList(dialog.target.id);
             confirmDelete(dialog.target, edits);
-            if (dialog.target.kind === "list") onListDeleted(dialog.target.id);
+            setDeletedCount((n) => n + 1);
           }}
         />
       )}

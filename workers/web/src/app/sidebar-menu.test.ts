@@ -6,7 +6,7 @@ import { MirrorStore } from "../sync/store.ts";
 import type { Edits } from "./edits.ts";
 import type { Route } from "./route.ts";
 import { nameFromInput } from "./views/NamePrompt.tsx";
-import { Sidebar, afterListDelete, confirmDelete, deleteMessage } from "./views/Sidebar.tsx";
+import { Sidebar, afterListDelete, confirmDelete, deleteMessage, openTaskListId } from "./views/Sidebar.tsx";
 import { menuItems, nextItem } from "./views/SidebarMenu.tsx";
 
 function listData(over: Partial<FeedList> = {}): FeedList {
@@ -20,6 +20,16 @@ const list = (id: string, over: Partial<FeedList> = {}): FeedChange => ({
   kind: "list", id, seq: ++seq, deleted: false, data: listData(over),
 });
 const group = (id: string, data: FeedListGroup): FeedChange => ({ kind: "list_group", id, seq: ++seq, deleted: false, data });
+const task = (id: string, listId: string): FeedChange => ({
+  kind: "task", id, seq: ++seq, deleted: false, field_clock: {},
+  data: {
+    list_id: listId, title: "T", status: "notStarted", body: null, importance: "normal", categories: [],
+    due: null, start: null, reminder: { on: false, at: null }, completed_at: null, recurrence: null,
+    created_at: null, modified_at: null, order: null,
+    my_day: { committed_day: null, committed_order: null, postponed_day: null },
+    subresources_complete: true, steps: [], links: [], attachments: [],
+  },
+});
 
 function storeOf(...changes: FeedChange[]): MirrorStore {
   const s = new MirrorStore();
@@ -57,6 +67,11 @@ describe("nextItem", () => {
     expect(nextItem(1, "End", 3)).toBe(2);
     expect(nextItem(1, "a", 3)).toBeNull();
   });
+
+  it("starts at the last item for ArrowUp, and the first for ArrowDown, when no item has focus", () => {
+    expect(nextItem(-1, "ArrowUp", 3)).toBe(2);
+    expect(nextItem(-1, "ArrowDown", 3)).toBe(0);
+  });
 });
 
 describe("delete confirmation", () => {
@@ -78,16 +93,48 @@ describe("delete confirmation", () => {
 
 describe("afterListDelete", () => {
   it("goes to My Day, with no task open, when the deleted list is open", () => {
-    expect(afterListDelete({ view: "list", id: "A", task: "t1" }, "A")).toEqual({ view: "smart", list: "my_day" });
+    expect(afterListDelete({ view: "list", id: "A", task: "t1" }, "A", "A")).toEqual({ view: "smart", list: "my_day" });
   });
 
-  it("leaves any other route as it is", () => {
+  it("closes an open task from the deleted list in any other view", () => {
+    expect(afterListDelete({ view: "smart", list: "all", task: "t1" }, "A", "A")).toEqual({ view: "smart", list: "all" });
+    expect(afterListDelete({ view: "list", id: "B", task: "t1" }, "A", "A")).toEqual({ view: "list", id: "B" });
+    expect(afterListDelete({ view: "search", q: "x", all: true, includeCompleted: true, task: "t1" }, "A", "A")).toEqual({
+      view: "search", q: "x", all: true, includeCompleted: true,
+    });
+  });
+
+  it("keeps an open task from another list open", () => {
     const routes: Route[] = [
       { view: "list", id: "B", task: "t1" },
       { view: "smart", list: "all", task: "t1" },
-      { view: "search", q: "x", all: false, includeCompleted: true },
+      { view: "search", q: "x", all: false, includeCompleted: true, task: "t1" },
     ];
-    for (const r of routes) expect(afterListDelete(r, "A")).toBe(r);
+    for (const r of routes) expect(afterListDelete(r, "A", "B")).toBe(r);
+  });
+
+  it("leaves a route with no task open as it is", () => {
+    const r: Route = { view: "smart", list: "important" };
+    expect(afterListDelete(r, "A", null)).toBe(r);
+  });
+});
+
+describe("openTaskListId", () => {
+  const s = storeOf(list("A", { name: "A" }), task("t1", "A"));
+  const at = "2026-11-27T12:00:00.000Z";
+
+  it("is the open task's list, or null with no task open or an unknown task", () => {
+    expect(openTaskListId({ view: "smart", list: "all", task: "t1" }, s)).toBe("A");
+    expect(openTaskListId({ view: "smart", list: "all" }, s)).toBeNull();
+    expect(openTaskListId({ view: "smart", list: "all", task: "nope" }, s)).toBeNull();
+  });
+
+  it("finds a task created on this device and not yet on the server", () => {
+    const p = storeOf(list("A", { name: "A" }));
+    p.setPending([{ id: "m1", at, op: "task.create", sid: "new", fields: { list_id: "A", title: "New" } }], {
+      today: "2026-11-27", defaultListId: "A",
+    });
+    expect(openTaskListId({ view: "smart", list: "all", task: "new" }, p)).toBe("A");
   });
 });
 
@@ -116,7 +163,7 @@ describe("Sidebar markup", () => {
         edits: {} as Edits,
         canArrange,
         onListCreated: () => {},
-        onListDeleted: () => {},
+        onDeletingList: () => {},
       }),
     );
 

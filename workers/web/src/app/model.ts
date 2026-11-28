@@ -294,7 +294,8 @@ export interface SidebarListItem {
   id: string;
   name: string;
   emoji: string | null;
-  icon: "home" | "list";
+  /** The default list (wellknown defaultList): the home icon, and no rename or delete. */
+  isDefault: boolean;
   accent: Accent | null;
   /** Open tasks; null when hidden (reference lists). */
   count: number | null;
@@ -323,7 +324,7 @@ export function sidebarTree(store: MirrorStore): SidebarTree {
       id: l.id,
       name: title,
       emoji,
-      icon: isDefault(l) ? "home" : "list",
+      isDefault: isDefault(l),
       accent: accentOf(l.theme.color),
       count: l.sync === "reference" ? null : (open.get(l.id) ?? 0),
     };
