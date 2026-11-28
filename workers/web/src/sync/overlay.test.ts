@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { FeedChange, FeedList, FeedStep, FeedTask } from "./feed";
-import type { Mutation, Op } from "./mutation";
+import type { Mutation, Op, Position } from "./mutation";
+import { orderedSteps } from "./order-key";
 import { applyOptimistic } from "./overlay";
 import { listTasks, searchLocal, smartListTasks } from "./smart-lists";
 import { MirrorStore, type MirrorTask } from "./store";
@@ -39,6 +40,9 @@ function mut(op: Op, sid: string, fields?: Record<string, unknown>): Mutation {
   mid += 1;
   return { id: `m${mid}`, at: `2026-11-27T12:00:${String(mid % 60).padStart(2, "0")}.000Z`, op, sid, ...(fields ? { fields } : {}) };
 }
+function move(op: Op, sid: string, position: Position): Mutation {
+  return { ...mut(op, sid), position };
+}
 function store(...changes: FeedChange[]): MirrorStore {
   const s = new MirrorStore();
   s.applyPage([list("L1"), list("L2"), ...changes]);
@@ -49,7 +53,7 @@ const ids = (ts: readonly { id: string }[]) => ts.map((t) => t.id);
 describe("applyOptimistic", () => {
   it("task.create shows the given fields, notStarted, created now, at the top of its list", () => {
     const m = mut("task.create", "n1", { list_id: "L1", title: "New", importance: "high", due: "2026-11-30" });
-    const t = applyOptimistic(undefined, m, { ...CTX, top: () => "9~" });
+    const t = applyOptimistic(undefined, m, { ...CTX, orderKey: () => "9~" });
     expect(t).toMatchObject({
       id: "n1", list_id: "L1", title: "New", importance: "high", due: "2026-11-30",
       status: "notStarted", completed_at: null, created_at: m.at, order: "9~", steps: [],
@@ -87,7 +91,7 @@ describe("applyOptimistic", () => {
   });
 
   it("myday.add shows today at the top; myday.remove clears the day", () => {
-    const added = applyOptimistic(base("a"), mut("myday.add", "a"), { ...CTX, top: () => "5~" });
+    const added = applyOptimistic(base("a"), mut("myday.add", "a"), { ...CTX, orderKey: () => "5~" });
     expect(added?.my_day).toMatchObject({ committed_day: TODAY, committed_order: "5~" });
     const removed = applyOptimistic(added!, mut("myday.remove", "a"), CTX);
     expect(removed?.my_day.committed_day).toBeNull();
@@ -103,6 +107,22 @@ describe("applyOptimistic", () => {
     expect(t2.steps[0]).toMatchObject({ id: "s1", title: "One", checked: true, checked_at: u.at });
     const t3 = applyOptimistic(t2, mut("step.delete", "s1"), CTX)!;
     expect(ids(t3.steps)).toEqual(["s2"]);
+  });
+
+  it("task.reorder and myday.reorder show the stand-in the store computed, and nothing without one", () => {
+    const k = "2026-11-27T12:00:00.0000000Z";
+    expect(applyOptimistic(base("a"), move("task.reorder", "a", { top: true }), { ...CTX, orderKey: () => k })?.order).toBe(k);
+    const md = applyOptimistic(base("a"), move("myday.reorder", "a", { top: true }), { ...CTX, orderKey: () => k });
+    expect(md?.my_day.committed_order).toBe(k);
+    expect(applyOptimistic(base("a"), move("task.reorder", "a", { top: true }), CTX)).toBeUndefined();
+  });
+
+  it("step.reorder gives every step its stand-in order", () => {
+    const t0 = base("a", { steps: [step("s1"), step("s2")] });
+    const keys = new Map([["s1", "2026-11-27T12:00:00.0000000Z"], ["s2", "2026-11-27T12:00:01.0000000Z"]]);
+    const t1 = applyOptimistic(t0, move("step.reorder", "s1", { bottom: true }), { ...CTX, stepKeys: () => keys });
+    expect(t1?.steps.map((x) => [x.id, x.order])).toEqual([...keys]);
+    expect(applyOptimistic(t0, move("step.reorder", "s1", { bottom: true }), CTX)).toBeUndefined();
   });
 
   it("returns undefined for another task's mutation and for ops it doesn't show", () => {
@@ -239,5 +259,129 @@ describe("pending edits in the store", () => {
     expect(s.task("a")).toBeUndefined();
     s.setPending([kept], CTX);
     expect(s.task("a")).toMatchObject({ title: "Server", importance: "high" });
+  });
+});
+
+const at = (sec: number) => `2026-11-20T00:00:${String(sec).padStart(2, "0")}.0000000Z`;
+const inMyDay = (order: string) => ({ my_day: { committed_day: TODAY, committed_order: order, postponed_day: null } });
+
+describe("pending reorders in the store", () => {
+  const four = () =>
+    store(task("a", { order: at(40) }), task("b", { order: at(30) }), task("c", { order: at(20) }), task("d", { order: at(10) }));
+
+  it("task.reorder {after: B} shows the task between B and the task below B", () => {
+    const s = four();
+    s.setPending([move("task.reorder", "a", { after: "b" })], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["b", "a", "c", "d"]);
+    const k = s.task("a")!.order!;
+    expect(k < at(30) && k > at(20)).toBe(true);
+    expect(s.baseTask("a")?.order).toBe(at(40));
+  });
+
+  it("task.reorder {before: C} and {bottom: true}", () => {
+    const s = four();
+    s.setPending([move("task.reorder", "a", { before: "c" })], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["b", "a", "c", "d"]);
+    s.setPending([move("task.reorder", "a", { bottom: true })], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["b", "c", "d", "a"]);
+  });
+
+  it("task.reorder {top: true} shows the task first", () => {
+    const s = four();
+    s.setPending([move("task.reorder", "d", { top: true })], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["d", "a", "b", "c"]);
+  });
+
+  it("neighbours are the open tasks of the task's own list", () => {
+    const s = store(
+      task("a", { order: at(40) }),
+      task("done", { order: at(35), status: "completed", completed_at: "2026-11-26" }),
+      task("other", { list_id: "L2", order: at(33) }),
+      task("b", { order: at(30) }),
+      task("c", { order: at(20) }),
+    );
+    s.setPending([move("task.reorder", "c", { after: "a" })], CTX);
+    const k = s.task("c")!.order!;
+    expect(k < at(40) && k > at(30)).toBe(true);
+    expect(k).toBe("2026-11-20T00:00:35.0000000Z");
+  });
+
+  it("a reorder whose neighbour isn't in the list shows nothing", () => {
+    const s = four();
+    s.setPending([move("task.reorder", "a", { after: "nope" })], CTX);
+    expect(s.task("a")).toBe(s.baseTask("a"));
+  });
+
+  it("successive reorders build on each other in queue order", () => {
+    const s = four();
+    s.setPending([move("task.reorder", "d", { top: true }), move("task.reorder", "c", { after: "d" })], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["d", "c", "a", "b"]);
+  });
+
+  it("myday.reorder {after: B} reorders My Day", () => {
+    const s = store(
+      task("a", { order: at(1), ...inMyDay(at(40)) }),
+      task("b", { order: at(2), ...inMyDay(at(30)) }),
+      task("c", { order: at(3), ...inMyDay(at(20)) }),
+      task("x", { order: at(50) }),
+    );
+    expect(ids(smartListTasks(s, "my_day", { today: TODAY }))).toEqual(["a", "b", "c"]);
+    s.setPending([move("myday.reorder", "a", { after: "b" })], CTX);
+    expect(ids(smartListTasks(s, "my_day", { today: TODAY }))).toEqual(["b", "a", "c"]);
+    expect(s.task("a")?.order).toBe(at(1));
+  });
+
+  it("step.reorder {after: S} reorders the steps", () => {
+    const s = store(task("a", {
+      steps: [
+        step("s1", { order: at(40) }),
+        step("s2", { order: at(30) }),
+        step("s3", { created_at: "2026-11-01T09:00:00Z" }),
+        step("s4", { created_at: "2026-11-01T11:00:00Z" }),
+      ],
+    }));
+    s.setPending([move("step.reorder", "s4", { after: "s1" })], CTX);
+    expect(ids(orderedSteps(s.task("a")!.steps))).toEqual(["s1", "s4", "s2", "s3"]);
+    expect(s.task("a")!.steps.every((x) => x.order !== null)).toBe(true);
+  });
+
+  it("step.reorder keeps unordered steps in their relative order", () => {
+    const s = store(task("a", {
+      steps: ["s1", "s2", "s3", "s4"].map((id, i) => step(id, { created_at: `2026-11-01T1${i}:00:00Z` })),
+    }));
+    s.setPending([move("step.reorder", "s1", { after: "s3" })], CTX);
+    expect(ids(orderedSteps(s.task("a")!.steps))).toEqual(["s2", "s3", "s1", "s4"]);
+  });
+
+  it("a step reordered after a pending step.create", () => {
+    const s = store(task("a", { steps: [step("s1", { order: at(40) }), step("s2", { order: at(30) })] }));
+    s.setPending([
+      mut("step.create", "s3", { task_id: "a", title: "New" }),
+      move("step.reorder", "s1", { after: "s3" }),
+    ], CTX);
+    expect(ids(orderedSteps(s.task("a")!.steps))).toEqual(["s2", "s3", "s1"]);
+  });
+
+  it("stand-in after a pending create: Y shows directly below X", () => {
+    const s = store(task("a", { order: at(40) }), task("y", { order: at(30) }), task("z", { order: at(20) }));
+    s.setPending([mut("task.create", "x", { list_id: "L1", title: "X" }), move("task.reorder", "y", { after: "x" })], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["x", "y", "a", "z"]);
+  });
+
+  it("a pending reorder that leaves the queue shows the base order again", () => {
+    const s = four();
+    s.setPending([move("task.reorder", "a", { bottom: true })], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["b", "c", "d", "a"]);
+    s.setPending([], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["a", "b", "c", "d"]);
+    expect(s.task("a")).toBe(s.baseTask("a"));
+  });
+
+  it("a stand-in follows its neighbours when a pull changes them", () => {
+    const s = four();
+    s.setPending([move("task.reorder", "a", { after: "c" })], CTX);
+    expect(ids(listTasks(s, "L1"))).toEqual(["b", "c", "a", "d"]);
+    s.applyPage([task("d", { order: at(50) })]);
+    expect(ids(listTasks(s, "L1"))).toEqual(["d", "b", "c", "a"]);
   });
 });

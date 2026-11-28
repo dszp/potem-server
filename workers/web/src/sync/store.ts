@@ -1,11 +1,27 @@
 import type { FeedChange, FeedList, FeedListGroup, FeedTask } from "./feed";
 import type { Mutation } from "./mutation";
-import { above, applyOptimistic, mutationTask, type PendingContext } from "./overlay";
+import { insertionIndex, orderBetween, orderedSteps } from "./order-key";
+import { applyOptimistic, mutationTask, type OverlayContext, type PendingContext } from "./overlay";
+import { compareListOrder, compareMyDayOrder } from "./smart-lists";
 
 // Entities keep their id beside the feed's data; the feed's `data` has none.
 export type MirrorTask = FeedTask & { id: string };
 export type MirrorList = FeedList & { id: string };
 export type MirrorGroup = FeedListGroup & { id: string };
+
+// The ops whose shown order key depends on other tasks (MirrorStore #standIns).
+const STAND_IN_OPS = new Set(["task.create", "myday.add", "task.reorder", "myday.reorder", "step.reorder"]);
+
+// The key between the neighbours a reorder's position names among `shown`
+// (display order, the moved task left out); undefined when it names none.
+function between<T extends { id: string }>(
+  shown: readonly T[], m: Mutation, key: (t: T) => string | null, now: Date,
+): string | undefined {
+  const i = insertionIndex(shown, m.position);
+  if (i === null) return undefined;
+  const above = shown[i - 1], below = shown[i];
+  return orderBetween(above ? key(above) : null, below ? key(below) : null, now);
+}
 
 // "lists" covers both lists and list groups (the sidebar reads them together).
 export type StoreKey = { task: string } | "tasks" | "lists";
@@ -221,32 +237,80 @@ export class MirrorStore {
     return byTask;
   }
 
-  // The "top" value of each pending task.create (order) and myday.add
-  // (committed_order): above the maximum over every base task (for My Day,
-  // today's), and each later one above the earlier ones (overlay.ts
-  // `above`). Global rather than per list, because All and Important sort by
-  // `order` across lists. A list's view sorts its own tasks, so first there too.
-  #tops(ctx: PendingContext): Map<string, string> {
-    const tops = new Map<string, string>();
-    const creates = this.#pending.filter((m) => m.op === "task.create");
-    const adds = this.#pending.filter((m) => m.op === "myday.add");
-    if (creates.length === 0 && adds.length === 0) return tops;
-    let maxOrder: string | null = null;
-    let maxCommitted: string | null = null;
-    const gt = (a: string | null, b: string | null) => a !== null && (b === null || a > b);
-    for (const t of this.#tasks.values()) {
-      if (gt(t.order, maxOrder)) maxOrder = t.order;
-      if (t.my_day.committed_day === ctx.today && gt(t.my_day.committed_order, maxCommitted)) {
-        maxCommitted = t.my_day.committed_order;
+  // The stand-in order keys of the pending creates, adds and reorders
+  // (OverlayContext). Each is computed from the container as the overlay
+  // shows it at that point in the queue, so the queue is replayed over the
+  // base tasks. A create or add goes above every task (for My Day, every one
+  // of today's), across lists, because All and Important sort by `order`
+  // across lists. A reorder goes between its new neighbours: for task.reorder
+  // the open tasks of its list by `order`, for myday.reorder today's My Day,
+  // for step.reorder the task's steps in shown order, where every step gets
+  // a key so the order is total. `now` is the mutation's own time.
+  #standIns(ctx: PendingContext): OverlayContext {
+    const keys = new Map<string, string>(); // mutation id -> order or committed_order
+    const steps = new Map<string, ReadonlyMap<string, string>>(); // step.reorder id -> step sid -> order
+    const overlayCtx: OverlayContext = { ...ctx, orderKey: (m) => keys.get(m.id), stepKeys: (m) => steps.get(m.id) };
+    if (!this.#pending.some((m) => STAND_IN_OPS.has(m.op))) return overlayCtx;
+    const work = new Map(this.#tasks);
+    const createdSteps = new Map<string, string>();
+    const top = (get: (t: MirrorTask) => string | null, holds: (t: MirrorTask) => boolean) => {
+      let max: string | null = null;
+      for (const t of work.values()) {
+        const k = get(t);
+        if (k !== null && holds(t) && (max === null || k > max)) max = k;
       }
+      return max;
+    };
+    for (const m of this.#pending) {
+      const sid = mutationTask(m, (s) => createdSteps.get(s) ?? this.#stepParent(s));
+      if (sid === undefined) continue;
+      if (m.op === "step.create") createdSteps.set(m.sid, sid);
+      const now = new Date(Date.parse(m.at) || 0);
+      const t = work.get(sid);
+      if (m.op === "task.create") keys.set(m.id, orderBetween(null, top((x) => x.order, () => true), now));
+      if (m.op === "myday.add") {
+        const max = top((x) => x.my_day.committed_order, (x) => x.my_day.committed_day === ctx.today);
+        keys.set(m.id, orderBetween(null, max, now));
+      }
+      if (m.op === "task.reorder" && t) {
+        const shown = [...work.values()]
+          .filter((x) => x.id !== sid && x.list_id === t.list_id && x.status !== "completed")
+          .sort(compareListOrder);
+        const k = between(shown, m, (x) => x.order, now);
+        if (k !== undefined) keys.set(m.id, k);
+      }
+      if (m.op === "myday.reorder" && t) {
+        const shown = [...work.values()]
+          .filter((x) => x.id !== sid && x.my_day.committed_day === ctx.today && !this.#inReferenceList(x))
+          .sort(compareMyDayOrder);
+        const k = between(shown, m, (x) => x.my_day.committed_order, now);
+        if (k !== undefined) keys.set(m.id, k);
+      }
+      if (m.op === "step.reorder" && t) {
+        const moved = t.steps.find((x) => x.id === m.sid);
+        const shown = orderedSteps(t.steps.filter((x) => x.id !== m.sid));
+        const i = insertionIndex(shown, m.position);
+        if (moved && i !== null) {
+          shown.splice(i, 0, moved);
+          const stepKeys = new Map<string, string>();
+          let prev: string | null = null;
+          for (const x of shown) stepKeys.set(x.id, (prev = orderBetween(prev, null, now)));
+          steps.set(m.id, stepKeys);
+        }
+      }
+      const r = applyOptimistic(t, m, overlayCtx);
+      if (r === null) work.delete(sid);
+      else if (r !== undefined) work.set(sid, r);
     }
-    creates.forEach((m, i) => tops.set(m.id, above(maxOrder, i + 1)));
-    adds.forEach((m, i) => tops.set(m.id, above(maxCommitted, i + 1)));
-    return tops;
+    return overlayCtx;
+  }
+
+  #inReferenceList(t: MirrorTask): boolean {
+    return t.list_id !== null && this.#lists.get(t.list_id)?.sync === "reference";
   }
 
   // Recomputes the overlaid tasks whose edits changed, whose base changed
-  // (baseDirty), that depend on a "top" value, or all of them when the
+  // (baseDirty), that depend on a stand-in key, or all of them when the
   // context changed. Returns the keys to notify: a task's key only when what
   // it shows changed, and "tasks" with any of them.
   #refresh(baseDirty: ReadonlySet<string>, ctxChanged: boolean): Set<string> {
@@ -256,15 +320,14 @@ export class MirrorStore {
     const old = this.#edits;
     const next = this.#group();
     this.#edits = next;
-    const tops = this.#tops(ctx);
-    const overlayCtx = { ...ctx, top: (m: Mutation) => tops.get(m.id) ?? above(null, 1) };
+    const overlayCtx = this.#standIns(ctx);
 
     const candidates = new Set<string>();
     for (const sid of old.keys()) if (!next.has(sid)) candidates.add(sid);
     for (const [sid, ms] of next) {
       const prev = old.get(sid);
       const same = prev !== undefined && prev.length === ms.length && prev.every((m, i) => m === ms[i]);
-      if (!same || ctxChanged || baseDirty.has(sid) || ms.some((m) => tops.has(m.id))) candidates.add(sid);
+      if (!same || ctxChanged || baseDirty.has(sid) || ms.some((m) => STAND_IN_OPS.has(m.op))) candidates.add(sid);
     }
 
     for (const sid of candidates) {

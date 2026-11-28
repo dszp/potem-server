@@ -8,8 +8,7 @@
 
 import type { FeedTask, SmartList } from "../sync/feed.ts";
 import type { Op } from "../sync/mutation.ts";
-
-type FeedStep = FeedTask["steps"][number];
+import { compareKeysDesc as byKeyDesc, orderedSteps } from "../sync/order-key.ts";
 import { bodyText } from "../sync/plain-text.ts";
 import { listTasks, smartListTasks } from "../sync/smart-lists.ts";
 import type { MirrorList, MirrorStore, MirrorTask } from "../sync/store.ts";
@@ -271,34 +270,6 @@ export function unsavedEditsText(count: number | null): string | null {
   return count === 1 ? "1 edit wasn't saved." : `${count} edits weren't saved.`;
 }
 
-// ---------------------------------------------------------------- order keys
-
-// An order or sort key is an ISO instant in mixed forms (with and without
-// fractional seconds; the server writes up to seven digits). Compared as
-// instants (SYNC-API 10.4): whole seconds, then the fraction as 7 digits.
-function instantKey(s: string): [number, number] | null {
-  const dot = s.indexOf(".");
-  const whole = dot === -1 ? s : `${s.slice(0, dot)}Z`;
-  const ms = Date.parse(whole);
-  if (Number.isNaN(ms)) return null;
-  let frac = 0;
-  if (dot !== -1) {
-    const digits = /^\d*/.exec(s.slice(dot + 1))![0].slice(0, 7);
-    frac = Number(digits.padEnd(7, "0"));
-  }
-  return [Math.floor(ms / 1000), frac];
-}
-
-/** Latest first; a missing or unreadable key last; 0 when tied. */
-function byKeyDesc(a: string | null, b: string | null): number {
-  const x = a === null ? null : instantKey(a);
-  const y = b === null ? null : instantKey(b);
-  if (x && y) return y[0] - x[0] || y[1] - x[1];
-  if (x) return -1;
-  if (y) return 1;
-  return 0;
-}
-
 // ---------------------------------------------------------------- sidebar
 
 /** To Do's theme colour names the app knows (potem-apple ThemeColor). Others show no theme. */
@@ -511,17 +482,8 @@ export function taskRows(
 
 // ---------------------------------------------------------------- detail
 
-/** Steps as To Do shows them: ordered ones latest first, then the rest by creation. */
-export function orderedSteps(steps: readonly FeedStep[]): FeedStep[] {
-  return steps
-    .map((s, i) => ({ s, i }))
-    .sort((a, b) => {
-      const x = a.s.created_at, y = b.s.created_at;
-      const byCreated = x !== null && y !== null && x !== y ? (x < y ? -1 : 1) : 0;
-      return byKeyDesc(a.s.order, b.s.order) || byCreated || a.i - b.i;
-    })
-    .map(({ s }) => s);
-}
+// Steps' shown order lives in the engine, because the overlay needs it.
+export { orderedSteps };
 
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

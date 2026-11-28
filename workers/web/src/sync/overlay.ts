@@ -1,5 +1,6 @@
 import type { FeedStep, FeedTask } from "./feed";
 import type { Mutation } from "./mutation";
+import { orderBetween } from "./order-key";
 import type { MirrorTask } from "./store";
 
 // Optimistic edits: what a pending mutation looks like on screen before the
@@ -14,28 +15,23 @@ export interface PendingContext {
 }
 
 export interface OverlayContext extends PendingContext {
-  // The order value (task.create) or committed_order value (myday.add) that
-  // puts this mutation's task first. The store supplies it, because only it
-  // sees the other tasks; without it the value is TOP_SUFFIX alone.
-  top?: (m: Mutation) => string;
+  // The stand-in order key the store computed for this mutation: the task's
+  // `order` (task.create, task.reorder) or its `committed_order` (myday.add,
+  // myday.reorder). The store supplies it, because only it sees the
+  // neighbours. Without it a create or add shows at `now` (orderBetween with
+  // no neighbours) and a reorder shows nothing.
+  orderKey?: (m: Mutation) => string | undefined;
+  // For step.reorder: a stand-in `order` for every step of the task, by step
+  // sid, so the steps' shown order is total.
+  stepKeys?: (m: Mutation) => ReadonlyMap<string, string> | undefined;
 }
 
-// `order` and `committed_order` compare as text, descending (SYNC-API §4.10).
-// A string followed by anything sorts after that string, so the current
-// maximum plus one suffix sorts above every existing value, and plus k
-// suffixes above k - 1 earlier pending ones. The store measures against every
-// task, not one list, because All and Important sort by `order` across lists.
-// The value never leaves the
-// client: the server picks the real order.
-export const TOP_SUFFIX = "~";
-export function above(max: string | null, k: number): string {
-  return (max ?? "") + TOP_SUFFIX.repeat(Math.max(1, k));
-}
-
-// The task-level ops the overlay shows. task.reorder, myday.reorder,
-// step.reorder and the link ops are left to the server's answer.
-const TASK_OPS = new Set(["task.create", "task.update", "task.delete", "task.move", "myday.add", "myday.remove"]);
-const STEP_OPS = new Set(["step.create", "step.update", "step.delete"]);
+// The ops the overlay shows. The list, group, link, attachment, theme image
+// and settings ops are left to the server's answer.
+const TASK_OPS = new Set([
+  "task.create", "task.update", "task.delete", "task.move", "task.reorder", "myday.add", "myday.remove", "myday.reorder",
+]);
+const STEP_OPS = new Set(["step.create", "step.update", "step.delete", "step.reorder"]);
 
 /** The task a mutation edits, when the overlay shows that op; else undefined. */
 export function mutationTask(m: Mutation, stepParent: (stepSid: string) => string | undefined): string | undefined {
@@ -85,7 +81,7 @@ function newTask(m: Mutation, ctx: OverlayContext): MirrorTask {
     recurrence: null,
     created_at: m.at,
     modified_at: m.at,
-    order: ctx.top?.(m) ?? above(null, 1),
+    order: ctx.orderKey?.(m) ?? alone(m),
     my_day: { committed_day: null, committed_order: null, postponed_day: null },
     subresources_complete: true,
     steps: [],
@@ -95,7 +91,11 @@ function newTask(m: Mutation, ctx: OverlayContext): MirrorTask {
   return withFields(blank, { status: "notStarted", ...f }, ctx.today);
 }
 
-function withStep(t: MirrorTask, m: Mutation): MirrorTask | undefined {
+// The key a create or add takes when the store gave none: the top of an empty
+// container.
+const alone = (m: Mutation): string => orderBetween(null, null, new Date(Date.parse(m.at) || 0));
+
+function withStep(t: MirrorTask, m: Mutation, ctx: OverlayContext): MirrorTask | undefined {
   const f = m.fields ?? {};
   if (m.op === "step.create") {
     // Already in the mirror: the server applied it and a pull brought it.
@@ -114,6 +114,11 @@ function withStep(t: MirrorTask, m: Mutation): MirrorTask | undefined {
   const i = t.steps.findIndex((s) => s.id === m.sid);
   if (i < 0) return undefined;
   if (m.op === "step.delete") return { ...t, steps: t.steps.filter((s) => s.id !== m.sid) };
+  if (m.op === "step.reorder") {
+    const keys = ctx.stepKeys?.(m);
+    if (keys === undefined) return undefined;
+    return { ...t, steps: t.steps.map((s) => ({ ...s, order: keys.get(s.id) ?? s.order })) };
+  }
   const old = t.steps[i]!;
   const s: FeedStep = { ...old };
   if (has(f, "title")) s.title = str(f["title"]) ?? null;
@@ -138,7 +143,7 @@ export function applyOptimistic(
   m: Mutation,
   ctx: OverlayContext,
 ): MirrorTask | null | undefined {
-  if (STEP_OPS.has(m.op)) return base === undefined ? undefined : withStep(base, m);
+  if (STEP_OPS.has(m.op)) return base === undefined ? undefined : withStep(base, m, ctx);
   if (!TASK_OPS.has(m.op)) return undefined;
   if (base === undefined) return m.op === "task.create" ? newTask(m, ctx) : undefined;
   if (base.id !== m.sid) return undefined;
@@ -154,14 +159,22 @@ export function applyOptimistic(
       const listId = str(f["list_id"]);
       return listId === undefined ? undefined : { ...base, list_id: listId };
     }
+    case "task.reorder": {
+      const k = ctx.orderKey?.(m);
+      return k === undefined ? undefined : { ...base, order: k };
+    }
     case "myday.add":
       // 3a only adds to the top, so the overlay shows the top and ignores `position`.
       return {
         ...base,
-        my_day: { ...base.my_day, committed_day: ctx.today, committed_order: ctx.top?.(m) ?? above(null, 1) },
+        my_day: { ...base.my_day, committed_day: ctx.today, committed_order: ctx.orderKey?.(m) ?? alone(m) },
       };
     case "myday.remove":
       return { ...base, my_day: { ...base.my_day, committed_day: null } };
+    case "myday.reorder": {
+      const k = ctx.orderKey?.(m);
+      return k === undefined ? undefined : { ...base, my_day: { ...base.my_day, committed_order: k } };
+    }
     default:
       return undefined;
   }

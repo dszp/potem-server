@@ -55,6 +55,11 @@ const SORTS: Record<SmartList, (a: MirrorTask, b: MirrorTask) => number> = {
   completed: comparator(byCompleted, byModified),
 };
 
+// A list's open tasks and My Day, as the views sort them; the store places a
+// pending reorder's stand-in key among them.
+export const compareListOrder = comparator(byOrder);
+export const compareMyDayOrder = SORTS.my_day;
+
 const isOpen = (t: MirrorTask) => t.status !== "completed";
 
 // A task whose list has not arrived yet counts as being in a non-reference
@@ -122,7 +127,7 @@ export function smartCounts(store: MirrorStore, opts: SmartOpts): Record<SmartLi
 export function listTasks(store: MirrorStore, listId: string): MirrorTask[] {
   const inList = store.tasks().filter((t) => t.list_id === listId);
   return [
-    ...inList.filter(isOpen).sort(comparator(byOrder)),
+    ...inList.filter(isOpen).sort(compareListOrder),
     ...inList.filter((t) => !isOpen(t)).sort(comparator(byCompleted, byModified)),
   ];
 }
