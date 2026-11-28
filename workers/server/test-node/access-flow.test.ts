@@ -90,6 +90,20 @@ describe("identity change on sign-in (node host)", () => {
     await handler.drain();
   });
 
+  // The identity is kept for the owner_mismatch check; a refresh token nobody
+  // uses would only be a credential at rest.
+  it("local mode stores the identity on sign-in but no Microsoft tokens", async () => {
+    const { env } = await prepareNodeEnv(openDatabase(":memory:"), { ...VARS, SYNC_SOURCE: "local" });
+    stubMicrosoft(VARS.OWNER_EMAIL, meAs("me-first"));
+    const handler = createHandler(env, { publicOrigin: ORIGIN });
+
+    const { callback } = await oauthClient(handler.fetch).authorizeThroughCallback();
+    expect(callback.status).toBe(302);
+    expect((await loadIdentity(env))?.id).toBe("me-first");
+    expect(await loadTokens(env)).toBeNull();
+    await handler.drain();
+  });
+
   it("graph mode still wipes the cache for a different Microsoft identity", async () => {
     const { env, core } = await prepareNodeEnv(openDatabase(":memory:"), VARS);
     await storeIdentity(env, previousOwner);
