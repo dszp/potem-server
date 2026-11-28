@@ -11,5 +11,7 @@ export function useStoreKey(store: MirrorStore, key: StoreKey): number {
   const k = useCallback((): StoreKey => (task !== null ? { task } : (name as StoreKey)), [task, name]);
   const subscribe = useCallback((cb: () => void) => store.subscribe(k(), cb), [store, k]);
   const snapshot = useCallback(() => store.version(k()), [store, k]);
-  return useSyncExternalStore(subscribe, snapshot);
+  // The same snapshot for a server render, which the view tests use
+  // (renderToStaticMarkup); the page itself never renders on a server.
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }

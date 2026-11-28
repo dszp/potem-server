@@ -9,17 +9,17 @@ import {
 } from "react";
 import type { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError } from "./api.ts";
-import { type Loader, myDayOn, watchFocus } from "./loader.ts";
+import { type Loader, canArrangeLists, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
 import { type TaskView, unsavedEditsText } from "./model.ts";
-import { type Route, currentRoute, replaceRoute, subscribeRoute } from "./route.ts";
+import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { openAttachment, saveWithAnchor } from "./download.ts";
 import { type Editing, flushWithin } from "./editing.ts";
 import { type SessionClient, watchSession } from "./session.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus } from "./views/Notice.tsx";
-import { Sidebar } from "./views/Sidebar.tsx";
+import { Sidebar, afterListDelete } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 
@@ -207,6 +207,17 @@ function Ready() {
         route={route}
         today={today}
         onNavigate={() => setSidebarShown(false)}
+        edits={editing.edits}
+        canArrange={canArrangeLists(loader.info())}
+        onListCreated={(sid) => {
+          navigate({ view: "list", id: sid });
+          setSidebarShown(false);
+        }}
+        onListDeleted={(sid) => {
+          // Replaced, not pushed: Back shouldn't lead to the deleted list.
+          const next = afterListDelete(route, sid);
+          if (next !== route) replaceRoute(next);
+        }}
         footer={
           <>
             <button type="button" className="sign-out" onClick={signOut} disabled={signingOut}>

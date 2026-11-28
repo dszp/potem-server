@@ -247,6 +247,79 @@ button { font: inherit; color: inherit; }
 .smart-all { color: var(--smart-all); }
 .smart-completed { color: var(--smart-completed); }
 .list-icon { color: var(--accent, var(--accent-default)); }
+/* A row and its ⋯ button. The button shows on hover and keyboard focus, and
+   always where there is no hover (touch); the count makes way for it. */
+.side-item { position: relative; }
+.side-more {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+}
+.side-more:hover { background: var(--row-hover); color: var(--text); }
+.side-more:focus-visible { outline: 2px solid var(--accent-default); outline-offset: -2px; }
+.side-item:hover .side-more,
+.side-item:focus-within .side-more,
+.side-item.menu-open .side-more { opacity: 1; }
+.side-item:has(.side-more):hover .side-count,
+.side-item:has(.side-more):focus-within .side-count,
+.side-item.menu-open .side-count { visibility: hidden; }
+@media (hover: none) {
+  .side-more { opacity: 1; }
+  .side-item:has(.side-more) .side-row { padding-right: 40px; }
+  .side-item:has(.side-more) .side-count { visibility: visible; }
+}
+.side-menu {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  padding: 4px;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.side-menu button {
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.side-menu button:hover, .side-menu button:focus-visible { background: var(--row-hover); outline: none; }
+.side-menu button.danger { color: var(--overdue); }
+.side-new { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 14px 8px 4px; }
+.side-new-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  color: var(--accent-default);
+  font: inherit;
+  cursor: pointer;
+}
 .side-footer {
   border-top: 1px solid var(--separator);
   padding: 8px 16px;
@@ -574,6 +647,24 @@ dialog.confirm p { margin: 0 0 16px; overflow-wrap: anywhere; }
 }
 .confirm-buttons .danger { background: var(--overdue); border-color: var(--overdue); color: var(--on-accent); }
 
+dialog.name-prompt { width: min(92vw, 380px); box-sizing: border-box; }
+dialog.name-prompt h2 { margin: 0 0 12px; font-size: 16px; }
+.name-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.name-input:focus-visible { outline: 2px solid var(--accent-default); outline-offset: 0; }
+dialog.name-prompt .small { margin: 8px 0 0; }
+dialog.name-prompt .confirm-buttons { margin-top: 16px; }
+.confirm-buttons .primary { background: var(--accent-default); border-color: var(--accent-default); color: var(--on-accent); }
+.confirm-buttons button:disabled { opacity: 0.5; cursor: default; }
+
 /* Refused edits and "Saving…", bottom centre, above everything. */
 .edit-status {
   position: fixed;
@@ -615,7 +706,7 @@ dialog.confirm p { margin: 0 0 16px; overflow-wrap: anywhere; }
 
 /* iOS zooms into any field under 16 px. */
 @media (max-width: 899px) {
-  .add-input, .editable-input, .note-input, .detail-list.move select { font-size: 17px; }
+  .add-input, .editable-input, .note-input, .name-input, .detail-list.move select { font-size: 17px; }
   .date-input { font-size: 16px; }
   .edit-status { bottom: 84px; }
 }

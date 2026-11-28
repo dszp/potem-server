@@ -14,15 +14,16 @@
 // (default 545) of them open.
 //
 // POST /bff/api/sync/mutations applies the task, My Day and step ops to the
-// fixture (see applyMutation) and appends each changed task to the feed, so
-// the next pull sees it. The edits last until the server restarts or the date
+// fixture (see applyMutation), and the list and group ops (applySidebarMutation),
+// and appends each changed task, list or group to the feed, so the next pull
+// sees it. The edits last until the server restarts or the date
 // changes (the fixture is rebuilt each day).
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { Plugin } from "vite";
 import { generateFeed, pageOf } from "../../../spike/fixture.ts";
-import type { FeedChange, FeedTask } from "../../sync/feed.ts";
+import type { FeedChange, FeedList, FeedTask } from "../../sync/feed.ts";
 import { todayIn } from "../loader.ts";
 import { orderedSteps } from "../model.ts";
 
@@ -172,8 +173,9 @@ const TASK_FIELDS = ["title", "body", "status", "completed_at", "importance", "d
  * One mutation against the "server's" tasks: the new task data, null for a
  * delete, or the reason it is rejected. A simplified copy of the server's ops
  * (packages/core/sync/mutations.ts): no field clocks, no Graph rules beyond
- * completion's date, and positions only for steps. Ops the web client doesn't
- * send yet (lists, links, attachments, task and My Day reorders) are rejected.
+ * completion's date, and positions only for steps. The list and group ops go
+ * to applySidebarMutation; the others the web client doesn't send yet (links,
+ * attachments, task and My Day reorders) are rejected.
  */
 function applyMutation(
   m: Mutation,
@@ -254,6 +256,121 @@ function applyMutation(
   return "unknown_op";
 }
 
+type ListChange = Extract<FeedChange, { kind: "list"; deleted: false }>;
+type GroupChange = Extract<FeedChange, { kind: "list_group"; deleted: false }>;
+type SidebarChange = ListChange | GroupChange;
+const SIDEBAR_OPS = [
+  "list.create", "list.update", "list.delete", "list.reorder",
+  "list_group.create", "list_group.update", "list_group.reorder", "list_group.delete",
+];
+
+/**
+ * One list or group op against the "server's" sidebar: the changes to append
+ * to the feed (new states and deletions, a deleted list's tasks included), or
+ * the reason it is rejected. A simplified copy of SYNC-API 5.2 and 10.4: a
+ * later sort_key is nearer the top, a reorder places the entry among its
+ * siblings (top-level lists and groups, or one group's lists) by giving it a
+ * key between its new neighbours, a new list goes to the end and a new group
+ * to the top unless a position says otherwise. No field clocks; of
+ * list.update's fields only name and group_id are applied.
+ */
+function applySidebarMutation(m: Mutation, everything: FeedChange[]): FeedChange[] | string {
+  const sid = typeof m.sid === "string" ? m.sid : "";
+  if (sid === "") return "missing_sid";
+  const f = m.fields ?? {};
+  const lists = () => everything.filter((c): c is ListChange => c.kind === "list" && !c.deleted);
+  const groups = () => everything.filter((c): c is GroupChange => c.kind === "list_group" && !c.deleted);
+  const list = lists().find((l) => l.id === sid);
+  const group = groups().find((g) => g.id === sid);
+  const ms = (key: string | null) => (key === null ? null : Date.parse(key));
+  // The entries sharing a container with `groupId` (null: top level), nearest the top first.
+  const siblings = (groupId: string | null): SidebarChange[] => {
+    const inside = lists().filter((l) => l.data.wellknown !== "defaultList" && l.data.sync !== "reference" && l.data.group_id === groupId);
+    const all: SidebarChange[] = groupId === null ? [...inside, ...groups()] : inside;
+    return all.filter((e) => e.id !== sid).sort((a, b) => (ms(b.data.sort_key) ?? 0) - (ms(a.data.sort_key) ?? 0));
+  };
+  // A sort key for a drop at `position` among `rest`: between its new neighbours.
+  const keyAt = (rest: SidebarChange[], p: Mutation["position"] = {}): string | null => {
+    const keys = rest.map((e) => ms(e.data.sort_key) ?? 0);
+    const ref = p.before ?? p.after;
+    let at = p.top ? 0 : p.bottom ? rest.length : rest.findIndex((e) => e.id === ref);
+    if (at === -1) return null;
+    if (p.after) at++;
+    const above = at > 0 ? keys[at - 1]! : (keys[0] ?? Date.now()) + 60_000;
+    const below = at < keys.length ? keys[at]! : (keys[keys.length - 1] ?? Date.now()) - 60_000;
+    return new Date(Math.round((above + below) / 2)).toISOString();
+  };
+  const listChange = (l: ListChange, data: Partial<FeedList>): ListChange => ({ ...l, data: { ...l.data, ...data } });
+
+  switch (m.op) {
+    case "list.create": {
+      if (list || group) return "sid_exists";
+      if (typeof f.name !== "string" || f.name.trim() === "") return "invalid_field:name";
+      const key = keyAt(siblings(null), { bottom: true })!;
+      return [{
+        kind: "list", id: sid, seq: 0, deleted: false,
+        data: {
+          name: f.name, sync: "todo", wellknown: null, is_owner: true, is_shared: false, group_id: null,
+          sort_key: key, theme: { color: null, background: null }, image_id: null, image_style: null,
+        },
+      }];
+    }
+    case "list.update": {
+      if (!list) return "not_found";
+      const data: Partial<FeedList> = {};
+      if ("name" in f) {
+        if (typeof f.name !== "string" || f.name.trim() === "") return "invalid_field:name";
+        if (list.data.wellknown === "defaultList") return "default_list";
+        data.name = f.name;
+      }
+      if ("group_id" in f) {
+        if (list.data.wellknown === "defaultList") return "default_list";
+        if (f.group_id !== null && !groups().some((g) => g.id === f.group_id)) return "unknown_list_group";
+        data.group_id = f.group_id as string | null;
+        // A moved list gets a new key at its new container's top; a reorder places it.
+        data.sort_key = keyAt(siblings(data.group_id), { top: true });
+      }
+      return [listChange(list, data)];
+    }
+    case "list.delete": {
+      if (!list) return "not_found";
+      if (list.data.wellknown === "defaultList") return "default_list";
+      const tasks = everything.filter((c) => c.kind === "task" && !c.deleted && c.data.list_id === sid);
+      return [...tasks.map((t): FeedChange => ({ kind: "task", id: t.id, seq: 0, deleted: true })), { kind: "list", id: sid, seq: 0, deleted: true }];
+    }
+    case "list.reorder": {
+      if (!list) return "not_found";
+      if (list.data.wellknown === "defaultList") return "default_list";
+      const key = keyAt(siblings(list.data.group_id), m.position);
+      return key === null ? "reference_not_sibling" : [listChange(list, { sort_key: key })];
+    }
+    case "list_group.create": {
+      if (list || group) return "sid_exists";
+      if (typeof f.name !== "string" || f.name.trim() === "") return "invalid_field:name";
+      const key = keyAt(siblings(null), m.position ?? { top: true });
+      if (key === null) return "reference_not_sibling";
+      return [{ kind: "list_group", id: sid, seq: 0, deleted: false, data: { name: f.name, sort_key: key } }];
+    }
+    case "list_group.update": {
+      if (!group) return "not_found";
+      if (typeof f.name !== "string" || f.name.trim() === "") return "invalid_field:name";
+      return [{ ...group, data: { ...group.data, name: f.name } }];
+    }
+    case "list_group.reorder": {
+      if (!group) return "not_found";
+      const key = keyAt(siblings(null), m.position);
+      return key === null ? "reference_not_sibling" : [{ ...group, data: { ...group.data, sort_key: key } }];
+    }
+    case "list_group.delete": {
+      if (!group) return "not_found";
+      // The group's lists move out to the top level and stay.
+      const members = lists().filter((l) => l.data.group_id === sid);
+      return [...members.map((l) => listChange(l, { group_id: null })), { kind: "list_group", id: sid, seq: 0, deleted: true }];
+    }
+  }
+  return "unknown_op";
+}
+
 function envCount(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
@@ -308,6 +425,24 @@ export function fakeBff(): Plugin {
     const findStep = (sid: string) => everything.find((c): c is TaskChange => isTask(c) && c.data.steps.some((s) => s.id === sid));
     const results: Result[] = [];
     for (const m of Array.isArray(batch.mutations) ? batch.mutations : []) {
+      if (typeof m.op === "string" && SIDEBAR_OPS.includes(m.op)) {
+        const out = applySidebarMutation(m, everything);
+        if (typeof out === "string") {
+          results.push({ id: m.id, status: "rejected", error: out });
+          continue;
+        }
+        for (const c of out) {
+          const change = { ...c, seq: ++seq } as FeedChange;
+          const at = everything.findIndex((e) => e.kind === c.kind && e.id === c.id);
+          if (c.deleted) {
+            if (at !== -1) everything.splice(at, 1);
+          } else if (at === -1) everything.push(change);
+          else everything[at] = change;
+          changes.push(change);
+        }
+        results.push({ id: m.id, status: "applied", sid: m.sid as string });
+        continue;
+      }
       const out = applyMutation(m, find, findStep, today, new Date().toISOString());
       if (typeof out === "string") {
         results.push({ id: m.id, status: "rejected", error: out });
