@@ -331,13 +331,15 @@ against the OAuth library (`validateRedirectUri` in `oauth-provider.js`) and SYN
 section 8:
 
 - **An https App Link (recommended).** The redirect is an https URL on a domain the
-  app's publisher owns, for example `https://app.example.com/oauth/callback`; Auth Tab
+  app's publisher owns: `https://potemlist.com/oauth/callback`, on the owner's planned
+  public website; Auth Tab
   verifies through Digital Asset Links that the domain and the app belong together. The
   library accepts any https redirect URI at `/register`, so the server needs no change.
   The domain serves `/.well-known/assetlinks.json` naming the app's package and signing
   certificate fingerprint ([Tauri deep linking](https://v2.tauri.app/plugin/deep-linking/)).
   This is the Android form of the plan section 8 already sets for iOS: one fixed
-  callback domain the app owns, not one per server. A static file there is enough. If
+  callback domain the app owns, not one per server. A static file there is enough, and
+  the same site can serve the Apple apps' `apple-app-site-association` file later. If
   that domain were a Potem server instead, the server would need a small change: serve
   `assetlinks.json` from configuration, as it serves `apple-app-site-association` from
   `APPLE_TEAM_ID` and `APPLE_BUNDLE_IDS`. With Access in front, list the exact URI in
@@ -482,6 +484,16 @@ an `entities` table of `(kind, id, data_json)`, an `outbox` table of
 reminder rule, Rust doesn't interpret task fields, and search stays the engine's local search over the in-memory mirror (SYNC-API
 section 4.10), so the database needs no full-text index. Each command runs one SQLite
 transaction. The files live under `DataDir` ("Platform boundaries").
+
+**Encryption at rest is left to the platform,** as the Apple apps do: they don't encrypt
+their GRDB database themselves either. On Windows that is the profile's file
+permissions plus BitLocker or device encryption where the machine has it; on Android,
+the app sandbox plus the phone's file-based encryption. Encrypting the database inside
+the app (SQLCipher, with its key in the `SecretStore`) is a deferred option, not a plan.
+Weigh it carefully before taking it up: it guards a copied file on a machine without
+disk encryption, but not against malware running as the same user, which can read the
+key as easily as the file, and it adds a native dependency and a key that, if lost,
+makes the database unreadable.
 
 **Rust commands or the SQL plugin.** `tauri-plugin-sql` would let the page run SQL
 directly. The shell uses its own `rusqlite` commands instead: the page can then only
@@ -631,7 +643,7 @@ Done when the person can sign in with a typed server URL, the window shows the a
 lists and tasks, edits made in the window reach the server, edits made on another device
 appear within seconds through the socket, signing out revokes the grant, and no token
 appears in the webview's storage, the page's memory, or any log. Tests create only tasks
-with a recognizable prefix, on the test server, never production.
+whose title starts with `[potem]`, on the test server, never production.
 
 ### Phase 2: persistence and offline start
 
@@ -748,7 +760,11 @@ them. What is specific to Android:
   then leaves the app, matching the one-pane navigation below. Long-press opens the same
   context menus that right-click opens on Windows.
 - **Phone layout.** See "Phone layout: what to build now".
-- **Distribution.** Google Play charges a one-time $25 registration fee, and Google's
+- **Distribution.** Google Play is the target, but not necessarily the first step: the
+  app must also build and run outside Play, installed over ADB or as a sideloaded APK,
+  so testing can start before a Play account exists. The Play account and the paid
+  Apple developer account both wait on the owner choosing their email address. Google
+  Play charges a one-time $25 registration fee, and Google's
   developer verification now reaches apps installed outside Play: from September 30,
   2026 it is enforced for installs from participating stores in Brazil, Indonesia,
   Singapore and Thailand on certified devices running Android 8 or higher, with a
@@ -762,12 +778,15 @@ them. What is specific to Android:
   personal accounts before a first production release; check both when this phase
   starts. Registration ties the package name to a signing key, so pick both once and
   keep the key safe: a lost key can't register the package again.
+  An app installed outside Play has no automatic updates (Tauri's updater covers desktop
+  only), so builds outside Play are for testing; Play delivers updates once the app is
+  there.
 - **Testing.** The Android emulator runs on the owner's Apple silicon Mac (an arm64
   system image), installed over ADB, so verification doesn't apply during development.
   A real phone is borrowed for the parts an emulator can't settle: exact alarms through
   Doze and a reboot, the Auth Tab or Custom Tab sign-in with the device's own browser,
   background sync under a real battery manager, and touch on a real screen. Tests use the
-  test server and the recognizable prefix, as on Windows.
+  test server and the `[potem]` title prefix, as on Windows.
 - **Fallback: Capacitor.** If Tauri's Android target proves rough in the first weeks
   (build tooling, WebView behaviour, plugin gaps), Capacitor around the same web UI is
   the fallback. It replaces the Rust shell with Kotlin plugins, so the shell's core
@@ -820,14 +839,3 @@ Everything else uses the sync API as it is.
 3. **Reminders with the app quit:** if scheduled toasts need package identity, ship as
    MSIX, or accept reminders only while the app runs (it sits in the tray and opens at
    login)?
-4. **Encrypting the local database:** rely on the Windows profile's file permissions
-   and BitLocker, or encrypt the SQLite file (SQLCipher) with a key in the secret store?
-   Encryption guards a copied file; it doesn't guard against malware running as the same
-   user, which can read the key too. On Android the app sandbox already covers the
-   copied-file case on an encrypted phone, so the answer can differ by platform.
-5. **Android callback domain:** which domain the app's publisher owns should host the
-   https callback and `assetlinks.json`? The same domain can serve the iPhone app's
-   Associated Domains file, so one answer covers both.
-6. **Android distribution:** Google Play, outside Play (a verified Android Developer
-   Console account), or both? Play brings its review and testing requirements; outside
-   Play needs an update path of its own, since Tauri's updater covers desktop only.
