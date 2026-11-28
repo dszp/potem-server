@@ -340,6 +340,35 @@ describe("pending reorders in the store", () => {
     expect(s.task("a")?.order).toBe(at(1));
   });
 
+  it("myday.reorder with dueTodayInMyDay counts the open tasks due today as neighbours", () => {
+    const due = { due: TODAY, my_day: { committed_day: null, committed_order: null, postponed_day: null } };
+    const s = store(
+      task("a", { order: at(1), ...inMyDay(at(40)) }),
+      task("b", { order: at(2), due: TODAY, my_day: { committed_day: null, committed_order: at(30), postponed_day: null } }),
+      task("c", { order: at(3), ...inMyDay(at(20)) }),
+      task("n", { order: at(4), ...due }),
+    );
+    const opts = { today: TODAY, dueTodayInMyDay: true };
+    expect(ids(smartListTasks(s, "my_day", opts))).toEqual(["a", "b", "c", "n"]);
+    s.setPending([move("myday.reorder", "a", { after: "b" })], { ...CTX, dueTodayInMyDay: true });
+    expect(ids(smartListTasks(s, "my_day", opts))).toEqual(["b", "a", "c", "n"]);
+    // Without the preference b isn't in My Day, so "after b" has no neighbour and shows nothing.
+    const off = store(
+      task("a", { order: at(1), ...inMyDay(at(40)) }),
+      task("b", { order: at(2), due: TODAY, my_day: { committed_day: null, committed_order: at(30), postponed_day: null } }),
+      task("c", { order: at(3), ...inMyDay(at(20)) }),
+    );
+    off.setPending([move("myday.reorder", "a", { after: "b" })], CTX);
+    expect(off.task("a")?.my_day.committed_order).toBe(at(40));
+  });
+
+  it("myday.remove shows a postponed_day only when the mutation carries one", () => {
+    const s = store(task("a", { due: TODAY, ...inMyDay(at(40)) }), task("b", { ...inMyDay(at(30)) }));
+    s.setPending([mut("myday.remove", "a", { postponed_day: TODAY }), mut("myday.remove", "b")], CTX);
+    expect(s.task("a")?.my_day).toEqual({ committed_day: null, committed_order: at(40), postponed_day: TODAY });
+    expect(s.task("b")?.my_day).toEqual({ committed_day: null, committed_order: at(30), postponed_day: null });
+  });
+
   it("step.reorder {after: S} reorders the steps", () => {
     const s = store(task("a", {
       steps: [

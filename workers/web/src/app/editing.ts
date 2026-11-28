@@ -8,7 +8,7 @@ import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError, sendUpload } from "./api.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
-import { type Loader, canArrangeLists } from "./loader.ts";
+import { type Loader, canArrangeLists, myDayDueToday } from "./loader.ts";
 import type { SessionClient } from "./session.ts";
 import { type Uploader, type UploaderDeps, createUploader } from "./uploads.ts";
 
@@ -256,6 +256,7 @@ export function createEditing(deps: EditingDeps): Editing {
       newSid: random,
       onNoteRefused: (sid, text) => notices.add({ op: "task.update", sid, error: "note_changed", ...recover(text) }),
       canArrangeLists: () => canArrangeLists(loader.info()),
+      myDayDueToday: () => myDayDueToday(loader.info()),
     }),
     notices,
     refreshContext,

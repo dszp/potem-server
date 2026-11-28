@@ -1,7 +1,7 @@
 import type { Mutation } from "./mutation";
 import { insertionIndex, orderBetween, orderedSteps } from "./order-key";
 import { applyOptimistic, mutationTask, type OverlayContext, type PendingContext } from "./overlay";
-import { compareListOrder, compareMyDayOrder } from "./smart-lists";
+import { compareListOrder, compareMyDayOrder, inMyDay } from "./smart-lists";
 import type { MirrorTask } from "./store";
 
 // Replaying the outbox's queue over the mirror's tasks: which task each
@@ -103,7 +103,7 @@ export function standIns(input: ReplayInput, ctx: PendingContext): OverlayContex
     }
     if (m.op === "myday.reorder" && t) {
       const shown = [...work.values()]
-        .filter((x) => x.id !== sid && x.my_day.committed_day === ctx.today && !inReferenceList(x))
+        .filter((x) => x.id !== sid && inMyDay(x, ctx) && !inReferenceList(x))
         .sort(compareMyDayOrder);
       const k = between(shown, m, (x) => x.my_day.committed_order, now);
       if (k !== undefined) keys.set(m.id, k);

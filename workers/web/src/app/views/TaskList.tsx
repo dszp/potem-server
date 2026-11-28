@@ -64,10 +64,12 @@ export function canAddTask(view: TaskView, listExists: boolean, myDay: boolean):
 /**
  * The tasks a view lets you drag, in shown order: a list's open tasks, and
  * My Day's open tasks that are in My Day today (committed). A task My Day
- * shows only because it is due today has no My Day order to change, so it
- * stays put, and it isn't a neighbour a drop is placed after. Every other
- * view, and the Completed section, has no manual order. Empty when `canEdit`
- * is false (My Day off, or a list that doesn't exist).
+ * shows only because it is due today has no My Day order of its own unless
+ * the server takes one for it (`dueToday`: capabilities.my_day_due_today and
+ * the "show tasks due today" preference both on); without that it stays put,
+ * and it isn't a neighbour a drop is placed after. Every other view, and the
+ * Completed section, has no manual order. Empty when `canEdit` is false (My
+ * Day off, or a list that doesn't exist).
  */
 export function draggableTasks(
   rows: readonly Row[],
@@ -75,13 +77,14 @@ export function draggableTasks(
   today: string,
   task: (id: string) => { my_day: { committed_day: string | null } } | undefined,
   canEdit: boolean,
+  dueToday = false,
 ): string[] {
   if (!canEdit || (view.view === "smart" && view.list !== "my_day")) return [];
   const open: string[] = [];
   for (const r of rows) {
     // The open tasks come first; the first heading starts the Completed section.
     if (r.kind === "section") break;
-    if (view.view === "list" || task(r.id)?.my_day.committed_day === today) open.push(r.id);
+    if (view.view === "list" || dueToday || task(r.id)?.my_day.committed_day === today) open.push(r.id);
   }
   return open;
 }
@@ -165,6 +168,8 @@ export function TaskList({
   });
 
   const myDayView = view.view === "smart" && view.list === "my_day";
+  // The web app has no "show tasks due today in My Day" preference, so My Day
+  // never shows a due-today-only row and `dueToday` stays off (the default).
   const sortable = useMemo(
     () => draggableTasks(rows, view, today, (id) => store.task(id), view.view === "list" ? listExists : myDay),
     [rows, view, today, store, listExists, myDay],

@@ -183,6 +183,11 @@ describe("draggableTasks", () => {
     expect(draggableTasks(rows, { view: "smart", list: "my_day" }, today, task, true)).toEqual(["a", "c"]);
   });
 
+  it("in My Day, a task in it only through the due-today rule is draggable only when dueToday is on", () => {
+    expect(draggableTasks(rows, { view: "smart", list: "my_day" }, today, task, true, false)).toEqual(["a", "c"]);
+    expect(draggableTasks(rows, { view: "smart", list: "my_day" }, today, task, true, true)).toEqual(["a", "b", "c"]);
+  });
+
   it("no other smart list, and nothing when the view can't be edited", () => {
     for (const list of ["important", "planned", "all", "completed"] as const) {
       expect(draggableTasks(rows, { view: "smart", list }, today, task, true)).toEqual([]);

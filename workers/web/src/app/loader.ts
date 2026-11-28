@@ -42,6 +42,11 @@ export function myDayOn(info: ServerInfo | null): boolean {
   return info?.capabilities["my_day"] !== false;
 }
 
+/** Whether the server takes due-today tasks in My Day: capabilities.my_day_due_today is true (SYNC-API 5.2). */
+export function myDayDueToday(info: ServerInfo | null): boolean {
+  return info?.capabilities["my_day_due_today"] === true;
+}
+
 /** Whether lists can be moved and grouped: capabilities.list_appearance_write is true (SYNC-API 5.2). */
 export function canArrangeLists(info: ServerInfo | null): boolean {
   return info?.capabilities["list_appearance_write"] === true;

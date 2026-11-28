@@ -68,6 +68,16 @@ function inReferenceList(store: MirrorStore, t: MirrorTask): boolean {
   return t.list_id !== null && store.list(t.list_id)?.sync === "reference";
 }
 
+/**
+ * Whether the task is in today's My Day (SYNC-API 4.10): committed to today
+ * (any status), or, with the client's "show tasks due today" preference, open,
+ * due today and not postponed to today.
+ */
+export function inMyDay(t: MirrorTask, o: { today: string; dueTodayInMyDay?: boolean }): boolean {
+  if (t.my_day.committed_day === o.today) return true;
+  return o.dueTodayInMyDay === true && isOpen(t) && t.due === o.today && t.my_day.postponed_day !== o.today;
+}
+
 // A smart list's "Holds" rule. `requireOpen` is the list's own open
 // requirement: search drops it (only "Include Completed" decides there), but
 // My Day's due-today branch is open-only either way.
@@ -75,7 +85,7 @@ function holds(list: SmartList, t: MirrorTask, o: Omit<SmartOpts, "completedSinc
   const open = !requireOpen || isOpen(t);
   switch (list) {
     case "my_day":
-      return t.my_day.committed_day === o.today || (o.dueTodayInMyDay === true && isOpen(t) && t.due === o.today);
+      return inMyDay(t, o);
     case "important":
       return open && t.importance === "high";
     case "planned":

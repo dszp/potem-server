@@ -3,7 +3,7 @@ import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError, createBffFetch } from "./api.ts";
 import { createSessionClient } from "./session.ts";
-import { canUploadAttachments, changesFetchPage, createLoader, myDayOn, todayIn, watchFocus, watchVisiblePoll } from "./loader.ts";
+import { canUploadAttachments, changesFetchPage, createLoader, myDayDueToday, myDayOn, todayIn, watchFocus, watchVisiblePoll } from "./loader.ts";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -214,6 +214,15 @@ describe("canUploadAttachments", () => {
     expect(canUploadAttachments({ timezone: "UTC", capabilities: { attachment_upload: "yes" } })).toBe(false);
     expect(canUploadAttachments({ timezone: "UTC", capabilities: {} })).toBe(false);
     expect(canUploadAttachments(null)).toBe(false);
+  });
+});
+
+describe("myDayDueToday", () => {
+  it("is on only when capabilities.my_day_due_today is true", () => {
+    expect(myDayDueToday({ timezone: "UTC", capabilities: { my_day_due_today: true } })).toBe(true);
+    expect(myDayDueToday({ timezone: "UTC", capabilities: { my_day_due_today: false } })).toBe(false);
+    expect(myDayDueToday({ timezone: "UTC", capabilities: {} })).toBe(false);
+    expect(myDayDueToday(null)).toBe(false);
   });
 });
 

@@ -296,6 +296,30 @@ describe("task edits", () => {
     ]);
   });
 
+  describe("setMyDay(off) and postponed_day", () => {
+    const todayLoader = { today: () => OWNER_TODAY };
+    function removal(due: string | null, status: FeedTask["status"], dueToday: boolean) {
+      const store = new MirrorStore();
+      store.applyPage([list("L1"), task("t", { due, status, completed_at: status === "completed" ? OWNER_TODAY : null })]);
+      const { outbox, sent } = fakeOutbox();
+      createEdits(outbox, store, todayLoader, { myDayDueToday: () => dueToday }).setMyDay("t", false);
+      return sent;
+    }
+    it("sends postponed_day: today for an open task due today when the server takes it", () => {
+      expect(removal(OWNER_TODAY, "notStarted", true)).toEqual([
+        { op: "myday.remove", sid: "t", fields: { postponed_day: OWNER_TODAY } },
+      ]);
+    });
+    it("sends nothing extra without the capability", () => {
+      expect(removal(OWNER_TODAY, "notStarted", false)).toEqual([{ op: "myday.remove", sid: "t" }]);
+    });
+    it("sends nothing extra for a task not due today, undated, or completed", () => {
+      expect(removal("2026-11-27", "notStarted", true)).toEqual([{ op: "myday.remove", sid: "t" }]);
+      expect(removal(null, "notStarted", true)).toEqual([{ op: "myday.remove", sid: "t" }]);
+      expect(removal(OWNER_TODAY, "completed", true)).toEqual([{ op: "myday.remove", sid: "t" }]);
+    });
+  });
+
   it("move sends task.move with the list id", () => {
     const { edits, sent } = setup();
     edits.move("t1", "DEF");

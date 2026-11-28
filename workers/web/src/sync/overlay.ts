@@ -12,6 +12,9 @@ export interface PendingContext {
   today: string;
   // Where a task.create without a list_id goes.
   defaultListId: string;
+  // Whether My Day also shows open tasks due today (SYNC-API 4.10), which sets
+  // the neighbours a pending myday.reorder is placed among. Off when absent.
+  dueTodayInMyDay?: boolean;
 }
 
 export interface OverlayContext extends PendingContext {
@@ -179,8 +182,14 @@ export function applyOptimistic(
         ...base,
         my_day: { ...base.my_day, committed_day: ctx.today, committed_order: ctx.orderKey?.(m) ?? alone(m) },
       };
-    case "myday.remove":
-      return { ...base, my_day: { ...base.my_day, committed_day: null } };
+    case "myday.remove": {
+      // `postponed_day` is how To Do takes a task that is only due today out of My Day (§5.2).
+      const postponed = m.fields?.["postponed_day"];
+      return {
+        ...base,
+        my_day: { ...base.my_day, committed_day: null, ...(typeof postponed === "string" ? { postponed_day: postponed } : {}) },
+      };
+    }
     case "myday.reorder": {
       const k = ctx.orderKey?.(m);
       return k === undefined ? undefined : { ...base, my_day: { ...base.my_day, committed_order: k } };

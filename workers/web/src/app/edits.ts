@@ -96,6 +96,8 @@ export interface EditsOptions {
   newSid?: () => string;
   onNoteRefused?: (sid: string, text: string) => void;
   canArrangeLists?: () => boolean;
+  // Whether the server takes `postponed_day` on myday.remove (capabilities.my_day_due_today).
+  myDayDueToday?: () => boolean;
 }
 
 export function createEdits(
@@ -110,6 +112,7 @@ export function createEdits(
   const onNoteRefused = options.onNoteRefused ?? (() => {});
   // Whether the server accepts list moves and groups (capabilities.list_appearance_write).
   const canArrangeLists = options.canArrangeLists ?? (() => false);
+  const myDayDueToday = options.myDayDueToday ?? (() => false);
   const send = (m: Omit<Mutation, "id" | "at">) => void outbox.enqueue(m);
   const update = (sid: string, fields: Record<string, unknown>) => send({ op: "task.update", sid, fields });
   const stepUpdate = (sid: string, fields: Record<string, unknown>) => send({ op: "step.update", sid, fields });
@@ -209,7 +212,17 @@ export function createEdits(
       update(sid, due === null ? { due: start, recurrence: recurrenceFor(rule, start) } : { recurrence: recurrenceFor(rule, start) });
     },
 
-    setMyDay: (sid, on) => send({ op: on ? "myday.add" : "myday.remove", sid }),
+    setMyDay(sid, on) {
+      if (on) return send({ op: "myday.add", sid });
+      // An open task due today is in My Day by the due-today rule, so removing
+      // it only sticks when it is also postponed to today (SYNC-API 5.2).
+      const t = store.task(sid);
+      const today = loader.today();
+      if (myDayDueToday() && t && t.status !== "completed" && t.due === today) {
+        return send({ op: "myday.remove", sid, fields: { postponed_day: today } });
+      }
+      send({ op: "myday.remove", sid });
+    },
 
     move: (sid, listId) => send({ op: "task.move", sid, fields: { list_id: listId } }),
 

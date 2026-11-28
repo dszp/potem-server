@@ -111,9 +111,10 @@ export class MirrorStore {
   setPending(mutations: readonly Mutation[], ctx: PendingContext): void {
     if (this.#sealed) return;
     const old = this.#ctx;
-    const ctxChanged = old === null || old.today !== ctx.today || old.defaultListId !== ctx.defaultListId;
+    const ctxChanged = old === null || old.today !== ctx.today || old.defaultListId !== ctx.defaultListId ||
+      (old.dueTodayInMyDay === true) !== (ctx.dueTodayInMyDay === true);
     this.#pending = mutations;
-    this.#ctx = { today: ctx.today, defaultListId: ctx.defaultListId };
+    this.#ctx = { today: ctx.today, defaultListId: ctx.defaultListId, dueTodayInMyDay: ctx.dueTodayInMyDay === true };
     const dirty = this.#refreshLists();
     for (const k of this.#refresh(new Set(), ctxChanged)) dirty.add(k);
     this.#notify(dirty);
