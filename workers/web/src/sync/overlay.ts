@@ -26,8 +26,9 @@ export interface OverlayContext extends PendingContext {
   stepKeys?: (m: Mutation) => ReadonlyMap<string, string> | undefined;
 }
 
-// The ops the overlay shows. The list, group, link, attachment, theme image
-// and settings ops are left to the server's answer.
+// The task and step ops the overlay shows. List and group ops are shown by
+// overlay-lists.ts; the link, attachment, theme image and settings ops are
+// left to the server's answer.
 const TASK_OPS = new Set([
   "task.create", "task.update", "task.delete", "task.move", "task.reorder", "myday.add", "myday.remove", "myday.reorder",
 ]);

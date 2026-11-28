@@ -8,7 +8,7 @@
 
 import type { FeedTask, SmartList } from "../sync/feed.ts";
 import type { Op } from "../sync/mutation.ts";
-import { compareKeysDesc as byKeyDesc, orderedSteps } from "../sync/order-key.ts";
+import { compareSidebarOrder as sidebarOrder, orderedSteps } from "../sync/order-key.ts";
 import { bodyText } from "../sync/plain-text.ts";
 import { listTasks, smartListTasks } from "../sync/smart-lists.ts";
 import type { MirrorList, MirrorStore, MirrorTask } from "../sync/store.ts";
@@ -310,9 +310,6 @@ export interface SidebarTree {
 }
 
 const isDefault = (l: MirrorList) => l.wellknown === "defaultList";
-const nameCompare = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-const sidebarOrder = (a: { key: string | null; name: string }, b: { key: string | null; name: string }) =>
-  byKeyDesc(a.key, b.key) || nameCompare(a.name, b.name);
 
 export function sidebarTree(store: MirrorStore): SidebarTree {
   const open = new Map<string, number>();

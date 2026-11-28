@@ -117,6 +117,19 @@ describe("sidebarTree", () => {
     expect(tree.reference.map((l) => l.id)).toEqual(["REF"]);
     expect(tree.reference[0]!.count).toBeNull();
   });
+
+  it("shows a pending group with a pending list inside it", () => {
+    const p = storeOf(list("DEF", { name: "Tasks", wellknown: "defaultList" }), list("A", { name: "A", sort_key: "2026-11-02T00:00:00Z" }));
+    const at = "2026-11-27T12:00:00.000Z";
+    p.setPending([
+      { id: "m1", at, op: "list_group.create", sid: "H", fields: { name: "Work" } },
+      { id: "m2", at, op: "list.create", sid: "N", fields: { name: "Plans" } },
+      { id: "m3", at, op: "list.update", sid: "N", fields: { group_id: "H" } },
+    ], { today: TODAY, defaultListId: "DEF" });
+    const top = sidebarTree(p).top;
+    expect(top.map((e) => (e.kind === "group" ? `group:${e.id}` : e.list.id))).toEqual(["DEF", "group:H", "A"]);
+    expect(top[1]).toMatchObject({ kind: "group", name: "Work", lists: [{ id: "N", name: "Plans", count: 0 }] });
+  });
 });
 
 describe("completed grouping", () => {

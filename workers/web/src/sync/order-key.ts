@@ -79,3 +79,12 @@ export function orderedSteps<S extends FeedStep>(steps: readonly S[]): S[] {
     })
     .map(({ s }) => s);
 }
+
+/**
+ * The sidebar's order for lists and groups (app/model.ts sidebarTree): latest
+ * key first, ties and missing keys by name. The list overlay places stand-ins
+ * by the same comparison, so a pending move lands where the sidebar shows it.
+ */
+export function compareSidebarOrder(a: { key: string | null; name: string }, b: { key: string | null; name: string }): number {
+  return compareKeysDesc(a.key, b.key) || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+}
