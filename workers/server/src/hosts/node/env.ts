@@ -101,3 +101,13 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
   core.bootstrap();
   return { env, core, state, push };
 }
+
+// buildNodeEnv plus the sync-source decision, which must be made before anything
+// can write tokens or rows: a sign-in that lands first would make an empty
+// SYNC_SOURCE=local index look populated and store "graph". The Durable Object
+// constructor does the same inside blockConcurrencyWhile.
+export async function prepareNodeEnv(db: DatabaseSync, vars: Record<string, string | undefined>) {
+  const built = buildNodeEnv(db, vars);
+  await built.core.syncSource();
+  return built;
+}

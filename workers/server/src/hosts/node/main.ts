@@ -1,7 +1,7 @@
 import { serve } from "@hono/node-server";
 import { log } from "@potem/core/log";
 import { openDatabase } from "./sqlite-db";
-import { buildNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
+import { prepareNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
 import { createHandler, startScheduler } from "./http";
 import { acquireInstanceLock, type InstanceLock } from "./single-instance";
 import { sweepKv } from "./sqlite-kv";
@@ -61,9 +61,9 @@ try {
 }
 // From here on every exit path releases the lock (see lifecycle.ts).
 installProcessHandlers(lock);
-let built: ReturnType<typeof buildNodeEnv>;
+let built: Awaited<ReturnType<typeof prepareNodeEnv>>;
 try {
-  built = buildNodeEnv(db, process.env);
+  built = await prepareNodeEnv(db, process.env);
 } catch (e) {
   lock.release();
   db.close();

@@ -2,7 +2,7 @@
 import { describe, it, expect } from "vitest";
 import { openDatabase, sqlDb, transactor } from "../src/hosts/node/sqlite-db";
 import { stateStore } from "../src/hosts/node/state-store";
-import { buildNodeEnv } from "../src/hosts/node/env";
+import { buildNodeEnv, prepareNodeEnv } from "../src/hosts/node/env";
 import { createHandler } from "../src/hosts/node/http";
 import { IndexCore } from "@potem/core/index/index-core";
 import { runSyncSourceChecks } from "../test/_sync-source-checks";
@@ -41,6 +41,22 @@ const vars = {
   MS_CLIENT_SECRET: "test-secret",
   OWNER_EMAIL: "owner@example.com",
 };
+
+describe("sync source at startup (node)", () => {
+  it("sync source: a sign-in right after startup does not turn an empty local index into graph", async () => {
+    const { env, core } = await prepareNodeEnv(openDatabase(":memory:"), { ...vars, SYNC_SOURCE: "local" });
+    await env.TODO_CACHE.put("tokens:owner", JSON.stringify(TOKENS));
+    await core.clearReauth(); // what the sign-in callback does; it calls ensureSyncing()
+    expect(await core.syncSource()).toEqual({ stored: "local", configured: "local", mismatch: false });
+  });
+
+  it("sync source: an empty index that already has tokens is decided graph", async () => {
+    const db = openDatabase(":memory:");
+    const { env, core } = buildNodeEnv(db, { ...vars, SYNC_SOURCE: "local" });
+    await env.TODO_CACHE.put("tokens:owner", JSON.stringify(TOKENS));
+    expect(await core.syncSource()).toEqual({ stored: "graph", configured: "local", mismatch: true });
+  });
+});
 
 describe("sync source /health (node)", () => {
   it("sync source: answers ok with the source when it matches", async () => {
