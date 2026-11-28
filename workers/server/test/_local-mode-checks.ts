@@ -1,0 +1,246 @@
+// Local mode through the sync API (applyBatch + syncExecutor + the ops), run on
+// both hosts' SQLite through IndexCore with fetch replaced by one that throws:
+// a local index must never call Microsoft. `make` builds an IndexCore over the
+// storage named by `key` with the given vars; the same key re-creates the core
+// over the same storage, a new key starts empty. Returns named facts.
+import { IndexCore } from "@potem/core/index/index-core";
+import type { FeedChange, FeedList, FeedListGroup, FeedTask } from "@potem/core/index/feed-types";
+import { GraphClient } from "@potem/core/graph/client";
+import { opsContext } from "@potem/core/ops/context";
+import type { AppEnv, IndexBackend } from "@potem/core/ports";
+import { syncExecutor } from "@potem/core/sync/executor";
+import { applyBatch, type MutationResult } from "@potem/core/sync/mutations";
+import { storeOf } from "./_mutation-checks";
+
+type Make = (key: string, vars: Record<string, string>) => Promise<{ core: IndexCore; env: AppEnv }>;
+
+// Sync ids in the form the app sends: 32 lowercase hex characters.
+const sid = (n: number) => n.toString(16).padStart(32, "0");
+
+function noNetwork(): { calls: string[]; restore: () => void } {
+  const calls: string[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    calls.push(String(input instanceof Request ? input.url : input));
+    throw new Error("local mode must not call fetch");
+  }) as typeof fetch;
+  return { calls, restore: () => void (globalThis.fetch = real) };
+}
+
+async function ctxFor(core: IndexCore, env: AppEnv) {
+  const index = core as unknown as IndexBackend;
+  const refuse = async (): Promise<string> => {
+    throw new Error("no Microsoft tokens in local mode");
+  };
+  return opsContext({
+    env,
+    graph: new GraphClient({ getAccessToken: refuse, forceRefresh: refuse }),
+    index,
+    substrate: () => Promise.reject(new Error("no Substrate in local mode")),
+    accessToken: refuse,
+    source: (await core.syncSource()).stored,
+  });
+}
+
+function feed(core: IndexCore): FeedChange[] {
+  const r = core.syncChanges({ cursor: null, limit: 1000, scope: "all" });
+  if (!r.ok) throw new Error(r.error);
+  return r.page.changes;
+}
+const live = <T>(core: IndexCore, kind: FeedChange["kind"], id: string): T | undefined => {
+  const c = feed(core).find((x) => x.kind === kind && x.id === id);
+  return c && !c.deleted ? ((c as { data: unknown }).data as T) : undefined;
+};
+// A pull from the start carries no deletion records: a deleted entity is absent.
+const gone = (core: IndexCore, kind: FeedChange["kind"], id: string) =>
+  !feed(core).some((x) => x.kind === kind && x.id === id && !x.deleted);
+const sidsOf = (core: IndexCore, kind: FeedChange["kind"]) =>
+  feed(core).filter((x) => x.kind === kind && !x.deleted).map((x) => x.id);
+
+// One label per mutation that didn't apply, so a failure names it.
+const notApplied = (results: MutationResult[]) =>
+  results.filter((r) => r.status !== "applied").map((r) => `${r.id}:${r.status}:${"error" in r ? r.error : ""}`);
+
+export async function runLocalModeChecks(make: Make): Promise<Record<string, boolean | string>> {
+  const out: Record<string, boolean | string> = {};
+  const at = () => new Date(Date.now() - 1_000).toISOString();
+
+  // ---- every op in OPS ------------------------------------------------------
+  {
+    const { core, env } = await make("every-op", { SYNC_SOURCE: "local" });
+    const net = noNetwork();
+    try {
+      const ctx = await ctxFor(core, env);
+      const store = storeOf(core);
+      const [L1, L2, G1, T1, T2, S1, K1, T0] = [1, 2, 3, 4, 5, 6, 7, 8].map(sid);
+      // What the API has no create for: a task holding an attachment, and a
+      // theme image, both made directly so the batch can delete them.
+      const seedList = sid(9);
+      const A0 = sid(10);
+      const IMG = sid(11);
+      await core.applyLocal({ op: "list.create", sid: seedList, name: "Seed" });
+      await core.applyLocal({ op: "task.create", sid: T0, list: seedList, fields: { title: "Seed task" }, order: new Date().toISOString(), now_ms: Date.now() });
+      await core.applyLocal({ op: "attachment.create", sid: A0, task: T0, name: "notes.txt", size: 3, content_type: "text/plain" });
+      core.putThemeImage({ image_id: IMG, content_type: "image/png", size: 10, width: 1, height: 1, brightness: null });
+
+      // The one app_settings entity has a sid of its own, in the feed.
+      const settings = feed(core).find((c) => c.kind === "app_settings")!.id;
+      let n = 0;
+      const m = (op: string, s: string, fields?: Record<string, unknown>, position?: unknown) => ({
+        id: `m-${++n}`, at: at(), op, sid: s, ...(fields ? { fields } : {}), ...(position ? { position } : {}),
+      });
+      // MAX_BATCH is 25, so the deletes go in a second batch.
+      const first = await applyBatch(store, syncExecutor(ctx), {
+        mutations: [
+          m("list.create", L1, { name: "Errands" }),
+          m("list.create", L2, { name: "Later" }),
+          m("list_group.create", G1, { name: "Home" }),
+          m("list.update", L1, { name: "Errands today", theme: { color: "blue" }, group_id: G1 }),
+          m("list.reorder", L2, undefined, { top: true }),
+          m("list_group.update", G1, { name: "Home stuff" }),
+          m("list_group.reorder", G1, undefined, { bottom: true }),
+          m("task.create", T1, { list_id: L1, title: "Buy stamps", due: "2026-12-01", importance: "high" }),
+          m("task.create", T2, { list_id: L1, title: "Post letter" }),
+          m("task.update", T1, { title: "Buy stamps and envelopes", status: "inProgress" }),
+          m("task.reorder", T1, undefined, { after: T2 }),
+          m("task.move", T2, { list_id: L2 }),
+          m("myday.add", T1),
+          m("myday.reorder", T1, undefined, { top: true }),
+          m("myday.remove", T1, { postponed_day: "2026-12-01" }),
+          m("step.create", S1, { task_id: T1, title: "Find wallet" }),
+          m("step.update", S1, { checked: true }),
+          m("step.reorder", S1, undefined, { top: true }),
+          m("link.create", K1, { task_id: T1, url: "https://example.com/stamps", title: "Stamps" }),
+          m("link.update", K1, { title: "Stamp shop" }),
+          m("settings.update", settings, { my_day: { color: "teal" } }),
+        ],
+      }, "p");
+      const t1 = live<FeedTask>(core, "task", T1);
+      const t2 = live<FeedTask>(core, "task", T2);
+      const l1 = live<FeedList>(core, "list", L1);
+      const g1 = live<FeedListGroup>(core, "list_group", G1);
+      const firstFeed =
+        l1?.name === "Errands today" && l1.theme.color === "blue" && l1.group_id === G1 &&
+        g1?.name === "Home stuff" &&
+        t1?.title === "Buy stamps and envelopes" && t1.status === "inProgress" && t1.due === "2026-12-01" &&
+        t1.my_day.committed_day === null && t1.my_day.postponed_day === "2026-12-01" &&
+        t1.steps.length === 1 && t1.steps[0].checked && t1.steps[0].order !== null &&
+        t1.links.length === 1 && t1.links[0].title === "Stamp shop" &&
+        t2?.list_id === L2 &&
+        (t1.order ?? "") < (t2.order ?? "");
+
+      const second = await applyBatch(store, syncExecutor(ctx), {
+        mutations: [
+          m("link.delete", K1),
+          m("step.delete", S1),
+          m("attachment.delete", A0),
+          m("theme_image.delete", IMG),
+          m("task.delete", T1),
+          m("list_group.delete", G1),
+          m("list.delete", L2),
+        ],
+      }, "p");
+      const secondChecks = {
+        task: gone(core, "task", T1),
+        moved: gone(core, "task", T2),
+        list: gone(core, "list", L2),
+        group: gone(core, "list_group", G1),
+        attachment: live<FeedTask>(core, "task", T0)?.attachments.length === 0,
+        ungrouped: live<FeedList>(core, "list", L1)?.group_id === null,
+      };
+      const secondFeed = Object.values(secondChecks).every(Boolean) || JSON.stringify(secondChecks);
+
+      const failures = [...notApplied(first.results), ...notApplied(second.results)];
+      out["every op in OPS applies with no network call"] =
+        failures.length === 0 && net.calls.length === 0 && firstFeed && secondFeed === true
+          ? true
+          : `not applied: [${failures.join(", ")}] fetch: ${net.calls.length} first feed: ${firstFeed} second feed: ${secondFeed}`;
+    } finally {
+      net.restore();
+    }
+  }
+
+  // ---- sid_in_use -------------------------------------------------------------
+  {
+    const { core, env } = await make("sid-in-use", { SYNC_SOURCE: "local" });
+    const net = noNetwork();
+    try {
+      const ctx = await ctxFor(core, env);
+      const [L, T] = [21, 22].map(sid);
+      const first = await applyBatch(storeOf(core), syncExecutor(ctx), {
+        mutations: [
+          { id: "s-1", at: at(), op: "list.create", sid: L, fields: { name: "Errands" } },
+          { id: "s-2", at: at(), op: "task.create", sid: T, fields: { list_id: L, title: "Original" } },
+        ],
+      }, "p");
+      // The executor itself, for a create naming a taken sid: the local op
+      // refuses it and writes nothing.
+      const direct = await syncExecutor(ctx)({
+        op: "task.create", sid: T, graphId: null, fields: { list_id: L, title: "Intruder" }, ids: { [L]: L },
+      });
+      // Through applyBatch, a create whose sid already names a live task is
+      // answered without reaching the executor (the create already ran).
+      const again = await applyBatch(storeOf(core), syncExecutor(ctx), {
+        mutations: [{ id: "s-3", at: at(), op: "task.create", sid: T, fields: { list_id: L, title: "Intruder" } }],
+      }, "p");
+      const titles = feed(core).flatMap((c) => (c.kind === "task" && !c.deleted ? [(c as { data: FeedTask }).data.title] : []));
+      const ok =
+        notApplied(first.results).length === 0 &&
+        !direct.ok && direct.error === "sid_in_use" && direct.rejected === true &&
+        again.results[0].status !== "failed" &&
+        titles.length === 1 && titles[0] === "Original" && net.calls.length === 0;
+      out["sid_in_use in local mode"] = ok || `direct: ${JSON.stringify(direct)} again: ${JSON.stringify(again.results)} titles: ${titles}`;
+    } finally {
+      net.restore();
+    }
+  }
+
+  // ---- Graph-keyed rows -------------------------------------------------------
+  {
+    const { core, env } = await make("graph-keyed", {});
+    await core.syncSource();
+    core.upsertList({ id: "AQMkExampleGraphList1", displayName: "Inbox" } as never);
+    core.upsertList({ id: "AQMkExampleGraphList2", displayName: "Archive" } as never);
+    core.upsertTask(
+      { id: "AQMkExampleGraphTask1", title: "Renew passport", status: "notStarted", lastModifiedDateTime: "2026-11-20T10:00:00Z" } as never,
+      "AQMkExampleGraphList1",
+    );
+    await IndexCore.__setSyncSourceForTest(core, "local");
+    const net = noNetwork();
+    try {
+      const ctx = await ctxFor(core, env);
+      const [taskSid] = sidsOf(core, "task");
+      const listSids = feed(core).filter((c) => c.kind === "list" && !c.deleted);
+      const archive = listSids.find((c) => (c as { data: FeedList }).data.name === "Archive")!.id;
+      const S = sid(31);
+      const r = await applyBatch(storeOf(core), syncExecutor(ctx), {
+        mutations: [
+          { id: "g-1", at: at(), op: "task.update", sid: taskSid, fields: { title: "Renew passport online" } },
+          { id: "g-2", at: at(), op: "task.move", sid: taskSid, fields: { list_id: archive } },
+          { id: "g-3", at: at(), op: "step.create", sid: S, fields: { task_id: taskSid, title: "Find photo" } },
+          { id: "g-4", at: at(), op: "myday.add", sid: taskSid },
+        ],
+      }, "p");
+      const t = live<FeedTask>(core, "task", taskSid);
+      const ok =
+        (await core.syncSource()).stored === "local" &&
+        notApplied(r.results).length === 0 && net.calls.length === 0 &&
+        t?.title === "Renew passport online" && t.list_id === archive &&
+        t.steps.length === 1 && t.steps[0].id === S && t.my_day.committed_day !== null;
+      out["local ops act on Graph-keyed rows"] = ok || `results: ${JSON.stringify(r.results)} fetch: ${net.calls.length} task: ${JSON.stringify(t)}`;
+    } finally {
+      net.restore();
+    }
+  }
+
+  // ---- capabilities -----------------------------------------------------------
+  {
+    const { core } = await make("capabilities", { SYNC_SOURCE: "local" });
+    const c = (await core.syncInfo()).capabilities;
+    out["capabilities in local mode"] =
+      (c.source === "local" && c.my_day && c.my_day_due_today && c.step_order && c.sub_resources &&
+        c.list_appearance && c.list_appearance_write) || JSON.stringify(c);
+  }
+
+  return out;
+}
