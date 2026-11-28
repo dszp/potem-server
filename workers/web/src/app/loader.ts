@@ -42,6 +42,16 @@ export function myDayOn(info: ServerInfo | null): boolean {
   return info?.capabilities["my_day"] !== false;
 }
 
+/** Whether lists can be moved and grouped: capabilities.list_appearance_write is true (SYNC-API 5.2). */
+export function canArrangeLists(info: ServerInfo | null): boolean {
+  return info?.capabilities["list_appearance_write"] === true;
+}
+
+/** Whether steps can be reordered: on unless capabilities.step_order is false. */
+export function canReorderSteps(info: ServerInfo | null): boolean {
+  return info?.capabilities["step_order"] !== false;
+}
+
 /** The date `now` falls on in `timeZone`, as YYYY-MM-DD. */
 export function todayIn(timeZone: string, now: Date): string {
   // en-CA formats a date as YYYY-MM-DD.

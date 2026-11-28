@@ -7,7 +7,7 @@ import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError } from "./api.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
-import type { Loader } from "./loader.ts";
+import { type Loader, canArrangeLists } from "./loader.ts";
 import type { SessionClient } from "./session.ts";
 
 /** localStorage key for this browser's client_id (SYNC-API §5.1). Not sensitive. */
@@ -78,7 +78,7 @@ type KeyValueStorage = Pick<Storage, "getItem" | "setItem">;
 export interface EditingDeps {
   bff: BffFetch;
   store: MirrorStore;
-  loader: Pick<Loader, "pullAfter" | "today">;
+  loader: Pick<Loader, "pullAfter" | "today"> & Partial<Pick<Loader, "info">>;
   session: Pick<SessionClient, "onSignedOut">;
   /** localStorage, or null when the browser has none. */
   storage: KeyValueStorage | null;
@@ -234,6 +234,7 @@ export function createEditing(deps: EditingDeps): Editing {
     outbox,
     edits: createEdits(guarded, store, loader, random, (sid, text) =>
       notices.add({ op: "task.update", sid, error: "note_changed", ...recover(text) }),
+      () => canArrangeLists(loader.info?.() ?? null),
     ),
     notices,
     refreshContext,
