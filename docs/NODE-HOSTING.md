@@ -62,6 +62,7 @@ These variables are optional:
 | --- | --- | --- |
 | `TIMEZONE` | `UTC` | The IANA time zone for dates given without a zone, such as `America/New_York`. |
 | `MSTODO_DB` | `/data/mstodo.sqlite` | Path of the SQLite database file. |
+| `SYNC_SOURCE` | `graph` | Where tasks live: `graph` (Microsoft To Do, the database is a cache) or `local` (the database is the only copy). See [Local mode](#local-mode). |
 | `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In local mode these files are the only copy of an attachment, so back it up with the database. Graph mode now caches attachments here too. The directory is tightened to `0700` at startup. A daily sweep removes files no attachment or theme image refers to. |
 | `PORT` | `8787` | The HTTP port the server listens on. |
 | `HOST` | `127.0.0.1` | The address the server binds. The container image sets `0.0.0.0` so the published port reaches it; Compose still publishes the port on `127.0.0.1` only. |
@@ -76,6 +77,36 @@ The database holds sealed Microsoft tokens, the MCP client grants, and the task 
 text. The server creates it, and its `-wal` and `-shm` files, readable by its own user only
 (mode `0600`). The token encryption key derives from `MS_CLIENT_SECRET`, so if you rotate the
 secret, sign in to Microsoft again.
+
+## Local mode
+
+With `SYNC_SOURCE=local`, the server keeps tasks in its own database instead of
+syncing Microsoft To Do. The sync API and the MCP tools work without calling Microsoft.
+Sign-in still uses the Microsoft account in `OWNER_EMAIL`, so the Entra registration is
+still required.
+
+The server reads `SYNC_SOURCE` once, at startup on an empty database, and stores the
+result in the database. After that:
+
+- A database that already holds lists, tasks or Microsoft tokens stays in Graph mode,
+  even with `SYNC_SOURCE=local`.
+- When `SYNC_SOURCE` disagrees with the stored mode, the server runs no sync and
+  `/health` answers `503` with `"error": "sync_source_mismatch"` and the `stored` and
+  `configured` values. Set `SYNC_SOURCE` back to the stored value to recover.
+- A healthy `/health` reports the mode as `"source"`.
+
+In local mode:
+
+- Delta sync, Graph change notifications and the Microsoft token refresh are off.
+  The `resync`, `subscription_status` and `recreate_subscriptions` tools answer
+  `unavailable_in_local_mode`.
+- Attachments are stored only in `BLOB_DIR`.
+- A sign-in by a different Microsoft account than the one already stored is refused
+  with `403` (`owner_mismatch`). Nothing is deleted. In Graph mode the same sign-in
+  clears the cache, because Microsoft holds the data.
+- The database and `BLOB_DIR` are the only copy of your tasks and files. Back up both;
+  see [Back up the database](#back-up-the-database). The server has no built-in
+  snapshot yet.
 
 ## Run with Docker Compose
 
@@ -211,6 +242,10 @@ incomplete backup. Use one of these methods:
 
   Then copy `/data/mstodo-backup.sqlite` out of the volume. Without Docker, run the same
   `node` command with your `MSTODO_DB` path.
+
+In local mode, also copy the `BLOB_DIR` directory, which holds the only copy of each
+attachment. Back up the database first, then the directory: a file the database doesn't
+refer to is harmless, but a missing file is a lost attachment.
 
 Treat backups as secrets. They contain sealed Microsoft tokens and the MCP client grants.
 

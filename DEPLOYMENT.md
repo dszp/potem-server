@@ -27,6 +27,7 @@ see [README.md](./README.md).
     - [9. Verify](#9-verify)
   - [Optional: custom domain](#optional-custom-domain)
   - [Optional: Cloudflare Access for the sync app](#optional-cloudflare-access-for-the-sync-app)
+  - [Optional: local mode](#optional-local-mode)
   - [Web client](#web-client)
   - [Keeping sync cost down](#keeping-sync-cost-down)
   - [My Day support (optional)](#my-day-support-optional)
@@ -382,6 +383,44 @@ For the app's `https` sign-in callback, the Worker can also serve
 `/.well-known/apple-app-site-association`. Set `APPLE_TEAM_ID` (the 10-character Apple
 team ID) and `APPLE_BUNDLE_IDS` (comma-separated bundle IDs). Unset, the path is a 404.
 
+## Optional: local mode
+
+`SYNC_SOURCE` chooses where tasks live. With `graph`, the default, Microsoft To Do is
+the source of truth and the Durable Object holds a cache. With `local`, the Durable
+Object's SQLite index is the only copy, and the server makes no Microsoft calls for
+tasks. Sign-in still uses the Microsoft account in `OWNER_EMAIL`, so the Entra
+registration is still required.
+
+To deploy in local mode, set it under `vars` in `deployment.jsonc` before the first
+deploy, and bind an R2 bucket (`BLOBS`) so attachments have somewhere to live:
+
+```jsonc
+"vars": { "SYNC_SOURCE": "local" }
+```
+
+The server reads `SYNC_SOURCE` once, on an empty index, and stores the result. After
+that the stored mode wins:
+
+- An index that already holds lists, tasks or Microsoft tokens stays in Graph mode, even
+  if you set `SYNC_SOURCE` to `local`. Setting the variable never switches an existing
+  deployment.
+- When `SYNC_SOURCE` disagrees with the stored mode, the Worker runs no sync and
+  `/health` answers `503`:
+
+  ```json
+  { "ok": false, "error": "sync_source_mismatch", "stored": "graph", "configured": "local" }
+  ```
+
+  Set `SYNC_SOURCE` back to the stored value and deploy to recover.
+- A healthy `/health` reports the mode as `"source"`.
+
+In local mode, delta sync, Graph change notifications (the webhook answers `404`) and
+the Microsoft token refresh are off. The `resync`, `subscription_status` and
+`recreate_subscriptions` tools answer `unavailable_in_local_mode`. Without an R2
+bucket, attachment tools and routes answer `attachments_unavailable`. A sign-in by a
+different Microsoft account than the one already stored is refused with `403`
+(`owner_mismatch`), and nothing is deleted.
+
 ## Web client
 
 The web client is a second Worker, `workers/web`, that serves the Potem web app and signs in to
@@ -640,7 +679,9 @@ official To Do client's network calls. Microsoft may change it without notice.
 | **`sync_status` never reaches `all_idle`** | A large baseline is still draining (normal — let the cron run), or a resource shows `status: "error"` with a `last_error`. A `sync_disabled` resource is intentionally skipped (`no_sync` / default-skipped `flaggedEmails`) and excluded from `all_idle`. |
 | **Tools return empty right after deploy** | The index is still warming. `query_tasks`/`search_tasks` are empty until the first baseline lands; retry shortly or check `sync_status`. |
 | **Claude.ai can't reconnect after changes** | Clear the Claude.ai-side OAuth grants (DCR sessions) — see [README → Reset](./README.md#reset) — then re-add the connector. |
-| **Switched Microsoft accounts and data looks wiped** | Expected: the identity-change auto-wipe clears the prior account's index + tokens + aliases (see [README → Identity-change auto-wipe](./README.md#identity-change-auto-wipe-built-in)). The new account re-baselines on the next sync. |
+| **`/health` answers `503` with `sync_source_mismatch`** | `SYNC_SOURCE` disagrees with the mode stored in the index, so no sync runs. Set it back to the `stored` value and deploy. See [local mode](#optional-local-mode). |
+| **403 `owner_mismatch` at sign-in** | Local mode only: the Microsoft account differs from the one already stored. Sign in with that account. Local mode never wipes the index on an account change. |
+| **Switched Microsoft accounts and data looks wiped** | Graph mode only. Expected: the identity-change auto-wipe clears the prior account's index + tokens + aliases (see [README → Identity-change auto-wipe](./README.md#identity-change-auto-wipe-built-in)). The new account re-baselines on the next sync. |
 | **Local `tsc` errors about `Env` / bindings** | The binding types live in the gitignored, generated `worker-configuration.d.ts`. Run `pnpm run types` (it reads `workers/server/wrangler.example.jsonc`, as CI does) after any change to the example's bindings. |
 
 ## Local development

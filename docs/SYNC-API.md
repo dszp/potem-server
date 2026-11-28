@@ -957,6 +957,13 @@ image with `unknown_theme_image`.
 Attachments are uploaded through a separate endpoint (section 5.6), not this batch,
 because the body is binary. They are deleted here, with `attachment.delete`.
 
+In local mode (section 10) every op writes the server's index and nothing goes to
+Graph or Substrate; the Write-through column doesn't apply. On a local server without
+a blob store, `attachment.delete` is `rejected` with `attachments_unavailable`, and the
+upload and download routes answer `501` with `{"error":"attachments_unavailable"}`.
+The MCP tools that manage Graph sync answer `unavailable_in_local_mode` there; no sync
+mutation does.
+
 ### 5.3 Response
 
 The status is `200` whenever the batch was parsed, even if every mutation failed. The
@@ -1431,26 +1438,43 @@ Building the §1 routes isn't part of this work. Only the shared router, auth la
 
 ## 10. After Graph: the gap list
 
-This section is design only, except section 10.4, whose Graph-mode half (a read-only
-mirror of list groups and sidebar order) is built. Nothing else here is built until
-the switch is near.
+Local mode is built: a server whose index is the source of truth, with no Microsoft
+sync. The switch that turns an existing Graph-mode server into a local one is not built.
+Section 10.4's Graph-mode half (a mirror of list groups and sidebar order) is also built.
 
 **Precondition for the switch:** the sub-resource backfill (section 1.1) reports
 `remaining: 0` and every attachment's bytes are in the blob store (section 10.2).
 Anything not captured before Graph is turned off is lost, so the switch refuses to run
 until both hold.
 
-One setting selects the mode: `SYNC_SOURCE=graph` (the default and the only built
-mode) or `local`. In `local` mode the mutation handler writes the mirror directly;
-delta sync, webhooks, subscriptions and the Substrate scan are off; `graph_id` stays
-null; and the `sid` is the only ID. The MCP tools switch from Graph calls to the same
-`ops/` functions in their local form, which is why section 5.5 extracts them now.
+One setting selects the mode: `SYNC_SOURCE=graph` (the default) or `local`. The server
+reads it once, when the index is empty, and stores the result in the index. After that
+the stored mode wins:
+
+- An index that already holds a list, a task or Microsoft tokens is stored as `graph`,
+  whatever `SYNC_SOURCE` says.
+- When `SYNC_SOURCE` disagrees with the stored mode, or isn't `graph` or `local`, the
+  server runs no sync and `/health` answers `503` with
+  `{"error":"sync_source_mismatch","stored":…,"configured":…}`. A healthy `/health`
+  reports the mode as `source`.
+
+In `local` mode the mutation handler and the MCP tools call the same `ops/` functions
+(section 5.5) in their local form, which write the index directly, one transaction per
+op. Delta sync, webhooks (`404`), subscriptions, the Substrate scans and the Microsoft
+token chain are off. The MCP tools that exist only for Graph sync (`resync`,
+`subscription_status`, `recreate_subscriptions`) answer `unavailable_in_local_mode`.
+Clients read the mode from `capabilities.source` (section 14.1).
+
+Sign-in still goes through Microsoft and the `OWNER_EMAIL` gate. In Graph mode a sign-in
+by a different Microsoft account (another `/me.id`) wipes the index, because Microsoft
+holds the data. In local mode the index is the only copy, so that sign-in is refused
+with `403` (`owner_mismatch`) before any token is stored, and nothing is wiped.
 
 ### 10.1 Repeating tasks
 
 In Graph mode, completing a repeating task makes Microsoft create the next instance
-(a new task with a new ID). The mirror picks it up through delta. In local mode the
-server does it inside the completing mutation's transaction: it marks the instance
+(a new task with a new ID). The mirror picks it up through delta. In local mode (built)
+the server does it inside the completing mutation's transaction: it marks the instance
 complete, computes the next due date from the stored `recurrence` (Graph's
 `patternedRecurrence` shape, kept as is), and inserts the next instance with a new
 `sid`. That's also where the decisions note's "real completion date and history for
@@ -1461,12 +1485,27 @@ recurring tasks" gets built, since each completed instance stays a row.
 The blob store (section 4.9) is the `BlobStore` port in `ports.ts`: R2 on Cloudflare.
 While Graph is the source it holds a copy of each attachment downloaded or uploaded
 through this server (section 4.6). Before the switch, a migration copies every
-remaining attachment's bytes into it, after which it is the only copy. The Node host
-has no blob store yet.
+remaining attachment's bytes into it, after which it is the only copy. The Node host's
+blob store is a directory (`BLOB_DIR`, `docs/NODE-HOSTING.md`).
+
+In local mode the blob store holds the only copy of every attachment. The server stores
+the bytes before it writes the attachment's row. Without a blob store a local server
+still runs: attachment uploads, downloads and `attachment.delete` answer
+`attachments_unavailable`, and `capabilities.attachment_download`,
+`attachment_upload`, `attachment_cache` and `theme_images` are `false`.
 
 ### 10.3 IDs for new items
 
-Already solved by section 2: the `sid` is the primary key in both modes.
+The `sid` is the app's ID in both modes (section 2). In local mode it is also the row
+key: a list, task, step, link or attachment created in local mode uses its `sid` as its
+primary key (`list_id`, `task_id`, `item_id` and so on), and its `entity_map.graph_id`
+holds the same value. No Microsoft ID ever exists for such a row. Every trigger, join
+and feed query works unchanged, and the row is no different from a Graph-mode row in
+`app_owned`.
+
+A row that came from Graph mode keeps its Graph ID as its key, and local ops act on it
+the same way. A create never overwrites an existing entity that holds its `sid`; the
+local op refuses it with `sid_in_use`.
 
 ### 10.4 List groups and sidebar order
 
@@ -1686,6 +1725,13 @@ to build now:
   Microsoft account can't receive Graph change notifications has slower push. The
   app hides or degrades features per account instead of assuming every server is the
   same.
+
+  `source` is `"graph"` (Microsoft To Do is the source of truth) or `"local"` (the
+  server's index is, section 10). A local server reports `my_day`, `my_day_due_today`,
+  `step_order`, `sub_resources`, `list_appearance` and `list_appearance_write` as
+  `true`, because it stores all of them itself. `attachment_download`,
+  `attachment_upload`, `attachment_cache` and `theme_images` are `true` only when it
+  has a blob store (section 10.2). Clients use `source` to hide Microsoft-only features.
 - **Sign-in that works for any server:** dynamic client registration and one shared
   callback domain (section 8). With a built-in `client_id` and per-server callbacks,
   adding a second server would need an app release.
@@ -1820,10 +1866,10 @@ Three consequences for the design:
   `NODE-HOSTING.md` gets the snippet when push ships.
 - **Backups become the operator's job once the server is primary storage.** Durable
   Object SQLite has Cloudflare's point-in-time recovery. A Node deployment has
-  whatever the operator sets up. Before `SYNC_SOURCE=local` is allowed on Node, the
-  host gets a built-in periodic snapshot (`VACUUM INTO` a timestamped file, keeping the
-  last N) and `NODE-HOSTING.md` documents copying it off the machine. In Graph mode
-  this doesn't matter, since Microsoft holds the data.
+  whatever the operator sets up. A built-in periodic snapshot (`VACUUM INTO` a
+  timestamped file, keeping the last N) is planned but not built, so a Node server in
+  `SYNC_SOURCE=local` depends on the operator's backups of the database and `BLOB_DIR`
+  (`NODE-HOSTING.md`). In Graph mode this doesn't matter, since Microsoft holds the data.
 
 ---
 
@@ -1900,6 +1946,12 @@ These are cheap in migration v4 and expensive to retrofit, so they're built now:
 
 ## Revisions
 
+- 2026-11-28: sections 5.2, 10, 10.1 to 10.3, 14.1 and 16: local mode is built.
+  `SYNC_SOURCE` is stored once in the index; a mismatch fails `/health` with
+  `sync_source_mismatch`. A local row's key is its `sid`. `capabilities.source` can be
+  `"local"`, with the local capability values. New reasons `attachments_unavailable`
+  and `unavailable_in_local_mode`. In local mode a sign-in by another Microsoft account
+  is refused with `owner_mismatch` instead of wiping the index.
 - 2026-11-27: section 4.10: a client may leave out the sidebar count for `completed`,
   as the Apple apps do.
 - 2026-11-27: section 14.1: the authenticated `/sync/info` returns `timezone`, the owner's

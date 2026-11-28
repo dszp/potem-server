@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Local mode** (`SYNC_SOURCE=local`): the server's own SQLite index is the source of truth
+  instead of Microsoft To Do. The sync API and the MCP tools write the index directly, one
+  transaction per op, with no Microsoft call; repeating tasks create their next instance on
+  completion. Attachments live in the blob store (R2, or a new filesystem store at `BLOB_DIR` on
+  the Node host). The mode is stored once, on an empty index; a populated index stays in Graph
+  mode, and a `SYNC_SOURCE` that disagrees with the stored mode stops sync and fails `/health`
+  with `sync_source_mismatch`. `capabilities.source` reports `"local"`, and the Graph-only tools
+  answer `unavailable_in_local_mode`. In local mode a sign-in by a different Microsoft account
+  is refused with `owner_mismatch` instead of wiping the index. Deployments that don't set
+  `SYNC_SOURCE` are unchanged.
 - **The web client manages lists, groups, files and repeats** (milestone 3b). The sidebar's row
   menus (⋯ or right-click) create, rename and delete lists and groups. Drag and drop reorders
   tasks in list views and My Day, steps, lists and groups, with a keyboard handle; arranging
