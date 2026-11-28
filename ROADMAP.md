@@ -558,8 +558,10 @@ a `web` deployment kind. Deploying it is a separate step; see DEPLOYMENT.md, "We
 edits) is built: adding, deleting and moving tasks between lists, and titles, notes, due dates,
 reminders, importance, steps, completion and My Day, sent as sync mutations through an outbox. Milestone 4 (live updates) is built: the page keeps
 a socket to the BFF's `/bff/socket`, which relays the server's push socket, and pulls when it is
-told something changed; the 30-second poll runs only while the socket isn't open. Next, 3b: lists and groups, drag reorder, uploads and the repeat
-editor, and a Light/Dark/System theme toggle; then a persistent mirror with an installable PWA, and a Node host.
+told something changed; the 30-second poll runs only while the socket isn't open. Milestone 3b is built: creating, renaming
+and deleting lists and groups, drag reorder of tasks, steps, lists and groups, file uploads and
+deletes, the repeat editor, and a Light/Dark/System theme choice. Next is milestone 5, a persistent
+mirror with an installable PWA; then link editing (links are still read-only) and a Node host.
 
 **Dated updates above an HTML note (web client, later idea from the owner).** A task whose note
 is HTML, such as a flagged email, is read-only in the web client. This adds a plain-text section

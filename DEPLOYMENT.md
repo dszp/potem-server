@@ -387,14 +387,16 @@ team ID) and `APPLE_BUNDLE_IDS` (comma-separated bundle IDs). Unset, the path is
 The web client is a second Worker, `workers/web`, that serves the Potem web app and signs in to
 your server on your behalf. It shows lists, tasks, task detail and search, and edits tasks: it
 adds and deletes them, moves them between lists, and changes titles, notes, due dates,
-reminders, importance, steps, completion and My Day. Edits go to the server's sync API
-through one `POST` route, `/bff/api/sync/mutations`, and the page asks before you close a tab
-with unsent edits. Sign out first sends unsent edits for up to 3 seconds, then discards what is
-left. An HTML note is read-only in the web client; edit it in the app. The rest of that task
-can still be edited. The browser never holds a Microsoft or server token. The Worker
-keeps the tokens in a sealed, HttpOnly cookie and forwards a fixed set of `GET` requests, and
-that one `POST`, to the server's sync API. Editing needs no new variable, secret or binding: a
-web deployment that already works edits after you deploy this version.
+reminders, importance, steps, completion, My Day, repeats and files. It also creates, renames,
+deletes and reorders lists and groups, and reorders tasks and steps by drag and drop. Edits go
+to the server's sync API through `POST /bff/api/sync/mutations`, and file uploads through
+`POST /bff/api/attachments`. The page asks before you close a tab with unsent edits or uploads.
+Sign out first sends unsent edits for up to 3 seconds, then discards what is left. An HTML note
+is read-only in the web client; edit it in the app. The rest of that task can still be edited.
+The browser never holds a Microsoft or server token. The Worker keeps the tokens in a sealed,
+HttpOnly cookie and forwards a fixed set of `GET` requests, and those two `POST` routes, to the
+server's sync API. Editing needs no new variable, secret or binding: a web deployment that
+already works edits after you deploy this version.
 
 Live updates need nothing configured either: the page keeps a WebSocket open to the web
 Worker's `/bff/socket`, which relays the server's push socket, so a change made in the app or
