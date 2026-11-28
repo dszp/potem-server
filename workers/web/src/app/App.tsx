@@ -202,6 +202,8 @@ function Ready() {
   // The session check comes first for a preview too: the <img> request can't
   // refresh a token that ran out.
   const [preview, setPreview] = useState<{ href: string; name: string } | null>(null);
+  // Any navigation (Back included) closes it: the file belongs to the task that was open.
+  useEffect(() => setPreview(null), [route]);
   const onPreviewAttachment = (href: string, name: string) => {
     void openAttachment(session, href, name, (h, n) => setPreview({ href: h, name: n }));
   };

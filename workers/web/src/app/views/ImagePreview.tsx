@@ -2,6 +2,11 @@ import { useRef, useState } from "react";
 import { DownloadIcon, XIcon } from "./icons.tsx";
 import { useModal } from "./use-modal.ts";
 
+/** Whether a point lies outside a box: on a modal dialog's backdrop. */
+export function outsideRect(r: { left: number; right: number; top: number; bottom: number }, x: number, y: number): boolean {
+  return x < r.left || x > r.right || y < r.top || y > r.bottom;
+}
+
 /**
  * An image attachment shown in a modal <dialog>, with Download and Close.
  * Escape, Close, or a click on the backdrop dismisses it (unmount it to
@@ -24,6 +29,7 @@ export function ImagePreview({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
+  const pressedOutside = useRef(false);
   const [failed, setFailed] = useState(false);
   // Close takes focus: React doesn't write the autofocus attribute in the
   // browser, so showModal() would pick the first button (Download).
@@ -37,9 +43,17 @@ export function ImagePreview({
         e.preventDefault();
         onClose();
       }}
+      // A click on the backdrop closes it. Clicks on the backdrop and on the
+      // dialog's own empty area both target the <dialog>, so the pointer's
+      // position decides; and the press must start outside too, so a drag
+      // that starts on the file name and ends outside doesn't close it.
+      onPointerDown={(e) => {
+        pressedOutside.current = outsideRect(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
+      }}
       onClick={(e) => {
-        // A click on the dialog itself, not its contents, is on the backdrop.
-        if (e.target === e.currentTarget) onClose();
+        const outside = outsideRect(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
+        if (outside && pressedOutside.current) onClose();
+        pressedOutside.current = false;
       }}
     >
       <div className="preview-bar">

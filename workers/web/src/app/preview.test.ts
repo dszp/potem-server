@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { RASTER_TYPES } from "../bff/api.ts";
 import { PREVIEW_TYPES, canPreview } from "./model.ts";
-import { ImagePreview } from "./views/ImagePreview.tsx";
+import { ImagePreview, outsideRect } from "./views/ImagePreview.tsx";
 import { FilesCard } from "./views/TaskDetail.tsx";
 
 const noop = () => {};
@@ -83,5 +83,20 @@ describe("ImagePreview", () => {
   it("has Download and Close buttons", () => {
     expect(html).toMatch(/<button[^>]*>(?:(?!<\/button>).)*Download<\/button>/);
     expect(html).toContain('aria-label="Close"');
+  });
+});
+
+describe("outsideRect", () => {
+  const r = { left: 100, right: 300, top: 50, bottom: 250 };
+  it.each([
+    [200, 150, false],
+    [100, 50, false],
+    [300, 250, false],
+    [99, 150, true],
+    [301, 150, true],
+    [200, 49, true],
+    [200, 251, true],
+  ])("(%d, %d) → %s", (x, y, want) => {
+    expect(outsideRect(r, x, y)).toBe(want);
   });
 });
