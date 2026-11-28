@@ -105,7 +105,14 @@ async function sessionCookie(s: Sealer, session: Session, cfg: BffConfig): Promi
   return cookieHeader(SESSION_COOKIE, await s.seal(SESSION_COOKIE, session), sessionEnd(session, cfg) - cfg.now());
 }
 
-export type ApiRoute = { path: string; method: "GET" | "POST" };
+/**
+ * An allowlisted /api/v1 path, its one method, and which handler serves it.
+ * Each write names its own kind, so a new write path gets a handler of its
+ * own rather than falling through to another write's.
+ */
+export type ApiRoute =
+  | { path: string; method: "GET"; kind: "read" }
+  | { path: string; method: "POST"; kind: "mutations" | "upload" };
 
 /**
  * The /api/v1 path for the part of a /bff/api/ path after the prefix, still
@@ -117,8 +124,9 @@ export type ApiRoute = { path: string; method: "GET" | "POST" };
 export function apiRoute(raw: string): ApiRoute | null {
   if (raw.includes("%") || raw.includes("..") || raw.includes("//") || raw.includes("\\")) return null;
   if (raw.split("/").some((segment) => segment === "")) return null;
-  if (raw === MUTATIONS_PATH || raw === UPLOAD_PATH) return { path: `/api/v1/${raw}`, method: "POST" };
-  return READ_PATHS.some((re) => re.test(raw)) ? { path: `/api/v1/${raw}`, method: "GET" } : null;
+  if (raw === MUTATIONS_PATH) return { path: `/api/v1/${raw}`, method: "POST", kind: "mutations" };
+  if (raw === UPLOAD_PATH) return { path: `/api/v1/${raw}`, method: "POST", kind: "upload" };
+  return READ_PATHS.some((re) => re.test(raw)) ? { path: `/api/v1/${raw}`, method: "GET", kind: "read" } : null;
 }
 
 /** GET /bff/session */
@@ -250,8 +258,14 @@ export async function handleApi(req: Request, cfg: BffConfig): Promise<Response>
   const route = url.pathname.startsWith(API_PREFIX) ? apiRoute(url.pathname.slice(API_PREFIX.length)) : null;
   if (!route) return jsonResponse({ error: "not_found" }, 404);
   if (req.method !== route.method) return jsonResponse({ error: "method_not_allowed" }, 405, [], { allow: route.method });
-  if (route.method === "GET") return getRead(req, cfg, route.path + url.search);
-  return route.path === `/api/v1/${UPLOAD_PATH}` ? postUpload(req, cfg, route.path, url.searchParams) : postMutations(req, cfg, route.path);
+  switch (route.kind) {
+    case "read":
+      return getRead(req, cfg, route.path + url.search);
+    case "mutations":
+      return postMutations(req, cfg, route.path);
+    case "upload":
+      return postUpload(req, cfg, route.path, url.searchParams);
+  }
 }
 
 /**
@@ -375,9 +389,13 @@ function writeResult({ res, replaced }: Awaited<ReturnType<typeof callUpstream>>
  * upload would crowd a Worker's 128 MB.
  *
  * Content-Length is required, so the size is known before anything is sent.
- * The BFF doesn't count the streamed bytes against it: on Workers the runtime
- * gives the request a body of exactly the declared length, and the server
- * caps what it reads at the same 25 MiB whatever arrives.
+ * The BFF doesn't count the streamed bytes against it. What bounds a body
+ * that sends more than it declared is the server: readBytes stops at the
+ * same 25 MiB (PER_FILE_MAX_BYTES) and answers 413, whatever arrives.
+ * Workers is also expected to hold an incoming body to its declared length,
+ * but that is not verified here and nothing relies on it. Counting in the
+ * BFF would mean a TransformStream, which on Workers turns a fixed-length
+ * body into a chunked one.
  *
  * The query is rebuilt from the three checked values, so nothing else the
  * page put there reaches the server.

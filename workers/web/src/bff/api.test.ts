@@ -1050,6 +1050,48 @@ describe("POST /bff/api/attachments", () => {
     expect(await res.json()).toEqual({ error: "session_refresh_needed" });
   });
 
+  it("turns an upstream 403 access_denied into signed_out", async () => {
+    const jar = await signedIn();
+    server.apiReply = () => new Response(JSON.stringify({ error: "access_denied" }), { status: 403, headers: { "content-type": "application/json" } });
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "signed_out" });
+  });
+
+  it("turns an upstream redirect into 502 upstream_redirect, without a Location", async () => {
+    const jar = await signedIn();
+    server.apiReply = () => new Response(null, { status: 302, headers: { location: "https://team.cloudflareaccess.com/x" } });
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "upstream_redirect" });
+    expect(res.headers.has("location")).toBe(false);
+  });
+
+  it("turns a network failure into 502 upstream_unavailable", async () => {
+    const jar = await signedIn();
+    cfg.upstream = async () => {
+      throw new TypeError("network down");
+    };
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "upstream_unavailable" });
+  });
+
+  it("refuses a repeated Content-Length with 400, before reading the body", async () => {
+    const jar = await signedIn();
+    const { stream, state } = chunkedBody(1, 10);
+    // Headers joins the two into "10, 10", which is not a length.
+    const headers: [string, string][] = [["x-potem", "1"], ["origin", WEB], ["content-length", "10"], ["content-length", "10"]];
+    const res = await handleApi(
+      jar.request(`/bff/api/attachments?${uploadQuery()}`, { method: "POST", headers, body: stream, duplex: "half" } as RequestInit),
+      cfg,
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "bad_request" });
+    expect(state.pulled).toBe(0);
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
   it("refuses a request without X-Potem or the web Origin with 403 forbidden", async () => {
     const jar = await signedIn();
     const cases: Record<string, string>[] = [
@@ -1171,10 +1213,10 @@ describe("POST /bff/api/attachments", () => {
 
 describe("apiRoute", () => {
   it("maps an allowlisted path to /api/v1 and the one method it takes", () => {
-    expect(apiRoute("tasks/abc_D-9")).toEqual({ path: "/api/v1/tasks/abc_D-9", method: "GET" });
-    expect(apiRoute("sync/info")).toEqual({ path: "/api/v1/sync/info", method: "GET" });
-    expect(apiRoute("sync/mutations")).toEqual({ path: "/api/v1/sync/mutations", method: "POST" });
-    expect(apiRoute("attachments")).toEqual({ path: "/api/v1/attachments", method: "POST" });
+    expect(apiRoute("tasks/abc_D-9")).toEqual({ path: "/api/v1/tasks/abc_D-9", method: "GET", kind: "read" });
+    expect(apiRoute("sync/info")).toEqual({ path: "/api/v1/sync/info", method: "GET", kind: "read" });
+    expect(apiRoute("sync/mutations")).toEqual({ path: "/api/v1/sync/mutations", method: "POST", kind: "mutations" });
+    expect(apiRoute("attachments")).toEqual({ path: "/api/v1/attachments", method: "POST", kind: "upload" });
   });
 
   it("refuses encoded, dotted, doubled, backslashed and empty segments", () => {
