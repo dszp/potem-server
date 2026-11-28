@@ -6,7 +6,7 @@
 // branches of the same union and switch.
 import type { SqlDb } from "../ports";
 import type { UpdateTaskInput } from "../ops/tasks";
-import { toGraphDate, toGraphDateTime } from "../util/dates";
+import { toGraphDate, toGraphDateTime, zonedWallTimeToUtc } from "../util/dates";
 import type { PatternedRecurrence } from "../graph/types";
 import { nextOccurrence } from "../local/recurrence";
 import { bareDate } from "./change-feed";
@@ -153,6 +153,21 @@ function insertRuleLink(sql: SqlDb, link: RuleLink, taskId: string, listId: stri
   );
 }
 
+// Moves a reminder by whole calendar days keeping its wall-clock time in the
+// owner's zone, so a DST change between the instances doesn't shift it an hour.
+// Falls back to a plain ms shift when the wall time can't be converted back.
+function shiftReminder(ms: number, days: number, timeZone: string): number {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    }).formatToParts(ms).map((x) => [x.type, x.value]),
+  );
+  const date = new Date(Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day) + days)).toISOString().slice(0, 10);
+  const wall = `${date}T${p.hour}:${p.minute}:${p.second}.${String(ms % 1000).padStart(3, "0")}`;
+  return zonedWallTimeToUtc(wall, timeZone) ?? ms + days * 86_400_000;
+}
+
 // A task just completed with a recurrence: insert the next instance in the same
 // transaction (SYNC-API section 10.1). The finished instance keeps its
 // recurrence. What carries over is "my call, verify against To Do": list,
@@ -171,14 +186,14 @@ function insertNextInstance(
   const next = nextOccurrence(rec, base);
   if (!next) return;
   const dueMs = Date.parse(`${next.due}T00:00:00Z`);
-  const shift = c.due_at === null ? 0 : dueMs - Date.parse(`${base}T00:00:00Z`);
+  const days = Math.round((dueMs - Date.parse(`${base}T00:00:00Z`)) / 86_400_000);
   const sid = deps.mintSid();
   if (!claimSid(sql, "task", sid, done.nowMs)) throw new LocalAbort({ ok: false, reason: "sid_in_use" });
   const cols: TaskColumns = {
     ...c,
     status: "notStarted", completed_at: null, start_at: null,
     due_at: dueMs,
-    reminder_at: c.reminder_at === null ? null : c.reminder_at + shift,
+    reminder_at: c.reminder_at === null ? null : shiftReminder(c.reminder_at, days, deps.timeZone),
     recurrence_json: JSON.stringify(next.rec),
   };
   const steps = sql.exec<{ display_name: string | null }>(

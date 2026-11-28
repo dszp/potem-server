@@ -144,6 +144,24 @@ describe("applyLocal: tasks", () => {
     expect(pull(core, cursor).changes.some((c) => c.kind === "task" && c.id === next.id)).toBe(true);
   });
 
+  it("the next reminder keeps its New York wall time across the DST change", async () => {
+    const core = await index({ TIMEZONE: "America/New_York" });
+    await create(core, "task-example-1", {
+      due: "2026-10-31", recurrence: daily, reminder: "2026-10-31T09:00:00-04:00", isReminderOn: true,
+    });
+    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW });
+    const next = liveTasks(core).find((t) => t.id !== "task-example-1")!;
+    expect(next).toMatchObject({ due: "2026-11-01", reminder: { on: true, at: "2026-11-01T14:00:00.000Z" } });
+  });
+
+  it("without a due date the reminder moves by the days from the completion date", async () => {
+    const core = await index();
+    await create(core, "task-example-1", { recurrence: daily, reminder: "2026-11-28T09:00:00Z", isReminderOn: true });
+    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW });
+    const next = liveTasks(core).find((t) => t.id !== "task-example-1")!;
+    expect(next).toMatchObject({ due: "2026-11-29", reminder: { at: "2026-11-29T09:00:00.000Z" } });
+  });
+
   it("a failed next-instance insert rolls back the completion", async () => {
     const core = await index();
     await create(core, "task-example-1", { due: "2026-11-30", recurrence: daily });
