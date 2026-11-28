@@ -107,7 +107,11 @@ export function overlayLists(
         break;
       }
       case "list.delete":
-        if (lists.delete(m.sid) || excluded.delete(m.sid) || baseLists.has(m.sid)) deleted.add(m.sid);
+        // Hidden by sid even when the mirror doesn't hold the list: after a
+        // 410 resync its tasks can arrive before its own page.
+        lists.delete(m.sid);
+        excluded.delete(m.sid);
+        deleted.add(m.sid);
         break;
       case "list.reorder": {
         const l = lists.get(m.sid);

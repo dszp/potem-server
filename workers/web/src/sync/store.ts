@@ -242,9 +242,19 @@ export class MirrorStore {
   #refreshLists(): Set<string> {
     const dirty = new Set<string>();
     const before = { lists: this.lists(), groups: this.groups(), hidden: this.#hiddenLists() };
-    this.#listView = overlayLists(this.#lists, this.#groups, this.#pending);
-    const after = { lists: this.lists(), groups: this.groups(), hidden: this.#hiddenLists() };
     const same = (a: readonly unknown[], b: readonly unknown[]) => a === b || JSON.stringify(a) === JSON.stringify(b);
+    const next = overlayLists(this.#lists, this.#groups, this.#pending);
+    // Keep the arrays already handed out when their content is unchanged, so
+    // callers that compare by identity don't re-render.
+    if (next !== null && this.#listView !== null) {
+      if (same(before.lists, next.lists)) {
+        next.lists = before.lists;
+        next.byId = this.#listView.byId; // the same objects as those lists
+      }
+      if (same(before.groups, next.groups)) next.groups = before.groups;
+    }
+    this.#listView = next;
+    const after = { lists: this.lists(), groups: this.groups(), hidden: this.#hiddenLists() };
     if (!same(before.lists, after.lists) || !same(before.groups, after.groups)) dirty.add("lists");
     const syncOf = (ls: readonly MirrorList[]) => JSON.stringify(ls.map((l) => [l.id, l.sync]));
     if (before.lists !== after.lists && syncOf(before.lists) !== syncOf(after.lists)) dirty.add("tasks");

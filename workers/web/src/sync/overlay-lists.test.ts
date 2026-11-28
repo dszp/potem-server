@@ -239,4 +239,43 @@ describe("pending list and group edits", () => {
     s.applyPage([list("A", { sort_key: K1, theme: { color: "blue", background: null } })]);
     expect(s.list("A")).toMatchObject({ name: "Renamed", sort_key: K1, theme: { color: "blue" } });
   });
+
+  it("a pending list.delete hides the list's tasks even before the list's page arrives", () => {
+    const s = new MirrorStore();
+    s.setPending([mut("list.delete", "A")], CTX);
+    s.clear();
+    s.applyPage([task("t1", { list_id: "A" }), task("t2", { list_id: "B" })]);
+    expect(s.task("t1")).toBeUndefined();
+    expect(s.tasks().map((t) => t.id)).toEqual(["t2"]);
+  });
+
+  it("a rejected list.delete leaving the queue shows its tasks again and notifies their keys", () => {
+    const s = sidebar(task("t1", { list_id: "A" }), task("t2", { list_id: "B" }));
+    pend(s, mut("list.delete", "A"));
+    expect(s.task("t1")).toBeUndefined();
+    const tasks = vi.fn(), t1 = vi.fn(), t2 = vi.fn();
+    s.subscribe("tasks", tasks);
+    s.subscribe({ task: "t1" }, t1);
+    s.subscribe({ task: "t2" }, t2);
+    pend(s);
+    expect(s.task("t1")?.list_id).toBe("A");
+    expect(s.tasks().map((t) => t.id).sort()).toEqual(["t1", "t2"]);
+    expect(s.list("A")).toBeDefined();
+    expect(tasks).toHaveBeenCalledTimes(1);
+    expect(t1).toHaveBeenCalledTimes(1);
+    expect(t2).not.toHaveBeenCalled();
+  });
+
+  it("a setPending that changes nothing keeps the lists() and groups() arrays", () => {
+    const s = sidebar();
+    const rename = mut("list.update", "A", { name: "Renamed" });
+    pend(s, rename);
+    const lists = s.lists(), groups = s.groups();
+    pend(s, rename);
+    expect(s.lists()).toBe(lists);
+    expect(s.groups()).toBe(groups);
+    pend(s, rename, mut("task.update", "t9", { title: "x" }));
+    expect(s.lists()).toBe(lists);
+    expect(s.groups()).toBe(groups);
+  });
 });
