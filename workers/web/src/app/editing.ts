@@ -83,7 +83,7 @@ type KeyValueStorage = Pick<Storage, "getItem" | "setItem">;
 export interface EditingDeps {
   bff: BffFetch;
   store: MirrorStore;
-  loader: Pick<Loader, "pullAfter" | "today" | "info">;
+  loader: Pick<Loader, "pullAfter" | "today" | "info" | "onPulled">;
   session: Pick<SessionClient, "onSignedOut">;
   /** localStorage, or null when the browser has none. */
   storage: KeyValueStorage | null;
@@ -192,8 +192,9 @@ export function createEditing(deps: EditingDeps): Editing {
   const outbox = createOutbox({
     send: (batch) => sendMutations(bff, id, batch),
     // Not reload(): a pull already in flight may predate the server's write.
-    // After it, a held upload whose task is still missing will never go.
-    pull: () => loader.pullAfter().then(abandonLostUploads),
+    // This pull started after every applied create's answer, so a task it
+    // lacks is one the server doesn't have.
+    pull: () => loader.pullAfter().then(() => abandonLostUploads(outbox.unsent())),
     now: deps.now ?? (() => new Date()),
     random,
     schedule,
@@ -230,18 +231,22 @@ export function createEditing(deps: EditingDeps): Editing {
   });
   store.subscribe("tasks", () => uploads.recheck());
 
-  // Runs after each of the outbox's pulls has succeeded. A held upload whose
-  // task the base still lacks, with no task.create for it left in the queue,
-  // is for a task the server doesn't have: the create was applied and the
-  // task deleted since, or it was rejected (onRejected below catches that
-  // sooner). Only after a successful pull: during one, a 410 resync empties
-  // the base for a moment.
-  function abandonLostUploads(): void {
-    const creating = new Set(outbox.unsent().filter((m) => m.op === "task.create").map((m) => m.sid));
+  // Fails the held uploads whose task the base lacks after a successful pull,
+  // unless a task.create for it is still in `creating`: the create was
+  // rejected, or applied and the task deleted since. Only after a successful
+  // pull: during one, a 410 resync empties the base for a moment.
+  function abandonLostUploads(creating: readonly Mutation[]): void {
+    const sids = new Set(creating.filter((m) => m.op === "task.create").map((m) => m.sid));
     for (const u of uploads.pending()) {
-      if (u.state === "waiting" && !creating.has(u.taskId) && store.baseTask(u.taskId) === undefined) uploads.abandon(u.taskId);
+      if (u.state === "waiting" && !sids.has(u.taskId) && store.baseTask(u.taskId) === undefined) uploads.abandon(u.taskId);
     }
   }
+  // After every pull, whoever started it (push, poll, focus), so a task deleted
+  // elsewhere while nothing is edited here fails its held uploads too. Such a
+  // pull may have started before a create's answer, so an applied create whose
+  // own pull hasn't landed (still in pending()) keeps its uploads waiting;
+  // the outbox's pull above settles those.
+  loader.onPulled(() => abandonLostUploads(outbox.pending()));
 
   // Registered before the app renders, so the count is set before the
   // signed-out screen reads it. endSession has already cleared and sealed the

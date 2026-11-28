@@ -658,6 +658,22 @@ describe("noticeText", () => {
     );
   });
 
+  it("says how to make room when there is no order value left between the neighbors", () => {
+    expect(noticeText("list.reorder", "order_precision_exhausted")).toBe(
+      "Couldn't move the list: there's no room between those two lists. Move one of them, then try again.",
+    );
+    expect(noticeText("task.reorder", "order_precision_exhausted")).toBe(
+      "Couldn't move the task: there's no room between those two tasks. Move one of them, then try again.",
+    );
+  });
+
+  it("reads the server's not-found reasons for tasks and steps as deleted elsewhere", () => {
+    expect(noticeText("task.reorder", "unknown_task")).toBe("Couldn't move the task: it was deleted elsewhere.");
+    expect(noticeText("step.create", "unknown_task")).toBe("Couldn't add the step: the task was deleted elsewhere.");
+    expect(noticeText("step.reorder", "unknown_step")).toBe("Couldn't move the step: it was deleted elsewhere.");
+    expect(noticeText("step.update", "checklist_item_not_found")).toBe("Couldn't save the step: it was deleted elsewhere.");
+  });
+
   it("says what to do for the sidebar's and reorder's own refusals", () => {
     expect(noticeText("list.reorder", "list_appearance_unavailable")).toBe(
       "Couldn't move the list: this server can't change list order, groups or colors.",

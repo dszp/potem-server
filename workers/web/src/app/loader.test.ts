@@ -198,6 +198,28 @@ describe("createLoader", () => {
     expect(paths).toEqual([]);
   });
 
+  it("onPulled runs after each pull that succeeds, and not after one that fails", async () => {
+    let fail = false;
+    const { fn } = stub((path) => {
+      if (path === "sync/info") return json({ server_id: "s", timezone: "America/New_York", capabilities: {} });
+      return fail ? json({ error: "x" }, 502) : json(page([], "1"));
+    });
+    const loader = createLoader(fn, new MirrorStore(), LIVE);
+    const seen: string[] = [];
+    const stop = loader.onPulled(() => seen.push("pulled"));
+    await loader.load();
+    await loader.reload();
+    await loader.pullAfter();
+    expect(seen).toEqual(["pulled", "pulled", "pulled"]);
+    fail = true;
+    await expect(loader.reload()).rejects.toThrow();
+    expect(seen).toHaveLength(3);
+    fail = false;
+    stop();
+    await loader.reload();
+    expect(seen).toHaveLength(3);
+  });
+
   it("concurrent reloads share one pull", async () => {
     const { fn, paths } = server();
     const loader = createLoader(fn, new MirrorStore(), LIVE);

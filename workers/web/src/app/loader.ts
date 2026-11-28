@@ -31,6 +31,8 @@ export interface Loader {
    * began before the answer may predate the server's write.
    */
   pullAfter(): Promise<void>;
+  /** Runs `fn` after each pull that succeeds: load, reload or pullAfter, whoever started it. Returns a function that stops it. */
+  onPulled(fn: () => void): () => void;
   /** What /sync/info said, once loaded. */
   info(): ServerInfo | null;
   /** Today in the server's zone, as YYYY-MM-DD. */
@@ -106,6 +108,16 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
   let cursor: string | null = null;
   let reloading: Promise<void> | null = null;
   let warnedZone = false;
+  const pulledHooks = new Set<() => void>();
+  const pulled = () => {
+    for (const fn of [...pulledHooks]) {
+      try {
+        fn();
+      } catch (e) {
+        console.warn("onPulled listener failed", e);
+      }
+    }
+  };
 
   async function readInfo(): Promise<ServerInfo> {
     const res = await bffFetch("sync/info");
@@ -128,6 +140,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
     reloading ??= pullAll(fetchPage, store, cursor)
       .then((r) => {
         cursor = r.cursor;
+        pulled();
       })
       .finally(() => {
         reloading = null;
@@ -139,6 +152,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
     async load() {
       info = await readInfo();
       cursor = (await pullAll(fetchPage, store, null)).cursor;
+      pulled();
     },
 
     reload,
@@ -149,6 +163,11 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
       // `reloading` is cleared before `prior` settles, so this starts a new
       // pull, or joins one another caller started after `prior` ended.
       return prior.then(reload, reload);
+    },
+
+    onPulled(fn) {
+      pulledHooks.add(fn);
+      return () => void pulledHooks.delete(fn);
     },
 
     info: () => info,

@@ -245,6 +245,9 @@ const NOT_FOUND: Record<string, Subject> = {
   list_group_not_found: "group",
   list_not_found: "list",
   task_not_found: "task",
+  unknown_task: "task",
+  unknown_step: "step",
+  checklist_item_not_found: "step",
 };
 
 // A reorder whose neighbour (SYNC-API 5.2 `position`) the server couldn't use:
@@ -298,6 +301,9 @@ export function noticeText(op: Op, error: string, fields: readonly string[] = []
   const gone = error === "deleted" ? subject : Object.hasOwn(NOT_FOUND, error) ? NOT_FOUND[error] : undefined;
   let reason: string;
   if (gone !== undefined) reason = gone === subject && action.includes(subject) ? "it was deleted elsewhere" : `the ${gone} was deleted elsewhere`;
+  // No order value fits between the two neighbors (Substrate keeps a list's
+  // to the whole second, SYNC-API 10.4); moving a neighbor makes room.
+  else if (error === "order_precision_exhausted") reason = `there's no room between those two ${subject}s. Move one of them, then try again`;
   else if (POSITION_REFUSALS.has(error)) reason = "the order changed elsewhere. Try again";
   else if (error === "list_appearance_unavailable") reason = "this server can't change list order, groups or colors";
   else if (error === "default_list") reason = "the default list can't be moved or grouped";

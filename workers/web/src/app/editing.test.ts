@@ -81,7 +81,21 @@ function setup(
     return answer(body);
   };
   let today = "2026-11-26";
-  const loader = { today: vi.fn(() => today), pullAfter: vi.fn(async () => opts.pull?.(store)), info: () => null };
+  const pulledHooks = new Set<() => void>();
+  // A pull from anywhere (push, poll, focus, the outbox) ends by running the hooks, as createLoader's does.
+  const loader = {
+    today: vi.fn(() => today),
+    pullAfter: vi.fn(async () => {
+      opts.pull?.(store);
+      for (const fn of [...pulledHooks]) fn();
+    }),
+    info: () => null,
+    onPulled: (fn: () => void) => (pulledHooks.add(fn), () => void pulledHooks.delete(fn)),
+  };
+  const pulledElsewhere = (changes: FeedChange[]) => {
+    store.applyPage(changes);
+    for (const fn of [...pulledHooks]) fn();
+  };
   const session = fakeSession();
   const storage = opts.storage === undefined ? memoryStorage() : opts.storage;
   let n = 0;
@@ -96,7 +110,7 @@ function setup(
     schedule: () => () => {}, // timers never fire; tests flush
     upload: (req) => (opts.upload ? opts.upload(req.taskId) : new Promise<Response>(() => {})), // default: never answers
   });
-  return { store, posted, loader, session, storage, editing, setToday: (d: string) => (today = d) };
+  return { store, posted, loader, session, storage, editing, pulledElsewhere, setToday: (d: string) => (today = d) };
 }
 
 describe("createEditing: send", () => {
@@ -259,7 +273,7 @@ describe("createEditing: overlay", () => {
     const editing = createEditing({
       bff: async () => json({}),
       store,
-      loader: { today: () => "2026-11-26", pullAfter: async () => {}, info: () => null },
+      loader: { today: () => "2026-11-26", pullAfter: async () => {}, info: () => null, onPulled: () => () => {} },
       session: fakeSession(),
       storage: null,
       random: () => "u",
@@ -375,6 +389,45 @@ describe("createEditing: uploads to a task the server doesn't have yet", () => {
     await tick();
     expect(uploaded).toEqual([]);
     expect(editing.uploads.pending()).toMatchObject([{ taskId: sid, state: "failed", error: "unknown_task" }]);
+  });
+
+  it("fails a held upload when a pull the outbox didn't start shows its task deleted elsewhere", async () => {
+    const uploaded: string[] = [];
+    const { editing, pulledElsewhere } = setup({
+      // Offline: the first file's send throws and waits out a backoff that never ends here.
+      upload: (taskId) => (uploaded.push(taskId), Promise.reject(new TypeError("Failed to fetch"))),
+    });
+    editing.uploads.add("t1", new File(["made-up"], "a.txt"));
+    editing.uploads.add("t1", new File(["made-up"], "b.txt"));
+    await tick();
+    // A push or focus pull: another device deleted the task. Nothing was edited here.
+    pulledElsewhere([{ kind: "task", id: "t1", seq: 2, deleted: true } as unknown as FeedChange]);
+    await tick();
+    expect(uploaded).toEqual(["t1"]);
+    expect(editing.uploads.pending()[1]).toMatchObject({ name: "b.txt", state: "failed", error: "unknown_task" });
+    expect(editing.unsent()).toBe(1);
+  });
+
+  it("keeps holding an upload when a pull that began before the create's answer ends after it", async () => {
+    const uploaded: string[] = [];
+    let sid = "";
+    const { editing, loader, pulledElsewhere } = setup({
+      pull: (store) => store.applyPage([task(sid)]),
+      upload: (taskId) => (uploaded.push(taskId), answered()),
+    });
+    sid = editing.edits.addTask("New", { view: "list", id: "L1" })!;
+    editing.uploads.add(sid, new File(["made-up"], "a.txt"));
+    loader.pullAfter.mockImplementationOnce(async () => {
+      // The create is answered; a push pull that started earlier lands now, without the task.
+      expect(editing.outbox.unsent()).toEqual([]);
+      pulledElsewhere([]);
+      expect(editing.uploads.pending()).toMatchObject([{ state: "waiting" }]);
+      // Then the outbox's own pull brings it.
+      pulledElsewhere([task(sid)]);
+    });
+    await editing.outbox.flush();
+    await tick();
+    expect(uploaded).toEqual([sid]);
   });
 
   it("keeps holding an upload whose create is still unsent when an earlier batch's pull ends", async () => {
