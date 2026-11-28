@@ -229,8 +229,11 @@ The desktop app signs in as the Mac app does (potem-apple `docs/HANDOFF.md`, "Si
    server), and `redirect_uris: ["http://127.0.0.1:<port>/cb"]`. It stores the returned
    `client_id` with the account. The OAuth library matches loopback redirect URIs
    without the port (RFC 8252 section 7.3; `isValidRedirectUri` in the library), so one
-   registration keeps working when a later sign-in gets another port. The Mac app
-   registers again whenever its port changes; the desktop app doesn't need to.
+   registration keeps working when a later sign-in gets another port. This was
+   confirmed against a test server. The host must be the literal `127.0.0.1`: a
+   `http://localhost:<port>/cb` redirect is refused with 400 on any port, so the
+   listener and the registered URI both use `127.0.0.1`. The Mac app now keeps one
+   client per server across ports, too.
 5. Rust opens the system browser at `/authorize` (or `/app/signin` when Access is in
    front) with `response_type=code`, `client_id`, `redirect_uri`, a random `state`,
    `code_challenge` with `code_challenge_method=S256`, and
