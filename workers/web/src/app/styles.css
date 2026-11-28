@@ -584,18 +584,15 @@ button.task-star:hover { color: var(--accent-default); }
 
 /* The "Add a task" box under a list, and the "Next step" box in a task. */
 .add-task {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   flex: none;
   margin: 0 12px 12px;
-  padding: 10px 12px;
   border-radius: 8px;
   background: var(--card);
   box-shadow: var(--shadow);
   color: var(--accent-default);
 }
 .add-task:focus-within { outline: 2px solid var(--accent-default); outline-offset: -2px; }
+.add-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; cursor: text; }
 .add-icon { font-size: 18px; }
 .add-input {
   flex: 1;
@@ -609,7 +606,8 @@ button.task-star:hover { color: var(--accent-default); }
 }
 .add-input::placeholder { color: var(--text-2); }
 .step-add { border-top: 1px solid var(--separator); }
-.step-add .add-task { margin: 0; padding: 8px 0; background: none; box-shadow: none; }
+.step-add .add-task { margin: 0; background: none; box-shadow: none; }
+.step-add .add-row { padding: 8px 0; }
 .step-add .add-task:focus-within { outline: none; }
 
 /* Text that edits in place: looks like text until pressed. */

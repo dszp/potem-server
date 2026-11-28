@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image loads as a same-origin `<img>`, and the session is checked first.
 
 ### Fixed
+- **In the web client, clicking the + beside "Add a task" or "Next step" focuses the box.** The
+  row is now one label around the icon and the input, so a click anywhere on it starts typing.
 - **A My Day drag between tied or one-second-apart tasks no longer snaps back.** To Do keeps
   `CommittedOrder` to the whole second, so the millisecond midpoint `myday.reorder` wrote was
   truncated into a tie and the tie-breaker put the task back where it was. The op now works in
