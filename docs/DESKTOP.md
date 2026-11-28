@@ -5,8 +5,8 @@ Status: design only, nothing is built. Written 2026-11-28.
 Potem for Windows is a Tauri 2 app: a Rust shell around the system WebView2, running the
 web client's React app (`workers/web/src/app`) and its TypeScript sync engine
 (`workers/web/src/sync`). It looks like Potem, as the Mac app and the web client do, and
-behaves like a Windows app. It works offline and syncs with a Potem server. A local-only
-mode, with no server, is undecided; the storage design leaves room for it.
+behaves like a Windows app. It works offline and syncs with a Potem server, and it also
+offers a local-only account that needs no server (phase 4).
 
 Android comes later, as a phase of the same design rather than a separate project: Tauri
 2's Android target runs the same web client and the same Rust shell. Windows is built
@@ -114,7 +114,7 @@ each with a Windows and an Android implementation in `src/platform/`:
 | `SecretStore`: put, get and delete a secret by name | Credential Manager | A key in the Android Keystore that never leaves it, wrapping secrets kept as ciphertext in app-private storage |
 | `DataDir`: where accounts and databases live | The per-user local data folder (under `%LOCALAPPDATA%`), readable only by that Windows user | The app's private internal storage, readable only by the app |
 | `RedirectReceiver`: receives the OAuth redirect | A listener on `http://127.0.0.1:<port>/cb` | An https App Link, or a custom scheme, through an Auth Tab (see "Sign-in") |
-| `ReminderScheduler`: shows reminders at their times | In-process timers while the app runs, plus Windows scheduled toasts if an unpackaged app may use them (phase 3) | Exact alarms (`AlarmManager`), rescheduled after a reboot |
+| `ReminderScheduler`: shows reminders at their times | Windows scheduled toasts, which need the package identity MSIX gives (phase 3), plus in-process timers as a backstop | Exact alarms (`AlarmManager`), rescheduled after a reboot |
 | `BackgroundSync`: pulls while the app isn't in front | Nothing extra: the process keeps running in the tray | Periodic WorkManager work |
 
 **Secret store layout.** One secret per entry, keyed by account:
@@ -543,16 +543,43 @@ from synced data.
 
 The app keeps Potem's look and adopts Windows conventions for how it behaves.
 
-**Title bar: use the native one.** Keep Tauri's window decorations on and set the
-window theme to follow Potem's light or dark setting, so the frame matches. A
-custom-drawn title bar (`decorations: false` plus `data-tauri-drag-region`;
-[window customization](https://v2.tauri.app/learn/window-customization/)) would look
-more like the Mac app, but the app would then have to rebuild what Windows gives the
-native frame: Snap Layouts on the maximize button, the Alt+Space window menu, resize
-edges, and the caption buttons' accessibility. Tauri's documentation says nothing about
-Windows Snap Layouts with a custom title bar, and I couldn't confirm that it works. The
-Potem look lives in the content area, which is nearly the whole window. If the owner
-prefers a custom bar, it is a contained change in phase 3.
+**Title bar: try a custom-drawn one, keep the native one as the fallback.** The app
+tries a title bar drawn by the page that looks like the Mac app's: Potem's colours, with
+the toolbar's content sharing the bar. It stays if it holds up in use; the owner decides
+after seeing it, so it isn't a requirement yet. The fallback is the native title bar
+with its theme set to follow Potem's light or dark setting.
+
+Looking like the Mac app doesn't excuse it from behaving like Windows. A custom bar must
+still do all of this:
+
+- **Snap Layouts.** On Windows 11, hovering the maximize button shows the snap layout
+  picker. Windows offers it only to a window whose maximize button answers the
+  `WM_NCHITTEST` hit test with `HTMAXBUTTON`, which an HTML button can't do on its own.
+- **Drag and double-click.** Dragging the bar moves the window, including dragging to a
+  screen edge to snap it; double-clicking toggles maximize.
+- **The system menu.** Alt+Space, and right-click on the bar, open the window menu
+  (Restore, Move, Size, Minimize, Maximize, Close).
+- **Caption buttons.** Minimize, maximize or restore, and close, on the right in that
+  order; hit areas that reach the window's top edge and, when maximized, the screen's top
+  corner; hover and pressed states; and keyboard focus and accessible names.
+- **Resize edges** all round the window, as the native frame has.
+
+What Tauri 2 offers: `decorations: false` removes the native frame, an element marked
+`data-tauri-drag-region` drags the window, and the window API's `minimize`,
+`toggleMaximize`, `close` and `startDragging` drive custom buttons
+([window customization](https://v2.tauri.app/learn/window-customization/)). Tauri's
+own documentation says nothing about Snap Layouts. Third-party plugins add them with a
+native overlay on the maximize button that answers the hit test:
+[`tauri-plugin-decorum`](https://lib.rs/crates/tauri-plugin-decorum) (whose last release
+lib.rs lists as September 2024), its fork
+[`tauri-plugin-frame`](https://github.com/clarifei/tauri-plugin-frame), and
+[`tauri-plugin-snap-layout`](https://docs.rs/crate/tauri-plugin-snap-layout/latest).
+I haven't confirmed how well any of them work or whether they are maintained. I also
+couldn't confirm that the system menu opens on Alt+Space or on a right-click of a
+`data-tauri-drag-region`, or that dragging to an edge snaps; if they don't, the shell
+opens the system menu itself (`GetSystemMenu` and `TrackPopupMenu`) and the trial
+compares the result with the native bar. Test all five items above on Windows 11 and
+Windows 10 before keeping the custom bar.
 
 **Right-click menus.** Turn off WebView2's default context menu (Back, Reload,
 Inspect) everywhere except editable text, where the native menu keeps Cut, Copy, Paste
@@ -664,59 +691,91 @@ Delivers reminders, the tray, Open at Login, a global quick-add shortcut, an ins
 code signing and automatic updates.
 
 - **Reminders.** The Windows `ReminderScheduler` reads the `reminders` table
-  ("Storage"). `tauri-plugin-notification` shows a toast at once, but its desktop code
-  ignores scheduling ("the scheduling and grouping options are ignored", in the
-  plugin's
-  [desktop source](https://docs.rs/crate/tauri-plugin-notification/latest/source/src/desktop.rs)),
-  and its documentation says that on Windows it "only works for installed apps"
-  ([notification plugin](https://v2.tauri.app/plugin/notification/)). So the baseline is
-  a running process: Rust arms a timer for the next reminder in the table, shows the
-  toast when it fires, and at start shows once any reminder missed in the last few
-  hours. With the tray and Open at Login, the process is normally running. Reminders
-  that fire with the app quit need Windows' own scheduled toasts
-  (`ToastNotifier.AddToSchedule`), filled from the same table. Microsoft's documentation
-  disagrees with itself about whether an unpackaged desktop app may use them: the
+  ("Storage") and hands each upcoming reminder to Windows as a scheduled toast
+  (`ToastNotifier.AddToSchedule`), so reminders fire while the app is closed. That is
+  why the app ships as MSIX: Microsoft's documentation lists toast notifications among
+  the features that need package identity, and says unpackaged apps don't have it
+  ([packaging overview](https://learn.microsoft.com/windows/apps/package-and-deploy/packaging/)),
+  and the legacy
   [`CreateToastNotifier` remarks](https://learn.microsoft.com/uwp/api/windows.ui.notifications.toastnotificationmanager.createtoastnotifier)
-  say "Desktop apps cannot schedule a toast", while
+  say "Desktop apps cannot schedule a toast". The newer
   [Schedule an app notification](https://learn.microsoft.com/windows/apps/develop/notifications/app-notifications/app-notifications-scheduled)
-  describes scheduling that works whether the app is running or not. Test this first in
-  phase 3 on an installed, unpackaged build. If it needs package identity, the choice is
-  MSIX packaging or reminders only while running. Either way an unpackaged toast needs
-  a Start menu shortcut carrying the app's AppUserModelID; the plugin uses the Tauri
-  `identifier` as that ID outside `target\debug` and `target\release`, and I haven't
-  confirmed that Tauri's installer writes the shortcut with it. Also check whether
-  Outlook raises its own reminders for the same To Do tasks, which would double them.
-  Clicking a toast should open the task; I couldn't confirm that the plugin reports a
-  toast click on Windows.
+  page describes scheduling for packaged apps, and notes that a scheduled toast is
+  dropped if the machine stays off more than 5 minutes past its time; at start the app
+  shows once any reminder missed in the last few hours. Rescheduling replaces the
+  scheduled toasts from the table whenever a commit changes it, using each task's sid as
+  the toast tag so a moved reminder replaces the old one. `tauri-plugin-notification`
+  isn't enough on its own: its desktop code ignores scheduling ("the scheduling and
+  grouping options are ignored", in its
+  [desktop source](https://docs.rs/crate/tauri-plugin-notification/latest/source/src/desktop.rs)),
+  so the shell calls the WinRT API through the `windows` crate. Package identity is
+  still the right reason for MSIX, though not the only way to get it: a sparse package
+  (packaging with external location) gives an NSIS- or MSI-installed app identity
+  without moving it into MSIX. MSIX is chosen because it also brings the Store's
+  signing and updates (below). Two things to check: whether Outlook raises its own
+  reminders for the same To Do tasks, which would double them, and how a toast click
+  reaches the app to open the task (with package identity, through the manifest's
+  activation; I haven't confirmed the details for a Tauri app).
 - **Tray and close-to-tray.** Tauri's tray icon support, with a menu: Open, Quick add,
   Quit. Closing the window hides it; Quit exits.
 - **Open at Login.** `tauri-plugin-autostart`, off by default, switched in settings.
 - **Global quick-add.** `tauri-plugin-global-shortcut` opens a small always-on-top
   window. It sends the new task to the main window's engine over a Tauri event rather
   than running a second engine, so there is one outbox per account.
-- **Installer.** NSIS, per-user, so it installs without administrator rights and the
-  updater can replace it the same way. Windows 11 includes WebView2; Tauri's installer
-  can fetch it on older systems.
-- **Signing.** Azure Artifact Signing (formerly Trusted Signing) through
-  `bundle > windows > signCommand` with `artifact-signing-cli`
-  ([Windows code signing](https://v2.tauri.app/distribute/sign/windows/)), run in CI on
-  a Windows runner with the Azure credentials as secrets. Check the service's identity
-  eligibility rules before relying on it.
-- **Updates.** `tauri-plugin-updater`. Its signature check can't be turned off; the
-  update signing key is separate from the code signing certificate and must be kept
-  safe, because losing it means existing installs can't update. A static JSON on GitHub
-  Releases is enough; `installMode: "passive"`
-  ([updater plugin](https://v2.tauri.app/plugin/updater/)).
+- **Packaging: MSIX.** Tauri 2's bundler builds MSI (WiX) and NSIS installers, not
+  MSIX. A Tauri maintainer pointed native MSIX to Tauri 3
+  ([tauri issue 4818](https://github.com/tauri-apps/tauri/issues/4818)). The packaging
+  step is therefore separate: build with `tauri build`, then package the executable and
+  assets with Microsoft's `winapp` CLI, which has a Tauri guide (`winapp init` writes the
+  `Package.appxmanifest`, `winapp pack` builds and signs the `.msix`;
+  [winapp CLI with Tauri](https://learn.microsoft.com/windows/apps/dev-tools/winapp-cli/guides/tauri)).
+  `makeappx` from the Windows SDK does the same by hand. Build one package per
+  architecture (x64, Arm64) and bundle them. Phases 1 and 2 keep using `tauri build`'s
+  NSIS output on the owner's machines; MSIX starts here. Under MSIX, check three things
+  the unpackaged build didn't need: Open at Login uses the manifest's startup task
+  rather than a registry entry, Credential Manager behaves as before, and writes under
+  `%LOCALAPPDATA%` land in the package's own data folder, which uninstalling removes.
+- **Microsoft Store.** The Store lists MSIX packages, and also lists Win32 apps
+  submitted as an MSI or EXE installer, so MSIX isn't what makes Store listing possible.
+  The difference is in signing and updates: the Store re-signs an MSIX submission with a
+  Microsoft certificate and delivers its updates, while an MSI or EXE submission must be
+  signed by the publisher, is downloaded from the publisher's own versioned URL, and
+  updates itself ([distribution paths](https://learn.microsoft.com/windows/apps/package-and-deploy/choose-distribution-path),
+  [MSIX package requirements](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements)).
+  With MSIX through the Store, the app needs no certificate for Store users and no
+  updater of its own.
+- **WinGet.** WinGet doesn't need MSIX: it installs EXE, MSI, WiX, NSIS (`nullsoft`),
+  Inno, Burn, ZIP, portable, APPX and MSIX installers
+  ([WinGet](https://learn.microsoft.com/windows/package-manager/winget/)). A manifest
+  submitted to the community repository can point at the signed `.msix` from a release,
+  or the app can be installed from the Store source (`msstore`).
+- **Signing outside the Store.** An MSIX downloaded directly must be signed by the
+  publisher. Azure Artifact Signing (formerly Trusted Signing) signs MSIX through
+  SignTool with its client tools, and Microsoft recommends it for production MSIX
+  signing ([signing an MSIX package](https://learn.microsoft.com/windows/msix/package/signing-package-overview)).
+  Its public-trust certificates are open to organizations in the USA, Canada, the EU and
+  the UK with three or more years of tax history, and to individuals in the USA and
+  Canada. Run it in CI on a Windows runner with the Azure credentials as secrets. Tauri's
+  own `signCommand` with `artifact-signing-cli`
+  ([Windows code signing](https://v2.tauri.app/distribute/sign/windows/)) signs the NSIS
+  and MSI outputs, and the executable inside the MSIX. A new publisher still sees
+  SmartScreen warnings on direct downloads until it builds reputation; Store installs
+  don't.
+- **Updates.** Store installs update through the Store. A directly downloaded MSIX
+  updates through an `.appinstaller` file the release publishes, which Windows checks.
+  `tauri-plugin-updater` updates NSIS and MSI installs, not MSIX, so it isn't used once
+  the app is MSIX.
 
-Done when a signed installer from a release installs without a SmartScreen warning,
-reminders fire as tested, the app updates itself from the next release, and Open at Login
-and the quick-add shortcut work after a reboot.
+Done when the MSIX installs from the Store and from a signed direct download, reminders
+fire on time with the app quit and after a reboot, both install routes update to the next
+release, and Open at Login and the quick-add shortcut work after a reboot.
 
-### Phase 4: local mode, if wanted
+### Phase 4: local mode
 
-Delivers accounts kept only on the device. It is a TypeScript port of SyncKit's
-`LocalEngine` and `NextOccurrence`, in `src/sync`, so the web client could offer it
-too:
+Delivers a local-only account: tasks kept only on the device, with no server and no
+sign-in. It is planned. The work is a TypeScript port of SyncKit's `LocalEngine` and
+`NextOccurrence`, in `src/sync`, so the web client could offer it too, and the account
+uses the storage design's `kind: "local"` (see "Local accounts" under "Storage"):
 
 - On first start, the local account gets the Tasks list and the settings entity that
   smart-list themes live in.
@@ -830,12 +889,3 @@ for phase 5.
   device registration, beside the planned Apple push (SYNC-API section 7.4).
 
 Everything else uses the sync API as it is.
-
-## Open questions for the owner
-
-1. **Local mode:** build phase 4, or not?
-2. **Title bar:** the native Windows title bar, themed to Potem's light or dark
-   (recommended), or a custom-drawn one like the Mac app's?
-3. **Reminders with the app quit:** if scheduled toasts need package identity, ship as
-   MSIX, or accept reminders only while the app runs (it sits in the tray and opens at
-   login)?
