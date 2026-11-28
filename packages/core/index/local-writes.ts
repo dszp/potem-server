@@ -5,6 +5,12 @@
 // tables. Later tasks add task, step, link, My Day and attachment ops as more
 // branches of the same union and switch.
 import type { SqlDb } from "../ports";
+import type { UpdateTaskInput } from "../ops/tasks";
+import { toGraphDate, toGraphDateTime } from "../util/dates";
+
+// What a client may set on a task: the update input without its addressing.
+export type TaskFields = Omit<UpdateTaskInput, "list_id" | "task_id" | "if_match">;
+type RuleLink = { sid: string; url: string; title: string };
 
 // The sid for a row this server created, the Graph ID for a row inherited from
 // Graph mode (entity_map.graph_id holds the key either way).
@@ -17,7 +23,12 @@ export type LocalChange =
   | { op: "list.appearance"; list: RowKey; theme_color?: string | null; group_id?: RowKey | null; order?: string }
   | { op: "list_group.create"; sid: string; name: string; order: string }
   | { op: "list_group.update"; group: RowKey; name?: string; order?: string }
-  | { op: "list_group.delete"; group: RowKey };
+  | { op: "list_group.delete"; group: RowKey }
+  | { op: "task.create"; sid: string; list: RowKey; fields: TaskFields; order: string; now_ms: number; rule_link?: RuleLink }
+  | { op: "task.update"; task: RowKey; fields: TaskFields; now_ms: number; rule_link?: RuleLink }
+  | { op: "task.delete"; task: RowKey }
+  | { op: "task.move"; task: RowKey; list: RowKey }
+  | { op: "task.order"; task: RowKey; order: string };
 
 export type LocalResult =
   | { ok: true; key: RowKey }
@@ -27,6 +38,8 @@ export interface LocalDeps {
   // Mints a sid for a row the op creates on its own (tasks, steps: Task 4).
   mintSid: () => string;
   nowMs?: number;
+  // The owner's IANA zone: "today" for a completion, and bare dates, follow it.
+  timeZone: string;
 }
 
 const notFound = (field?: string): LocalResult => (field ? { ok: false, reason: "not_found", field } : { ok: false, reason: "not_found" });
@@ -37,14 +50,96 @@ const exists = (sql: SqlDb, table: string, col: string, key: string): boolean =>
 
 // reserveSid's semantics for a row whose key is its own sid: false when the sid
 // already names another entity of that kind.
+const sidFree = (sql: SqlDb, kind: string, sid: string): boolean =>
+  !sql.exec("SELECT 1 FROM entity_map WHERE kind = ? AND sid = ?", kind, sid).toArray().length &&
+  !sql.exec("SELECT 1 FROM entity_map WHERE kind = ? AND graph_id = ?", kind, sid).toArray().length;
+
 function claimSid(sql: SqlDb, kind: string, sid: string, nowMs: number): boolean {
-  if (sql.exec("SELECT 1 FROM entity_map WHERE kind = ? AND sid = ?", kind, sid).toArray().length) return false;
-  if (sql.exec("SELECT 1 FROM entity_map WHERE kind = ? AND graph_id = ?", kind, sid).toArray().length) return false;
+  if (!sidFree(sql, kind, sid)) return false;
   sql.exec(
     "INSERT INTO entity_map (kind, sid, graph_id, created_ms, app_owned) VALUES (?, ?, ?, ?, 1)",
     kind, sid, sid, nowMs,
   );
   return true;
+}
+
+// ---- Tasks -----------------------------------------------------------------
+
+type TaskColumns = {
+  status: string; title: string; body_plain: string | null; body_content: string | null; body_type: string | null;
+  due_at: number | null; completed_at: number | null; start_at: number | null; reminder_at: number | null;
+  is_reminder_on: number | null; importance: string | null; categories_json: string | null; recurrence_json: string | null;
+};
+
+const dateMs = (dateTime: string): number => Date.parse(`${dateTime}Z`);
+
+// Today's date in the zone at nowMs, as UTC midnight: the way the Graph mapper
+// stores a completion date.
+function todayMs(nowMs: number, timeZone: string): number {
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(nowMs);
+  return Date.parse(`${day}T00:00:00Z`);
+}
+
+// The task's columns after `fields` apply over `current` (undefined = a new
+// task), converted the way the Graph mapper stores them. The refusal names the
+// offending field. Nothing is written here.
+function taskColumns(
+  fields: TaskFields, current: TaskColumns | undefined, nowMs: number, timeZone: string,
+): { ok: true; cols: TaskColumns } | { ok: false; field: string } {
+  const cols: TaskColumns = current ?? {
+    status: "notStarted", title: "", body_plain: null, body_content: null, body_type: null,
+    due_at: null, completed_at: null, start_at: null, reminder_at: null, is_reminder_on: null,
+    importance: null, categories_json: null, recurrence_json: null,
+  };
+  if (fields.title !== undefined) cols.title = fields.title;
+  if (fields.body !== undefined) {
+    cols.body_content = fields.body;
+    cols.body_type = "text";
+    cols.body_plain = fields.body;
+  }
+  for (const [field, col, convert] of [
+    ["due", "due_at", toGraphDate],
+    ["start", "start_at", toGraphDate],
+    ["reminder", "reminder_at", toGraphDateTime],
+  ] as const) {
+    const v = fields[field];
+    if (v === undefined) continue;
+    if (v === null) { cols[col] = null; continue; }
+    const converted = convert(v, timeZone);
+    if (!converted) return { ok: false, field };
+    cols[col] = dateMs(converted.dateTime);
+  }
+  if (fields.importance !== undefined) cols.importance = fields.importance;
+  if (fields.isReminderOn !== undefined) cols.is_reminder_on = fields.isReminderOn ? 1 : 0;
+  if (fields.categories !== undefined) cols.categories_json = fields.categories.length ? JSON.stringify(fields.categories) : null;
+  if (fields.recurrence !== undefined) cols.recurrence_json = fields.recurrence ? JSON.stringify(fields.recurrence) : null;
+
+  // A backdate implies completion unless the caller set a status.
+  const status = fields.status ?? (fields.completed_date ? "completed" : undefined);
+  if (status !== undefined) cols.status = status;
+  if (fields.completed_date !== undefined && fields.completed_date !== null) {
+    const done = toGraphDate(fields.completed_date, "UTC");
+    if (!done) return { ok: false, field: "completed_date" };
+    cols.completed_at = dateMs(done.dateTime);
+  } else if (fields.completed_date === null || cols.status !== "completed") {
+    cols.completed_at = null;
+  } else if (cols.completed_at === null) {
+    cols.completed_at = todayMs(nowMs, timeZone);
+  }
+  return { ok: true, cols };
+}
+
+const TASK_WRITE_COLUMNS = [
+  "status", "title", "body_plain", "body_content", "body_type", "due_at", "completed_at", "start_at",
+  "reminder_at", "is_reminder_on", "importance", "categories_json", "recurrence_json",
+] as const;
+
+function insertRuleLink(sql: SqlDb, link: RuleLink, taskId: string, listId: string, nowMs: number): void {
+  claimSid(sql, "link", link.sid, nowMs);
+  sql.exec(
+    "INSERT INTO linked_resources (link_id, task_id, list_id, web_url, display_name) VALUES (?, ?, ?, ?, ?)",
+    link.sid, taskId, listId, link.url, link.title,
+  );
 }
 
 export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDeps): LocalResult {
@@ -112,6 +207,72 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
       sql.exec("UPDATE lists SET group_id = NULL WHERE group_id = ?", change.group);
       sql.exec("DELETE FROM list_groups WHERE group_id = ?", change.group);
       return { ok: true, key: change.group };
+    }
+     case "task.create": {
+      if (!change.sid) return invalid("sid");
+      if (!exists(sql, "lists", "list_id", change.list)) return notFound("list");
+      const made = taskColumns(change.fields, undefined, change.now_ms, deps.timeZone);
+      if (!made.ok) return invalid(made.field);
+      if (change.rule_link && !change.rule_link.sid) return invalid("rule_link");
+      if (change.rule_link && !sidFree(sql, "link", change.rule_link.sid)) return { ok: false, reason: "sid_in_use" };
+      if (made.cols.recurrence_json && made.cols.status === "completed") throw new Error("recurrence not implemented: completing a recurring task (Task 4)");
+      if (!claimSid(sql, "task", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
+      const c = made.cols;
+      // checklist_synced_at marks the steps, links and attachments as known:
+      // in local mode the index is the only copy.
+      sql.exec(
+        `INSERT INTO tasks (task_id, list_id, ${TASK_WRITE_COLUMNS.join(", ")}, created_at, modified_at,
+           has_checklist, has_attachments, order_datetime, checklist_synced_at)
+         VALUES (?, ?, ${TASK_WRITE_COLUMNS.map(() => "?").join(", ")}, ?, ?, 0, 0, ?, ?)`,
+        change.sid, change.list, ...TASK_WRITE_COLUMNS.map((k) => c[k]), change.now_ms, change.now_ms, change.order, change.now_ms,
+      );
+      if (change.rule_link) insertRuleLink(sql, change.rule_link, change.sid, change.list, nowMs);
+      return { ok: true, key: change.sid };
+    }
+    case "task.update": {
+      const row = sql.exec<TaskColumns & { list_id: string }>(
+        `SELECT list_id, ${TASK_WRITE_COLUMNS.join(", ")} FROM tasks WHERE task_id = ?`, change.task,
+      ).toArray()[0];
+      if (!row) return notFound();
+      const made = taskColumns(change.fields, { ...row }, change.now_ms, deps.timeZone);
+      if (!made.ok) return invalid(made.field);
+      if (change.rule_link && !change.rule_link.sid) return invalid("rule_link");
+      if (change.rule_link && !sidFree(sql, "link", change.rule_link.sid)) return { ok: false, reason: "sid_in_use" };
+      const c = made.cols;
+      if (c.recurrence_json && c.status === "completed" && row.status !== "completed") {
+        throw new Error("recurrence not implemented: completing a recurring task (Task 4)");
+      }
+      sql.exec(
+        `UPDATE tasks SET ${TASK_WRITE_COLUMNS.map((k) => `${k} = ?`).join(", ")}, modified_at = ? WHERE task_id = ?`,
+        ...TASK_WRITE_COLUMNS.map((k) => c[k]), change.now_ms, change.task,
+      );
+      if (change.rule_link) insertRuleLink(sql, change.rule_link, change.task, row.list_id, nowMs);
+      return { ok: true, key: change.task };
+    }
+    case "task.delete": {
+      if (!exists(sql, "tasks", "task_id", change.task)) return notFound();
+      // Children first; the delete triggers log the task as deleted. Blob bytes
+      // behind attachment rows are the caller's job.
+      for (const table of ["checklist_items", "linked_resources", "attachments"]) {
+        sql.exec(`DELETE FROM ${table} WHERE task_id = ?`, change.task);
+      }
+      sql.exec("DELETE FROM tasks WHERE task_id = ?", change.task);
+      return { ok: true, key: change.task };
+    }
+    case "task.move": {
+      if (!exists(sql, "tasks", "task_id", change.task)) return notFound();
+      if (!exists(sql, "lists", "list_id", change.list)) return notFound("list");
+      // Same key, same sid: only the list changes, on the task and every child row.
+      sql.exec("UPDATE tasks SET list_id = ? WHERE task_id = ?", change.list, change.task);
+      for (const table of ["checklist_items", "linked_resources", "attachments"]) {
+        sql.exec(`UPDATE ${table} SET list_id = ? WHERE task_id = ?`, change.list, change.task);
+      }
+      return { ok: true, key: change.task };
+    }
+    case "task.order": {
+      if (!exists(sql, "tasks", "task_id", change.task)) return notFound();
+      sql.exec("UPDATE tasks SET order_datetime = ? WHERE task_id = ?", change.order, change.task);
+      return { ok: true, key: change.task };
     }
   }
 }

@@ -2400,7 +2400,10 @@ export class IndexCore implements TokenProvider {
   async applyLocal(change: LocalChange): Promise<LocalResult> {
     if ((await this.syncSource()).stored !== "local") return { ok: false, reason: "not_local" };
     return this.#transact(() =>
-      applyLocalChange(this.#sql, change, { mintSid: () => crypto.randomUUID().replaceAll("-", "") }),
+      applyLocalChange(this.#sql, change, {
+        mintSid: () => crypto.randomUUID().replaceAll("-", ""),
+        timeZone: this.#env.TIMEZONE,
+      }),
     );
   }
 
