@@ -31,7 +31,18 @@ export type LocalChange =
   | { op: "task.update"; task: RowKey; fields: TaskFields; now_ms: number; rule_link?: RuleLink }
   | { op: "task.delete"; task: RowKey }
   | { op: "task.move"; task: RowKey; list: RowKey }
-  | { op: "task.order"; task: RowKey; order: string };
+  | { op: "task.order"; task: RowKey; order: string }
+  | { op: "step.create"; sid: string; task: RowKey; title: string; checked: boolean; now_ms: number }
+  | { op: "step.update"; step: RowKey; title?: string; checked?: boolean; now_ms: number }
+  | { op: "step.delete"; step: RowKey }
+  | { op: "step.order"; step: RowKey; order: string }
+  | { op: "link.create"; sid: string; task: RowKey; url: string; title: string }
+  | { op: "link.update"; link: RowKey; url?: string; title?: string }
+  | { op: "link.delete"; link: RowKey }
+  // Writes only the keys present: absent leaves the value, null clears it.
+  | { op: "myday"; task: RowKey; committed_day?: string | null; committed_order?: string | null; postponed_day?: string | null }
+  | { op: "attachment.create"; sid: string; task: RowKey; name: string; size: number; content_type: string }
+  | { op: "attachment.delete"; attachment: RowKey };
 
 export type LocalResult =
   | { ok: true; key: RowKey }
@@ -216,6 +227,24 @@ function insertNextInstance(
   }
 }
 
+// The list a task is in, or undefined when the task doesn't exist.
+const listOf = (sql: SqlDb, taskId: string): string | undefined =>
+  sql.exec<{ list_id: string }>("SELECT list_id FROM tasks WHERE task_id = ?", taskId).toArray()[0]?.list_id;
+
+// After a step write: the steps are known (checklist_synced_at, a marker the
+// feed triggers ignore) and has_checklist follows whether any remain.
+function syncStepFlags(sql: SqlDb, taskId: string, nowMs: number): void {
+  sql.exec(
+    `UPDATE tasks SET checklist_synced_at = ?,
+       has_checklist = EXISTS (SELECT 1 FROM checklist_items WHERE task_id = ?) WHERE task_id = ?`,
+    nowMs, taskId, taskId,
+  );
+}
+
+type StepRow = { task_id: string; is_checked: number; checked_at: number | null };
+const stepRow = (sql: SqlDb, step: string): StepRow | undefined =>
+  sql.exec<StepRow>("SELECT task_id, is_checked, checked_at FROM checklist_items WHERE item_id = ?", step).toArray()[0];
+
 export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDeps): LocalResult {
   const nowMs = deps.nowMs ?? Date.now();
   switch (change.op) {
@@ -350,6 +379,100 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
       if (!exists(sql, "tasks", "task_id", change.task)) return notFound();
       sql.exec("UPDATE tasks SET order_datetime = ? WHERE task_id = ?", change.order, change.task);
       return { ok: true, key: change.task };
+    }
+    case "step.create": {
+      if (!change.sid) return invalid("sid");
+      const listId = listOf(sql, change.task);
+      if (listId === undefined) return notFound();
+      if (!claimSid(sql, "step", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
+      sql.exec(
+        "INSERT INTO checklist_items (item_id, task_id, list_id, display_name, is_checked, created_at, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        change.sid, change.task, listId, change.title, change.checked ? 1 : 0, change.now_ms, change.checked ? change.now_ms : null,
+      );
+      syncStepFlags(sql, change.task, change.now_ms);
+      return { ok: true, key: change.sid };
+    }
+    case "step.update": {
+      const row = stepRow(sql, change.step);
+      if (!row) return notFound();
+      const sets: string[] = [];
+      const params: Array<string | number | null> = [];
+      if (change.title !== undefined) { sets.push("display_name = ?"); params.push(change.title); }
+      if (change.checked !== undefined) {
+        sets.push("is_checked = ?", "checked_at = ?");
+        // Checking an already checked step keeps the moment it was first checked.
+        params.push(change.checked ? 1 : 0, change.checked ? (row.is_checked ? row.checked_at ?? change.now_ms : change.now_ms) : null);
+      }
+      if (sets.length) sql.exec(`UPDATE checklist_items SET ${sets.join(", ")} WHERE item_id = ?`, ...params, change.step);
+      syncStepFlags(sql, row.task_id, change.now_ms);
+      return { ok: true, key: change.step };
+    }
+    case "step.delete": {
+      const row = stepRow(sql, change.step);
+      if (!row) return notFound();
+      sql.exec("DELETE FROM checklist_items WHERE item_id = ?", change.step);
+      syncStepFlags(sql, row.task_id, nowMs);
+      return { ok: true, key: change.step };
+    }
+    case "step.order": {
+      if (!stepRow(sql, change.step)) return notFound();
+      sql.exec("UPDATE checklist_items SET order_datetime = ? WHERE item_id = ?", change.order, change.step);
+      return { ok: true, key: change.step };
+    }
+    case "link.create": {
+      if (!change.sid) return invalid("sid");
+      const listId = listOf(sql, change.task);
+      if (listId === undefined) return notFound();
+      if (!claimSid(sql, "link", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
+      insertRuleLink(sql, { sid: change.sid, url: change.url, title: change.title }, change.task, listId, nowMs);
+      return { ok: true, key: change.sid };
+    }
+    case "link.update": {
+      if (!exists(sql, "linked_resources", "link_id", change.link)) return notFound();
+      const sets: string[] = [];
+      const params: string[] = [];
+      if (change.url !== undefined) { sets.push("web_url = ?"); params.push(change.url); }
+      if (change.title !== undefined) { sets.push("display_name = ?"); params.push(change.title); }
+      if (sets.length) sql.exec(`UPDATE linked_resources SET ${sets.join(", ")} WHERE link_id = ?`, ...params, change.link);
+      return { ok: true, key: change.link };
+    }
+    case "link.delete": {
+      if (!exists(sql, "linked_resources", "link_id", change.link)) return notFound();
+      sql.exec("DELETE FROM linked_resources WHERE link_id = ?", change.link);
+      return { ok: true, key: change.link };
+    }
+    case "myday": {
+      if (!exists(sql, "tasks", "task_id", change.task)) return notFound();
+      const sets: string[] = [];
+      const params: Array<string | null> = [];
+      for (const k of ["committed_day", "committed_order", "postponed_day"] as const) {
+        const v = change[k];
+        if (v !== undefined) { sets.push(`${k} = ?`); params.push(v); }
+      }
+      if (sets.length) sql.exec(`UPDATE tasks SET ${sets.join(", ")} WHERE task_id = ?`, ...params, change.task);
+      return { ok: true, key: change.task };
+    }
+    case "attachment.create": {
+      if (!change.sid) return invalid("sid");
+      const listId = listOf(sql, change.task);
+      if (listId === undefined) return notFound();
+      if (!claimSid(sql, "attachment", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
+      sql.exec(
+        "INSERT INTO attachments (attachment_id, task_id, list_id, name, size, content_type, kind, modified_at) VALUES (?, ?, ?, ?, ?, ?, 'file', ?)",
+        change.sid, change.task, listId, change.name, change.size, change.content_type, nowMs,
+      );
+      sql.exec("UPDATE tasks SET has_attachments = 1 WHERE task_id = ?", change.task);
+      return { ok: true, key: change.sid };
+    }
+    case "attachment.delete": {
+      const row = sql.exec<{ task_id: string }>("SELECT task_id FROM attachments WHERE attachment_id = ?", change.attachment).toArray()[0];
+      if (!row) return notFound();
+      sql.exec("DELETE FROM attachments WHERE attachment_id = ?", change.attachment);
+      sql.exec(
+        "UPDATE tasks SET has_attachments = EXISTS (SELECT 1 FROM attachments WHERE task_id = ?) WHERE task_id = ?",
+        row.task_id, row.task_id,
+      );
+      return { ok: true, key: change.attachment };
     }
   }
 }
