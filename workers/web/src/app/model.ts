@@ -683,6 +683,20 @@ export function linkify(text: string): TextPart[] {
 /** Where the browser downloads an attachment (the BFF's read-only proxy). */
 export const attachmentHref = (id: string) => `/bff/api/attachments/${encodeURIComponent(id)}`;
 
+/**
+ * The image types the page previews: the ones the BFF passes through with
+ * their own Content-Type (bff/api.ts RASTER_TYPES). It sends any other type as
+ * application/octet-stream, which an <img> can't show. SVG is left out on
+ * purpose: it can carry script.
+ */
+export const PREVIEW_TYPES: readonly string[] = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+
+/** Whether an attachment with this content type opens in the image preview. */
+export function canPreview(contentType: string | null): boolean {
+  if (contentType === null) return false;
+  return PREVIEW_TYPES.includes(contentType.split(";")[0].trim().toLowerCase());
+}
+
 /** A file size as the Mac app shows it: "325 bytes", "48 KB", "2.4 MB". */
 export function sizeLabel(bytes: number | null): string | null {
   if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return null;

@@ -9,6 +9,7 @@ import type { Edits } from "../edits.ts";
 import {
   accentOf,
   attachmentHref,
+  canPreview,
   createdLabel,
   dateLabel,
   describeRecurrence,
@@ -35,6 +36,7 @@ import {
   BackIcon,
   BellIcon,
   CalendarIcon,
+  DownloadIcon,
   FileIcon,
   HomeIcon,
   LinkIcon,
@@ -63,7 +65,8 @@ import { CompleteButton, StarButton } from "./TaskRow.tsx";
  * `placeholder` stands in for it while it loads or when it didn't. A click on
  * a file calls `onOpenAttachment` instead of navigating, so the session can
  * be checked before the download starts; the link still works without
- * script. `onDeleted` runs after the task is deleted here, to close the pane.
+ * script. A click on an image calls `onPreviewAttachment` when given, and
+ * its row gets a Download button. `onDeleted` runs after the task is deleted here, to close the pane.
  * With `edits` and `stepOrder` the steps reorder by dragging. With `edits`
  * each file can be deleted; with `uploads` too, files can be added ("Add
  * file", or dropped on the pane) and the task's uploads are listed under its
@@ -76,6 +79,7 @@ export function TaskDetail({
   timeZone,
   onBack,
   onOpenAttachment,
+  onPreviewAttachment,
   edits,
   onDeleted,
   myDay,
@@ -90,6 +94,8 @@ export function TaskDetail({
   timeZone: string;
   onBack: () => void;
   onOpenAttachment: (href: string, name: string) => void;
+  /** Opens an image attachment in the preview. */
+  onPreviewAttachment?: (href: string, name: string) => void;
   edits?: Edits;
   onDeleted?: () => void;
   /** Whether the server has My Day on (capabilities.my_day); off hides the My Day row. */
@@ -321,6 +327,7 @@ export function TaskDetail({
           uploads={allUploads.filter((u) => u.taskId === t.id)}
           refused={refused.filter((r) => r.taskId === t.id)}
           onOpen={onOpenAttachment}
+          onPreview={onPreviewAttachment}
           onDelete={edits && ((a) => setConfirmFile(a))}
           onAdd={uploader && addFiles}
           onDismissUpload={(sid) => uploads?.dismiss(sid)}
@@ -423,12 +430,13 @@ const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes
  * the files refused for size, then "Add file" with `onAdd`. Hidden when it
  * would be empty.
  */
-function FilesCard({
+export function FilesCard({
   links,
   attachments,
   uploads,
   refused,
   onOpen,
+  onPreview,
   onDelete,
   onAdd,
   onDismissUpload,
@@ -439,6 +447,8 @@ function FilesCard({
   uploads: readonly Upload[];
   refused: readonly { key: number; name: string; reason: string }[];
   onOpen: (href: string, name: string) => void;
+  /** Opens an image in the preview; without it, an image downloads like any file. */
+  onPreview?: (href: string, name: string) => void;
   onDelete?: (a: { id: string; name: string }) => void;
   onAdd?: (files: Iterable<File>) => void;
   onDismissUpload: (sid: string) => void;
@@ -468,6 +478,7 @@ function FilesCard({
         const name = a.name ?? "File";
         const size = sizeLabel(a.size);
         const href = attachmentHref(a.id);
+        const preview = onPreview && canPreview(a.content_type) ? onPreview : null;
         return (
           <p key={a.id} className="detail-line file">
             <FileIcon />{" "}
@@ -476,12 +487,17 @@ function FilesCard({
               download={name}
               onClick={(e) => {
                 e.preventDefault();
-                onOpen(href, name);
+                (preview ?? onOpen)(href, name);
               }}
             >
               {name}
             </a>
             {size !== null && <span className="file-size">{size}</span>}
+            {preview && (
+              <button type="button" className="icon-button" aria-label={`Download ${name}`} onClick={() => onOpen(href, name)}>
+                <DownloadIcon />
+              </button>
+            )}
             {onDelete && (
               <button type="button" className="icon-button" aria-label={`Delete file: ${name}`} onClick={() => onDelete({ id: a.id, name })}>
                 <TrashIcon />

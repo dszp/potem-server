@@ -181,6 +181,7 @@ export function SearchDetail({
   timeZone,
   onBack,
   onOpenAttachment,
+  onPreviewAttachment,
   edits,
   myDay,
   stepOrder,
@@ -193,6 +194,7 @@ export function SearchDetail({
   timeZone: string;
   onBack: () => void;
   onOpenAttachment: (href: string, name: string) => void;
+  onPreviewAttachment: (href: string, name: string) => void;
   edits: Edits;
   myDay: boolean;
   /** Whether a mirrored task's steps can be reordered (canReorderSteps). */
@@ -203,7 +205,7 @@ export function SearchDetail({
   useStoreKey(store, { task: id });
   const source = searchDetailSource(store, id);
   const [remote, retry] = useRemote(bff, source === "server" ? `tasks/${encodeURIComponent(id)}` : null, parseTaskResponse);
-  const props = { store, id, today, timeZone, onBack, onOpenAttachment, myDay };
+  const props = { store, id, today, timeZone, onBack, onOpenAttachment, onPreviewAttachment, myDay };
   if (source === "store") return <TaskDetail {...props} edits={edits} stepOrder={stepOrder} uploads={uploads} onDeleted={onBack} />;
   if (source === "gone") return <TaskDetail {...props} placeholder={<p className="empty">This task no longer exists.</p>} />;
   switch (remote.status) {

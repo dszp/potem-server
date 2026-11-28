@@ -732,6 +732,24 @@ dialog.confirm p { margin: 0 0 16px; overflow-wrap: anywhere; }
 }
 .confirm-buttons .danger { background: var(--overdue); border-color: var(--overdue); color: var(--on-accent); }
 
+dialog.preview {
+  border: 0;
+  border-radius: 12px;
+  padding: 0;
+  max-width: 94vw;
+  max-height: 94vh;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  overflow: hidden;
+}
+dialog.preview[open] { display: flex; flex-direction: column; }
+dialog.preview::backdrop { background: rgba(0, 0, 0, 0.6); }
+.preview-bar { display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; border-bottom: 1px solid var(--separator); }
+.preview-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.preview-image { display: block; max-width: 94vw; max-height: calc(94vh - 50px); object-fit: contain; margin: auto; }
+.preview-failed { margin: 0; padding: 24px 20px; }
+
 dialog.name-prompt { width: min(92vw, 380px); box-sizing: border-box; }
 dialog.name-prompt h2 { margin: 0 0 12px; font-size: 16px; }
 .name-input {
