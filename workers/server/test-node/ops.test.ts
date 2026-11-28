@@ -16,7 +16,8 @@ import { err, ok } from "@potem/core/ops/result";
 import { createTask, moveTask, updateTask } from "@potem/core/ops/tasks";
 import { createList } from "@potem/core/ops/lists";
 import { createStep } from "@potem/core/ops/steps";
-import { reorderMyDayTask } from "@potem/core/ops/my-day";
+import { reorderMyDayTask, todayInTimeZone } from "@potem/core/ops/my-day";
+import { syncExecutor } from "@potem/core/sync/executor";
 
 const G = "https://graph.microsoft.com/v1.0/me/todo/lists";
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -189,6 +190,129 @@ describe("createStep", () => {
     // The sync API addresses a step by the sid its mirror row gets.
     expect(h.core.getChecklistItems("T1").map((i) => i.item_id)).toEqual(["c1"]);
     expect(h.core.query({} as never).rows[0]).toMatchObject({ has_checklist: 1 });
+  });
+});
+
+// To Do's "Show tasks due today in My Day" puts open tasks due today into My
+// Day without committing them; dragging one stores only CommittedOrder (seen
+// live on a test account, 2026-11-28). myday.reorder accepts them, as mover and
+// as reference, and neighbors include them so the order is right whether or not
+// a client shows them.
+describe("reorderMyDayTask with tasks due today", () => {
+  const today = todayInTimeZone("UTC");
+  const due = (d: string) => ({ dueDateTime: { dateTime: `${d}T00:00:00.0000000`, timeZone: "UTC" } });
+  const at = (hh: string) => `${today}T${hh}:00:00.000Z`;
+
+  function seeded() {
+    const patches: unknown[] = [];
+    const h = setup({
+      routes: [
+        (m, u, b) => {
+          if (m !== "PATCH" || !u.includes("substrate.office.com")) return undefined;
+          patches.push(b);
+          return json({ Id: "x", ...(b as object) });
+        },
+      ],
+    });
+    const seed = (id: string, extra: object, my: { committed_day?: string | null; committed_order?: string | null; postponed_day?: string | null }) => {
+      h.core.upsertTask(task(id, extra) as never, "L1");
+      h.core.updateMyDayFields(id, { committed_day: null, committed_order: null, postponed_day: null, ...my });
+    };
+    seed("C1", {}, { committed_day: today, committed_order: at("10") });
+    seed("C2", {}, { committed_day: today, committed_order: at("08") });
+    seed("D1", due(today), { committed_order: at("09") });
+    seed("D2", due(today), {});
+    seed("P", due(today), { postponed_day: today });
+    seed("X", { ...due(today), status: "completed" }, {});
+    seed("F", due("2099-01-01"), {});
+    return { h, patches };
+  }
+
+  it("moves an uncommitted task due today, writing only CommittedOrder", async () => {
+    const { h, patches } = seeded();
+    const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "D2", position: { kind: "after", reference_id: "C1" } });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T09:30:00.000Z` } });
+    expect(patches).toEqual([{ CommittedOrder: `${today}T09:30:00.000Z` }]);
+    expect(h.core.getMyDayFields("D2")).toEqual({ committed_day: null, committed_order: `${today}T09:30:00.000Z` });
+  });
+
+  it("anchors on an uncommitted task due today", async () => {
+    const { h, patches } = seeded();
+    const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "C2", position: { kind: "before", reference_id: "D1" } });
+    expect(r.ok).toBe(true);
+    expect(patches).toEqual([{ CommittedOrder: `${today}T09:30:00.000Z` }]);
+  });
+
+  it("still refuses a task postponed today, a completed one, and one due another day", async () => {
+    const { h, patches } = seeded();
+    for (const id of ["P", "X", "F"]) {
+      const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: id, position: { kind: "top" } });
+      expect(r, id).toMatchObject({ ok: false, reason: "task_not_on_my_day" });
+    }
+    const ref = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "C1", position: { kind: "after", reference_id: "P" } });
+    expect(ref).toMatchObject({ ok: false, reason: "reference_not_on_my_day" });
+    expect(patches).toEqual([]);
+  });
+
+  it("counts due-today tasks only for today, not for another date", async () => {
+    const { h } = seeded();
+    h.core.upsertTask(task("T2", due("2099-01-01")) as never, "L1");
+    const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "T2", date: "2099-01-01", position: { kind: "top" } });
+    expect(r).toMatchObject({ ok: false, reason: "task_not_on_my_day" });
+  });
+});
+
+// Taking a task that is only due today out of My Day: To Do clears
+// CommittedDay and sets PostponedDay to today, which hides the task from the
+// "due today" clause (seen live on a test account, 2026-11-28).
+describe("myday.remove with postponed_day", () => {
+  const today = todayInTimeZone("UTC");
+  const S = "0190a1b2c3d47e5f8a9b0000000000ff";
+  function seeded() {
+    const patches: unknown[] = [];
+    const h = setup({
+      vars: { ENABLE_MY_DAY: "true" },
+      routes: [
+        (m, u, b) => {
+          if (m !== "PATCH" || !u.includes("substrate.office.com")) return undefined;
+          patches.push(b);
+          return json({ Id: "x", ...(b as object) });
+        },
+      ],
+    });
+    h.core.upsertTask(task("T1", { dueDateTime: { dateTime: `${today}T00:00:00.0000000`, timeZone: "UTC" } }) as never, "L1");
+    return { h, patches };
+  }
+  const remove = (fields: Record<string, unknown>) => ({ op: "myday.remove" as const, sid: S, graphId: "T1", fields, ids: {} });
+
+  it("sets PostponedDay with CommittedDay cleared, and mirrors it", async () => {
+    const { h, patches } = seeded();
+    expect(await syncExecutor(h.ctx())(remove({ postponed_day: today }))).toMatchObject({ ok: true });
+    expect(patches).toEqual([{ CommittedDay: null, PostponedDay: today }]);
+    expect(h.core.getMyDayFields("T1")).toMatchObject({ committed_day: null });
+    expect((await h.core.queryMyDayReorderSet(today, "UTC", true)).rows.map((r) => r.task_id)).toEqual([]);
+  });
+
+  it("without postponed_day sends only CommittedDay, as before", async () => {
+    const { h, patches } = seeded();
+    expect(await syncExecutor(h.ctx())(remove({}))).toMatchObject({ ok: true });
+    expect(patches).toEqual([{ CommittedDay: null }]);
+  });
+
+  it.each([["not a date", "tomorrow"], ["a datetime", `${today}T00:00:00Z`], ["null", null], ["a number", 1]])(
+    "rejects %s",
+    async (_label, v) => {
+      const { h, patches } = seeded();
+      expect(await syncExecutor(h.ctx())(remove({ postponed_day: v }))).toEqual({
+        ok: false, error: "invalid_field:postponed_day", retry: false, rejected: true,
+      });
+      expect(patches).toEqual([]);
+    },
+  );
+
+  it("is advertised as my_day_due_today, with My Day", async () => {
+    expect((await seeded().h.core.syncInfo()).capabilities.my_day_due_today).toBe(true);
+    expect((await setup({ routes: [] }).core.syncInfo()).capabilities.my_day_due_today).toBe(false);
   });
 });
 

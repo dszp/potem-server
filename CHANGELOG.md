@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binding. `npm run secrets` pushes `WEB_SESSION_SECRET` for it.
 
 ### Changed
+- **`myday.reorder` and `reorder_my_day_task` accept open tasks due today** that aren't in My Day,
+  as the moved task or the reference, the way To Do does with "Show tasks due today in My Day" on.
+  Only the task's My Day order is written; it stays out of My Day for clients that don't show
+  due-today tasks. Those tasks also count as neighbours when the server computes the new order.
+- **`myday.remove` takes an optional `postponed_day`** and sets Substrate `PostponedDay` with the
+  removal, as To Do does to take a task that is only due today out of My Day. `/sync/info`
+  advertises both changes as `capabilities.my_day_due_today`.
 - **pnpm replaces npm.** `pnpm-lock.yaml` replaces `package-lock.json`, with the same package
   versions, and `package.json` names the pnpm version in `packageManager`. Run `pnpm install`
   (`corepack enable` provides pnpm), and pass a deployment's name without `--`:
