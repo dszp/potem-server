@@ -1,13 +1,88 @@
 // Pure helpers for My Day reordering. My Day is a CROSS-LIST aggregation, so the
-// neighbor set for a My Day reorder is every INCOMPLETE task committed to the
-// target day across ALL lists (keyed by CommittedOrder) — unlike reorder_task,
-// whose neighbors live in one folder. The reorder tool reads that set straight
-// from the SQLite cache (queryMyDayForDate), which has ALREADY filtered to the
-// day and dropped postponed tasks; these helpers therefore do NO day-filtering.
-// They only drop the mover, drop completed tasks, and read committed_order. The
-// ms math (computeReorder/orderToMs/msToOrder) is reused verbatim from ./reorder
-// — it is field-agnostic.
+// neighbor set for a My Day reorder is every INCOMPLETE task on the target day
+// across ALL lists (keyed by CommittedOrder) — unlike reorder_task, whose
+// neighbors live in one folder. The reorder op reads that set from the cache
+// (queryMyDayReorderSet), which has ALREADY filtered to the day, dropped
+// postponed tasks and sorted the rows the way the server shows them; these
+// helpers therefore do NO day-filtering or sorting.
+//
+// To Do keeps CommittedOrder to WHOLE SECONDS (every echoed and scanned value
+// ends ":SSZ"; seen live 2026-11-28), unlike a task's OrderDateTime, which
+// keeps sub-second digits. A millisecond midpoint is truncated on write, so
+// two neighbors one second apart, or tied, leave no value between them, and a
+// move there silently becomes a tie the tie-breaker then decides. The planner
+// below works in seconds and, when there is no room, re-spaces the neighbors.
 import { orderToMs } from "./reorder";
+
+export const MY_DAY_EDGE_GAP_S = 60;
+// Most neighbor writes one move may add. Each is a Substrate PATCH, and a
+// Worker invocation on the free plan has 50 subrequests.
+export const MY_DAY_RESPACE_MAX = 20;
+
+export interface MyDaySlotRow {
+  task_id: string;
+  list_id: string;
+  committed_order: string | null;
+}
+
+// Where the mover goes in the ordered neighbor list (mover excluded): at an
+// edge, or at insertion index `index` (0 = above the first neighbor).
+export type MyDaySlot = { kind: "top" } | { kind: "bottom" } | { kind: "at"; index: number };
+
+export type MyDayPlan =
+  | {
+      ok: true;
+      seconds: number;
+      // Neighbor writes, in the order to send them. Each keeps the list in its
+      // current order, so a failure partway leaves the order as it was.
+      respace: Array<{ task_id: string; list_id: string; seconds: number }>;
+    }
+  | { ok: false; reason: "order_precision_exhausted" };
+
+const toSeconds = (order: string | null): number | null => {
+  const ms = orderToMs(order);
+  return ms === null ? null : Math.floor(ms / 1000);
+};
+
+// CommittedOrder as To Do writes it: whole seconds, no fraction.
+export function secondsToCommittedOrder(seconds: number): string {
+  return new Date(seconds * 1000).toISOString().replace(".000Z", "Z");
+}
+
+// The mover's new value, in seconds, for `slot` among `rows`: the incomplete
+// neighbors with an order, in display order (top first). Between two
+// neighbors it takes the midpoint when one whole second lies strictly between
+// them. Otherwise it pushes the neighbors on one side outward one second at a
+// time, through any ties, until a neighbor already clears its new value, and
+// picks the side with fewer writes (upward on a tie).
+export function planMyDayMove(rows: MyDaySlotRow[], slot: MyDaySlot, nowMs: number): MyDayPlan {
+  const s = rows.map((r) => toSeconds(r.committed_order) as number);
+  const n = rows.length;
+  const nowS = Math.floor(nowMs / 1000);
+  if (slot.kind === "top" || (slot.kind === "at" && slot.index <= 0)) {
+    return { ok: true, seconds: n ? s[0] + MY_DAY_EDGE_GAP_S : nowS, respace: [] };
+  }
+  if (slot.kind === "bottom" || slot.index >= n) {
+    return { ok: true, seconds: n ? s[n - 1] - MY_DAY_EDGE_GAP_S : nowS, respace: [] };
+  }
+  const i = slot.index;
+  const hi = s[i - 1];
+  const lo = s[i];
+  if (hi - lo >= 2) return { ok: true, seconds: Math.floor((hi + lo) / 2), respace: [] };
+
+  const up: Array<{ j: number; seconds: number }> = [];
+  for (let j = i - 1, prev = lo + 1; j >= 0 && s[j] <= prev; j--) up.push({ j, seconds: ++prev });
+  const down: Array<{ j: number; seconds: number }> = [];
+  for (let j = i, prev = hi - 1; j < n && s[j] >= prev; j++) down.push({ j, seconds: --prev });
+
+  const upward = up.length <= down.length;
+  const moves = upward ? up : down;
+  if (moves.length > MY_DAY_RESPACE_MAX) return { ok: false, reason: "order_precision_exhausted" };
+  // Write the neighbor furthest from the slot first: each write then lands
+  // between its unchanged neighbor and its already-moved one.
+  const respace = [...moves].reverse().map(({ j, seconds }) => ({ task_id: rows[j].task_id, list_id: rows[j].list_id, seconds }));
+  return { ok: true, seconds: upward ? lo + 1 : hi - 1, respace };
+}
 
 // We only ever read these three columns, so accept the minimal structural shape
 // (a subset of core/index/sql.ts TaskRow) — keeps callers and tests honest without
@@ -24,19 +99,6 @@ export interface MyDayOrderRow {
 // "completed".
 export function isIncompleteRow(row: { status: string }): boolean {
   return (row.status ?? "").toLowerCase() !== "completed";
-}
-
-// CommittedOrder values (epoch ms) of every incomplete neighbor, minus the
-// moving task, with null/unparseable orders dropped (no comparable position).
-// Feed straight into computeReorder.
-export function collectMyDayNeighborOrders(
-  rows: MyDayOrderRow[],
-  excludeTaskId: string,
-): number[] {
-  return rows
-    .filter((r) => r.task_id !== excludeTaskId && isIncompleteRow(r))
-    .map((r) => orderToMs(r.committed_order))
-    .filter((ms): ms is number => ms !== null);
 }
 
 // Locate a row in the day's My Day set by Graph task id — used both to confirm

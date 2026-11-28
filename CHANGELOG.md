@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them. New dev dependencies, pinned: `@dnd-kit/core` 6.3.1, `@dnd-kit/sortable` 10.0.0,
   `@dnd-kit/utilities` 3.2.2.
 
+### Fixed
+- **A My Day drag between tied or one-second-apart tasks no longer snaps back.** To Do keeps
+  `CommittedOrder` to the whole second, so the millisecond midpoint `myday.reorder` wrote was
+  truncated into a tie and the tie-breaker put the task back where it was. The op now works in
+  whole seconds, places `before`/`after` directly beside a tied reference, and when no second is
+  free rewrites up to 20 neighbours on the side that needs fewer writes, in an order that keeps
+  the list's order if a write fails partway. More than that is refused with
+  `order_precision_exhausted`, as before.
+
 ### Security
 - **A second BFF write route, `POST /bff/api/attachments?task_id&sid&name`**, for uploads. It
   needs `X-Potem: 1` and an `Origin` equal to `WEB_ORIGIN`, exactly those three parameters

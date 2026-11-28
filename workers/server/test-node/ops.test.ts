@@ -231,16 +231,16 @@ describe("reorderMyDayTask with tasks due today", () => {
   it("moves an uncommitted task due today, writing only CommittedOrder", async () => {
     const { h, patches } = seeded();
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "D2", position: { kind: "after", reference_id: "C1" } });
-    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T09:30:00.000Z` } });
-    expect(patches).toEqual([{ CommittedOrder: `${today}T09:30:00.000Z` }]);
-    expect(h.core.getMyDayFields("D2")).toEqual({ committed_day: null, committed_order: `${today}T09:30:00.000Z` });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T09:30:00Z` } });
+    expect(patches).toEqual([{ CommittedOrder: `${today}T09:30:00Z` }]);
+    expect(h.core.getMyDayFields("D2")).toEqual({ committed_day: null, committed_order: `${today}T09:30:00Z` });
   });
 
   it("anchors on an uncommitted task due today", async () => {
     const { h, patches } = seeded();
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "C2", position: { kind: "before", reference_id: "D1" } });
     expect(r.ok).toBe(true);
-    expect(patches).toEqual([{ CommittedOrder: `${today}T09:30:00.000Z` }]);
+    expect(patches).toEqual([{ CommittedOrder: `${today}T09:30:00Z` }]);
   });
 
   it("still refuses a task postponed today, a completed one, and one due another day", async () => {
@@ -259,6 +259,92 @@ describe("reorderMyDayTask with tasks due today", () => {
     h.core.upsertTask(task("T2", due("2099-01-01")) as never, "L1");
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "T2", date: "2099-01-01", position: { kind: "top" } });
     expect(r).toMatchObject({ ok: false, reason: "task_not_on_my_day" });
+  });
+});
+
+// To Do stores CommittedOrder to whole seconds (seen live on a test account,
+// 2026-11-28: every echoed and scanned value ends ":SSZ"). A move between
+// neighbors one second apart, or tied, has no value left, so the op re-spaces
+// the side of the move that needs fewer writes, keeping the order the server
+// shows (committed_order, then order_datetime, then task_id, all descending).
+describe("reorderMyDayTask at To Do's one-second precision", () => {
+  const today = todayInTimeZone("UTC");
+  const sec = (s: number) => `${today}T05:58:${String(s).padStart(2, "0")}Z`;
+
+  function seeded(rows: Array<[id: string, second: number]>) {
+    const patches: Array<[string, unknown]> = [];
+    const h = setup({
+      routes: [
+        (m, u, b) => {
+          if (m !== "PATCH" || new URL(u).hostname !== "substrate.office.com") return undefined;
+          const id = decodeURIComponent(new URL(u).pathname.split("/").pop() ?? "");
+          patches.push([id, b]);
+          return json({ Id: id, ...(b as object) });
+        },
+      ],
+    });
+    // order_datetime falls with the seed index, so tied rows keep seed order.
+    rows.forEach(([id, s], i) => {
+      h.core.upsertTask(task(id) as never, "L1");
+      h.core.updateMyDayFields(id, {
+        committed_day: today,
+        committed_order: sec(s),
+        postponed_day: null,
+        order_datetime: new Date(Date.UTC(2026, 0, 1) - i * 1000).toISOString(),
+      });
+    });
+    const order = () => h.core.queryMyDayForDate(today).rows.map((r) => r.task_id);
+    return { h, patches, order };
+  }
+
+  // The case seen on the test account: A at :50, then B, C, D and the mover M tied at :49.
+  const tied: Array<[string, number]> = [["A", 50], ["B", 49], ["C", 49], ["D", 49], ["M", 49], ["E", 39]];
+
+  it("re-spaces upward when that side needs fewer writes", async () => {
+    const { h, patches, order } = seeded(tied);
+    const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "M", position: { kind: "after", reference_id: "A" } });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: sec(50) } });
+    expect(patches).toEqual([["A", { CommittedOrder: sec(51) }], ["M", { CommittedOrder: sec(50) }]]);
+    expect(order()).toEqual(["A", "M", "B", "C", "D", "E"]);
+  });
+
+  it("re-spaces downward when that side needs fewer writes", async () => {
+    const { h, patches, order } = seeded(tied);
+    const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "E", position: { kind: "after", reference_id: "C" } });
+    expect(r.ok).toBe(true);
+    expect(patches).toEqual([
+      ["M", { CommittedOrder: sec(46) }],
+      ["D", { CommittedOrder: sec(47) }],
+      ["E", { CommittedOrder: sec(48) }],
+    ]);
+    expect(order()).toEqual(["A", "B", "C", "E", "D", "M"]);
+  });
+
+  it("places 'before' directly above a tied reference, not above its whole tie", async () => {
+    const { h, patches, order } = seeded(tied);
+    const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "E", position: { kind: "before", reference_id: "C" } });
+    expect(r.ok).toBe(true);
+    expect(patches).toEqual([
+      ["A", { CommittedOrder: sec(52) }],
+      ["B", { CommittedOrder: sec(51) }],
+      ["E", { CommittedOrder: sec(50) }],
+    ]);
+    expect(order()).toEqual(["A", "B", "E", "C", "D", "M"]);
+  });
+
+  it("writes a whole-second midpoint when there is room", async () => {
+    const { h, patches } = seeded([["X", 13], ["Y", 10], ["M", 1]]);
+    const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "M", position: { kind: "after", reference_id: "X" } });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: sec(11) } });
+    expect(patches).toEqual([["M", { CommittedOrder: sec(11) }]]);
+  });
+
+  it("refuses, writing nothing, when re-spacing would take more than 20 writes", async () => {
+    const rows: Array<[string, number]> = Array.from({ length: 45 }, (_, i) => [`T${String(i).padStart(2, "0")}`, 30]);
+    const { h, patches } = seeded(rows);
+    const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "T44", position: { kind: "index", index: 23 } });
+    expect(r).toMatchObject({ ok: false, reason: "order_precision_exhausted" });
+    expect(patches).toEqual([]);
   });
 });
 

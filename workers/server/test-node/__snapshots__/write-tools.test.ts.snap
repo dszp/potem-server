@@ -201,7 +201,7 @@ exports[`My Day and manual-order write tools > reorder_my_day_task orders agains
     "body_preview": null,
     "categories": [],
     "committed_day": "2026-11-24",
-    "committed_order": "2026-11-24T11:30:00.000Z",
+    "committed_order": "2026-11-24T11:30:00Z",
     "completed_date": null,
     "created_date": null,
     "date": "2026-11-24",
@@ -226,7 +226,7 @@ exports[`My Day and manual-order write tools > reorder_my_day_task orders agains
 exports[`My Day and manual-order write tools > reorder_my_day_task orders against the cached day 2`] = `
 {
   "committed_day": "2026-11-24",
-  "committed_order": "2026-11-24T11:30:00.000Z",
+  "committed_order": "2026-11-24T11:30:00Z",
 }
 `;
 
@@ -276,7 +276,7 @@ exports[`My Day and manual-order write tools > reorder_my_day_task orders agains
 [
   {
     "body": {
-      "CommittedOrder": "2026-11-24T11:30:00.000Z",
+      "CommittedOrder": "2026-11-24T11:30:00Z",
     },
     "method": "PATCH",
     "url": "https://substrate.office.com/todob2/api/v1/taskfolders/L1/tasks/T1",
