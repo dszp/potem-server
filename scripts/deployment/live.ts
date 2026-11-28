@@ -8,7 +8,7 @@
 // Every response is { success, errors, result }.
 import { DeploymentRefusal, type DeploymentFile } from "./schema.ts";
 import { normalizeHost, ownFile, WRANGLER_NO_ENV, wranglerEnv } from "./checks.ts";
-import type { Runner } from "./runner.ts";
+import { wranglerCommand, type Runner } from "./runner.ts";
 
 export interface CloudflareApi {
   getWorkerKv(account: string, worker: string): Promise<{ found: false } | { found: true; kv: Record<string, string> }>;
@@ -199,7 +199,17 @@ export async function inspectLiveWorker(
   // A binding the live Worker lacks is a new binding (a template addition), so it
   // is not a mismatch by itself; but at least one file binding must match live
   // exactly, otherwise this is a different Worker that happens to share the name.
-  if (live.found && !opts.adopt) {
+  // A web Worker has no KV bindings, so a live Worker with any is a server
+  // Worker: deploying the web client over it would replace the server. --adopt
+  // doesn't override this; it exists to rebind a server's KV, not to swap kinds.
+  if (live.found && dep.kind === "web" && Object.keys(live.kv).length > 0) {
+    throw new DeploymentRefusal(
+      file,
+      "worker_name",
+      `the live Worker ${dep.worker_name} has KV bindings, so it is a server Worker; give the web deployment its own worker_name`,
+    );
+  }
+  if (live.found && !opts.adopt && dep.kind === "server") {
     const entries = Object.entries(dep.kv);
     for (const [binding, id] of entries) {
       const liveId = live.kv[binding];
@@ -276,18 +286,18 @@ export async function wranglerToken(run: Runner, dep: DeploymentFile, cwd: strin
   const refuse = (reason: string): never => {
     throw new DeploymentRefusal("wrangler", "auth token", reason);
   };
-  const res = await run("npx", ["wrangler", "auth", "token", "--json", WRANGLER_NO_ENV], { env: wranglerEnv(dep), cwd });
-  if (res.code !== 0) return refuse("could not read wrangler's login; run `npx wrangler login` and retry");
+  const res = await run(...wranglerCommand(cwd, ["auth", "token", "--json", WRANGLER_NO_ENV]), { env: wranglerEnv(dep), cwd });
+  if (res.code !== 0) return refuse("could not read wrangler's login; run `pnpm exec wrangler login` and retry");
 
   const parsed = findJsonObject(res.stdout);
-  if (!parsed || typeof parsed.type !== "string") return refuse("wrangler printed no token; run `npx wrangler login` and retry");
+  if (!parsed || typeof parsed.type !== "string") return refuse("wrangler printed no token; run `pnpm exec wrangler login` and retry");
   if (parsed.type === "api_key") {
-    return refuse("wrangler is using CLOUDFLARE_API_KEY and CLOUDFLARE_EMAIL; set CLOUDFLARE_API_TOKEN or run `npx wrangler login`");
+    return refuse("wrangler is using CLOUDFLARE_API_KEY and CLOUDFLARE_EMAIL; set CLOUDFLARE_API_TOKEN or run `pnpm exec wrangler login`");
   }
   if ((parsed.type === "oauth" || parsed.type === "api_token") && typeof parsed.token === "string" && parsed.token !== "") {
     return parsed.token;
   }
-  return refuse("wrangler printed a credential type this script cannot use; run `npx wrangler login`");
+  return refuse("wrangler printed a credential type this script cannot use; run `pnpm exec wrangler login`");
 }
 
 // The first top-level JSON object in `text` that parses, ignoring surrounding noise.

@@ -27,6 +27,7 @@ see [README.md](./README.md).
     - [9. Verify](#9-verify)
   - [Optional: custom domain](#optional-custom-domain)
   - [Optional: Cloudflare Access for the sync app](#optional-cloudflare-access-for-the-sync-app)
+  - [Web client](#web-client)
   - [Keeping sync cost down](#keeping-sync-cost-down)
   - [My Day support (optional)](#my-day-support-optional)
     - [What enabling My Day unlocks (and what it costs)](#what-enabling-my-day-unlocks-and-what-it-costs)
@@ -36,8 +37,8 @@ see [README.md](./README.md).
 
 ## Prerequisites
 
-- **Node 24.2 or later** and **npm** (Wrangler 4 is pinned in `devDependencies`). The test suite and the Node host use Node 24's built-in `node:sqlite` module.
-- A **Cloudflare account**, logged in locally (`npx wrangler login`).
+- **Node 24.2 or later** and **pnpm** (the version `packageManager` in `package.json` names; `corepack enable` installs it. Wrangler 4 is pinned in `devDependencies`). The test suite and the Node host use Node 24's built-in `node:sqlite` module.
+- A **Cloudflare account**, logged in locally (`pnpm exec wrangler login`).
 - A **Microsoft Entra app registration** — walkthrough in [Microsoft Entra app
   registration](#microsoft-entra-app-registration) below. You'll need four values:
   `MS_TENANT_ID`, `MS_CLIENT_ID`, `MS_CLIENT_SECRET`, `OWNER_EMAIL`.
@@ -179,15 +180,15 @@ registration and all four values.
 ```bash
 git clone https://github.com/dszp/potem-server.git
 cd potem-server
-npm install
+pnpm install
 ```
 
 ### 2. Create the KV namespaces and the bucket
 
 ```bash
-npx wrangler kv namespace create OAUTH_KV
-npx wrangler kv namespace create TODO_CACHE
-npx wrangler r2 bucket create <bucket-name>     # optional: the BLOBS attachment store
+pnpm exec wrangler kv namespace create OAUTH_KV
+pnpm exec wrangler kv namespace create TODO_CACHE
+pnpm exec wrangler r2 bucket create <bucket-name>     # optional: the BLOBS attachment store
 ```
 
 Each KV command prints an `id`. Keep both. The **binding names must stay exactly**
@@ -202,7 +203,7 @@ holds account-specific IDs. `<name>` is lowercase letters, digits and hyphens. T
 commands below render `workers/server/wrangler.example.jsonc` plus this folder's `deployment.jsonc` into
 a wrangler config, check it, write it to `.wrangler/deployments/<name>/rendered.json` and run
 wrangler against it. A deployment that fails a check gets no `rendered.json`, and a stale one
-is removed. `npm run render -- <name>` prints the config without writing it. There is no root
+is removed. `pnpm run render <name>` prints the config without writing it. There is no root
 `wrangler.jsonc`.
 
 ```bash
@@ -216,7 +217,7 @@ deploy there finds no deployment file, and one copied in has no `last-deployed.j
 deploy shows every setting as new.
 
 Edit `deployment.jsonc` and fill in:
-- `account_id`: your Cloudflare account ID (Dashboard → Workers, or `npx wrangler whoami`).
+- `account_id`: your Cloudflare account ID (Dashboard → Workers, or `pnpm exec wrangler whoami`).
   Wrangler takes the account from this value. The script also sets `CLOUDFLARE_ACCOUNT_ID` for
   the wrangler processes it starts, and refuses to run if your shell already sets a different one.
 - `worker_name`, `base_url` (the public https origin the Worker is reachable at) and
@@ -240,8 +241,11 @@ budget (shared across all apps in the tenant) is spoken for. (`todoTask` has no 
 per-resource cap: one subscription per list, e.g. ~38 here; if any tenant limit is ever hit, Graph
 returns `403` and that list quietly falls back to timer-only.)
 
+A deployment is a server unless `deployment.jsonc` says `"kind": "web"`, the web client Worker;
+[Web client](#web-client) describes that file, its secret and how to deploy it.
+
 The committed `workers/server/wrangler.example.jsonc` is the template for every deployment and what the test
-pool and CI read, so `npm test` works without any deployment. A new binding added there reaches
+pool and CI read, so `pnpm test` works without any deployment. A new binding added there reaches
 every deployment on its next deploy, once the deployment file supplies its ID.
 
 ### 4. Write the secrets file
@@ -251,7 +255,7 @@ cp .dev.vars.example deployments/<name>/.dev.vars
 # edit it: MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET, OWNER_EMAIL
 ```
 
-The same file feeds `npm run dev -- <name>` and `npm run secrets -- <name>` (step 6).
+The same file feeds `pnpm run dev <name>` and `pnpm run secrets <name>` (step 6).
 A value may be a literal or a **1Password secret reference** (`op://<vault>/<item>/<field>`).
 The scripts resolve references with the `op` CLI (`op signin`, or `OP_SERVICE_ACCOUNT_TOKEN`
 for CI) and pass literals through unchanged, so the file never has to hold a secret. Set
@@ -260,7 +264,7 @@ for CI) and pass literals through unchanged, so the file never has to hold a sec
 Check the deployment before anything changes:
 
 ```bash
-npm run check -- <name>
+pnpm run check <name>
 ```
 
 `check` renders the config, validates it against your other deployments and the shell, and
@@ -270,7 +274,7 @@ a deploy would detach a custom domain that is attached live but missing from `cu
 or when `workers_dev` or `preview_urls` differs from the live value. When everything passes it
 writes `rendered.json`.
 
-Run `check` before any direct `npx wrangler ... -c .wrangler/deployments/<name>/rendered.json`
+Run `check` before any direct `pnpm exec wrangler ... -c .wrangler/deployments/<name>/rendered.json`
 command (KV keys, `secret list`, `delete`). Those commands get no account or identity checks
 beyond that `check`, so run them from a shell where `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ENV`
 and `WRANGLER_CI_OVERRIDE_NAME` are unset, and keep those variables out of a root `.env` or
@@ -280,7 +284,7 @@ answer before the first deploy.
 ### 5. Deploy
 
 ```bash
-npm run deploy -- <name>
+pnpm run deploy <name>
 ```
 
 The first deploy shows the vars and bindings it will send (and, for a Worker that already
@@ -290,7 +294,7 @@ changes `workers_dev` or `preview_urls` from the live value; `--non-interactive`
 interactive terminal (stdin and stdout on a TTY, `CI` unset). From a script, pass
 `--non-interactive`, which refuses any config change you haven't seen on an earlier
 interactive deploy. Pass `--adopt` only to take over an existing Worker whose KV bindings
-don't match this deployment's file. `npm run dry-run -- <name>` builds without uploading.
+don't match this deployment's file. `pnpm run dry-run <name>` builds without uploading.
 
 Note the deployed URL and the **Current Version ID** (your rollback reference). The script
 records the config it deployed in `deployments/<name>/last-deployed.json` and shows the
@@ -299,14 +303,14 @@ difference at the next deploy.
 ### 6. Push the secrets
 
 ```bash
-npm run secrets -- <name>
+pnpm run secrets <name>
 ```
 
 The Worker must already be deployed: `secrets` refuses to run until it exists, because
 `wrangler secret put` would otherwise create an empty draft Worker. It resolves every
 non-empty secret first, then pipes each to `wrangler secret put` over stdin, so values never
 appear in argv, the environment, terminal scrollback or AI transcripts. Verify with
-`npx wrangler secret list -c .wrangler/deployments/<name>/rendered.json`.
+`pnpm exec wrangler secret list -c .wrangler/deployments/<name>/rendered.json`.
 
 **Optional: enable web attachment uploads.** To use `create_upload_link` / the `/upload`
 endpoint, set `base_url` in `deployment.jsonc` (step 3) to this Worker's real public
@@ -359,7 +363,7 @@ The sync API (`/api/v1/*`) and the app's sign-in path (`/app/signin`) can sit be
 Cloudflare Access as a second gate in front of OAuth. MCP clients aren't affected:
 `/mcp` and the OAuth endpoints stay outside Access. The server-side check is off until
 you set both variables. Set them under `vars` in `deployment.jsonc`
-and run `npm run deploy -- <name>`; they default to empty, which leaves Access off.
+and run `pnpm run deploy <name>`; they default to empty, which leaves Access off.
 
 | Variable | Value |
 |---|---|
@@ -377,6 +381,114 @@ lists the steps under **Turning it on**.
 For the app's `https` sign-in callback, the Worker can also serve
 `/.well-known/apple-app-site-association`. Set `APPLE_TEAM_ID` (the 10-character Apple
 team ID) and `APPLE_BUNDLE_IDS` (comma-separated bundle IDs). Unset, the path is a 404.
+
+## Web client
+
+The web client is a second Worker, `workers/web`, that serves the Potem web app and signs in to
+your server on your behalf. It shows lists, tasks, task detail and search, and edits tasks: it
+adds and deletes them, moves them between lists, and changes titles, notes, due dates,
+reminders, importance, steps, completion and My Day. Edits go to the server's sync API
+through one `POST` route, `/bff/api/sync/mutations`, and the page asks before you close a tab
+with unsent edits. Sign out first sends unsent edits for up to 3 seconds, then discards what is
+left. An HTML note is read-only in the web client; edit it in the app. The rest of that task
+can still be edited. The browser never holds a Microsoft or server token. The Worker
+keeps the tokens in a sealed, HttpOnly cookie and forwards a fixed set of `GET` requests, and
+that one `POST`, to the server's sync API. Editing needs no new variable, secret or binding: a
+web deployment that already works edits after you deploy this version.
+
+Live updates need nothing configured either: the page keeps a WebSocket open to the web
+Worker's `/bff/socket`, which relays the server's push socket, so a change made in the app or
+on another device shows up within seconds. If the socket can't connect, the page polls every
+30 seconds instead. A relayed socket is one Worker invocation that lasts as long as the page
+stays open. On Workers Paid that costs a request plus a little CPU per message. On the Free
+plan the invocation's CPU limit may end the socket after a while; the page reconnects and falls
+back to the 30-second poll, so nothing breaks. The Node web host (a later milestone) will need
+its own socket relay, because the Cloudflare one uses the Workers WebSocket API.
+
+**Before you start**
+
+- A deployed server (steps 1 to 9 above), reachable over https. The web Worker needs its origin.
+- A hostname for the web Worker, for example `todo-web.example.com`, on a zone in your Cloudflare
+  account. The cookies are bound to that exact host, so use one hostname only. The Worker sends
+  `Strict-Transport-Security: max-age=31536000` for that host only (no `includeSubDomains` or
+  `preload`), so browsers that have visited it refuse plain http to it for a year.
+- Optional: put Cloudflare Access in front of that hostname as a second gate. Add a bypass
+  policy for `/robots.txt` so crawlers see the Worker's `Disallow: /`.
+
+**Describe the deployment**
+
+Create `deployments/<name>/deployment.jsonc` with `"kind": "web"`. A web deployment has no `kv`
+or `r2` (leave them out), and `base_url` becomes the Worker's own origin:
+
+```jsonc
+{
+  "kind": "web",
+  "account_id": "00000000000000000000000000000000",
+  "worker_name": "potem-web",
+  "base_url": "https://todo-web.example.com",
+  "workers_dev": false,
+  "preview_urls": false,
+  "custom_domains": ["todo-web.example.com"],
+  "vars": {
+    "SERVER_ORIGIN": "https://todo.example.com"
+  },
+  // Optional, same account only: the server Worker's name. The web Worker then
+  // reaches the server through a service binding instead of the public network.
+  "server_service": "potem-server"
+}
+```
+
+`SERVER_ORIGIN` is an https origin with no path or trailing slash. Three more vars are optional:
+`WEB_SESSION_MAX_HOURS` (default `12`) is the longest a sign-in lasts, and
+`WEB_SESSION_IDLE_MINUTES` (default `60`) is how long a browser can sit idle before it must
+sign in again. Both are positive whole numbers. `WEB_ICON` picks the app icon the page and the
+browser tab show: `blue` (the default) or `teal`, for a development deployment, like the apps'
+Dev builds.
+
+**The secret**
+
+`WEB_SESSION_SECRET` seals the cookies. It must be at least 32 bytes; the Worker answers every
+request with `503` until it is. Generate one and put it in `deployments/<name>/.dev.vars`:
+
+```bash
+echo "WEB_SESSION_SECRET=$(openssl rand -base64 48)" >> deployments/<name>/.dev.vars
+```
+
+A value may also be an `op://` reference, as for the server's secrets. Changing the secret signs
+every browser out, because no cookie unseals under the new key.
+
+**Deploy**
+
+```bash
+pnpm run check <name>      # validates the file and reads the live Worker
+pnpm run deploy <name>     # builds the app; the first deploy asks you to confirm, in a terminal
+pnpm run secrets <name>    # pushes WEB_SESSION_SECRET; refuses until the Worker exists
+```
+
+Open the Worker's hostname. The first visit shows a signed-out page with a **Sign in** link.
+Select it to go to the server's consent page, which names the client "Potem Web" and shows the
+web hostname. Approve it, then sign in with Microsoft if asked. Each browser registers its own client with the server, so a second browser
+gets its own consent page and signing in there does not end the first one's session.
+
+**Signing out**
+
+Sign out in the app: it revokes that browser's grant on the server and clears the cookie.
+`revoke_all_connections` on the server changes the grant epoch, which every grant must match,
+so it also ends every web session; each browser's next request is refused and it signs in
+again.
+
+Without a sign-out, the cookie stops working at the session limits (`WEB_SESSION_MAX_HOURS`
+after sign-in, or `WEB_SESSION_IDLE_MINUTES` without use), and an open page signs itself out at
+the same moments. The grant on the server outlives the cookie: it lasts until its refresh token
+lapses, 14 days after the session's last refresh (30 days after sign-in if it was never
+refreshed), and the server refuses any grant more than 90 days after sign-in. Sign out to end
+it at once.
+
+**With Cloudflare Access on the web hostname**
+
+When the Access session for the web hostname expires, the page's requests to the Worker fail
+and the page shows its error screen. Reload the page: the reload goes through Access, which asks
+you to sign in again if its policy requires it.
 
 ## Keeping sync cost down
 
@@ -441,7 +553,7 @@ To turn it on:
 1. Add the **Office 365 Exchange Online → `Tasks.ReadWrite`** delegated permission to
    the Entra app via the Manifest (see [API permissions](#2-api-permissions) above) and
    grant admin consent.
-2. Set `"ENABLE_MY_DAY": "true"` under `vars` in `deployment.jsonc` and run `npm run deploy -- <name>`.
+2. Set `"ENABLE_MY_DAY": "true"` under `vars` in `deployment.jsonc` and run `pnpm run deploy <name>`.
 3. **Re-run `/authorize`.** Enabling the flag widens the consent request to include the
    Exchange Online scope; a single consent screen now covers both resources. Without a
    fresh authorize, the existing refresh token has Graph consent only and My Day calls
@@ -521,21 +633,21 @@ official To Do client's network calls. Microsoft may change it without notice.
 | **My Day tools return `my_day_unavailable`** | The Exchange Online `Tasks.ReadWrite` permission isn't consented/granted. Add it via the Manifest + admin consent (see [My Day support](#my-day-support-optional)), then re-run `/authorize`. |
 | **`add_to_my_day` returns `ok:true` but the task doesn't appear in the app** | A task whose `PostponedDay == today` is suppressed from My Day even with `CommittedDay` set. `add_to_my_day` clears `PostponedDay` automatically, so this is handled — if you see it, confirm you're on the current deploy (the response includes `"postponed_day_raw": null` on success). |
 | **`list_my_day_tasks` is slow, or returns `substrate_429` / partial results (`folders_errored > 0`)** | It walks every list one folder at a time to stay under EXO's `MailboxConcurrency` cap (parallel fan-out trips `429 ApplicationThrottled`). On accounts with many/large lists it's inherently slow — `add`/`remove` are single-call and fast. A non-zero `folders_errored` means some folders were skipped (throttle/transient); retry. This is the case for the deferred SQLite-`CommittedDay` indexing optimization. |
-| **403 at `/authorize`** ("not the owner") | The signed-in Microsoft account doesn't match `OWNER_EMAIL`. Re-check the secret (`npx wrangler secret list -c .wrangler/deployments/<name>/rendered.json`), re-push, and re-authorize. Switching accounts = update `OWNER_EMAIL` first. |
+| **403 at `/authorize`** ("not the owner") | The signed-in Microsoft account doesn't match `OWNER_EMAIL`. Re-check the secret (`pnpm exec wrangler secret list -c .wrangler/deployments/<name>/rendered.json`), re-push, and re-authorize. Switching accounts = update `OWNER_EMAIL` first. |
 | **`SqlError: Exceeded allowed rows written in Durable Objects free tier`** (every call 500s) | The account's daily DO rows-written budget is exhausted (see [the plan note](#a-note-on-the-cloudflare-plan-free-vs-paid)). Upgrade to Workers Paid, or wait for the daily UTC reset, then reduce future cost via `sync_flagged_emails`/`no_sync`. |
 | **`sync_status` never reaches `all_idle`** | A large baseline is still draining (normal — let the cron run), or a resource shows `status: "error"` with a `last_error`. A `sync_disabled` resource is intentionally skipped (`no_sync` / default-skipped `flaggedEmails`) and excluded from `all_idle`. |
 | **Tools return empty right after deploy** | The index is still warming. `query_tasks`/`search_tasks` are empty until the first baseline lands; retry shortly or check `sync_status`. |
 | **Claude.ai can't reconnect after changes** | Clear the Claude.ai-side OAuth grants (DCR sessions) — see [README → Reset](./README.md#reset) — then re-add the connector. |
 | **Switched Microsoft accounts and data looks wiped** | Expected: the identity-change auto-wipe clears the prior account's index + tokens + aliases (see [README → Identity-change auto-wipe](./README.md#identity-change-auto-wipe-built-in)). The new account re-baselines on the next sync. |
-| **Local `tsc` errors about `Env` / bindings** | The binding types live in the gitignored, generated `worker-configuration.d.ts`. Run `npm run types` (it reads `workers/server/wrangler.example.jsonc`, as CI does) after any change to the example's bindings. |
+| **Local `tsc` errors about `Env` / bindings** | The binding types live in the gitignored, generated `worker-configuration.d.ts`. Run `pnpm run types` (it reads `workers/server/wrangler.example.jsonc`, as CI does) after any change to the example's bindings. |
 
 ## Local development
 
 ```bash
-npm run types             # (re)generate worker-configuration.d.ts from workers/server/wrangler.example.jsonc
-npx tsc --noEmit          # typecheck
-npm test                  # vitest (uses workers/server/wrangler.example.jsonc; no secrets needed)
-npm run dev -- <name>     # local Worker using deployments/<name>/.dev.vars
+pnpm run types             # (re)generate worker-configuration.d.ts from workers/server/wrangler.example.jsonc
+pnpm exec tsc --noEmit          # typecheck
+pnpm test                  # vitest (uses workers/server/wrangler.example.jsonc; no secrets needed)
+pnpm run dev <name>     # local Worker using deployments/<name>/.dev.vars
 ```
 
 ## Reset and teardown

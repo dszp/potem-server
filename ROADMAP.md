@@ -544,14 +544,43 @@ potem-server/
   workers/<adapter>/    section 13
 ```
 
-`packages/core` and `workers/server` are in place (2026-11-27). It is still one npm
+`packages/core` and `workers/server` are in place (2026-11-27). It is still one pnpm
 package, with one `package.json` and lockfile at the root; code outside `packages/core`
 imports it as `@potem/core/<path>` through a `paths` alias in `tsconfig.json` and a matching
 vitest alias, so there is no workspace to publish or link. `workers/web` is started
 (2026-11-27): a framework-free sync engine in `workers/web/src/sync` (mirror store, pull
 loop, smart lists and local search per `docs/SYNC-API.md` section 4.10) and a React spike
-in `workers/web/spike` that renders a synthetic feed. It has no Worker yet and is not
-deployed.
+in `workers/web/spike` that renders a synthetic feed. The web client's milestone 2 (read-only)
+is built: a Worker (`workers/web/src/hosts/cloudflare`), a backend-for-frontend that signs in to the
+server as an OAuth client and proxies an allowlist of `GET` requests (`workers/web/src/bff`), and a
+React app with the sidebar, smart lists, lists, task detail and search (`workers/web/src/app`), plus
+a `web` deployment kind. Deploying it is a separate step; see DEPLOYMENT.md, "Web client". Milestone 3a (task
+edits) is built: adding, deleting and moving tasks between lists, and titles, notes, due dates,
+reminders, importance, steps, completion and My Day, sent as sync mutations through an outbox. Milestone 4 (live updates) is built: the page keeps
+a socket to the BFF's `/bff/socket`, which relays the server's push socket, and pulls when it is
+told something changed; the 30-second poll runs only while the socket isn't open. Next, 3b: lists and groups, drag reorder, uploads and the repeat
+editor, and a Light/Dark/System theme toggle; then a persistent mirror with an installable PWA, and a Node host.
+
+**Dated updates above an HTML note (web client, later idea from the owner).** A task whose note
+is HTML, such as a flagged email, is read-only in the web client. This adds a plain-text section
+above the HTML for dated updates and leaves the HTML itself untouched. The client sends an
+`html` body made of a marked block of escaped text followed by the original HTML, unchanged.
+Risk: the body is one field and the newest whole value wins (SYNC-API section 6), so the client
+must build it from the freshest copy of the body, and an edit made elsewhere at the same time
+can be overwritten.
+
+**Search text out of URLs (web client, later).** Today the search text is part of the page URL
+(`/search?q=…`) and of the request the page sends (`/bff/api/search?q=…`). So it stays in the
+browser's history and autocomplete after sign-out, and it reaches the web Worker's and the
+server's request logs. Three changes remove it:
+
+- The page keeps the query in `history.state` instead of the URL. Back and forward still
+  restore it, a reload clears it, and the URL becomes plain `/search`.
+- The server accepts `POST /api/v1/search` with the query in a JSON body, alongside the current
+  `GET`. This is a contract change in `docs/SYNC-API.md` for every client; the Apple apps can
+  move to it too. The web Worker proxies that one `POST` (CSRF-checked like its other `POST`s).
+- `GET /search?q=` stays for older clients, and the server logs that route's path without its
+  query string.
 
 The web UI lives here, not with the apps, because it is TypeScript and imports the sync
 API types directly. The app repository is named for its platform (`potem-apple`); an
@@ -627,7 +656,7 @@ the owner deploys them to different Cloudflare accounts from this one repository
 now works through named deployments. A deployment is a gitignored folder,
 `deployments/<name>/`, whose `deployment.jsonc` holds the account ID, Worker name,
 hostname, bindings and var overrides (`deployment.example.jsonc` shows the shape).
-`npm run deploy -- <name>` renders `workers/server/wrangler.example.jsonc` plus that file into a wrangler
+`pnpm run deploy <name>` renders `workers/server/wrangler.example.jsonc` plus that file into a wrangler
 config and deploys it, and `check`, `dry-run`, `secrets`, `dev`, `tail` and `render` take
 the same name. A new binding is added once, in the example. The root `wrangler.jsonc` and
 `scripts/push-secrets.sh` are gone.

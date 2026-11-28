@@ -235,7 +235,7 @@ exports[`My Day and manual-order write tools > reorder_my_day_task orders agains
   "isError": true,
   "result": {
     "date": "2026-11-24",
-    "hint": "Add the task to My Day for this date first (add_to_my_day), pass the correct \`date\`, or wait for the My Day cache to warm.",
+    "hint": "Add the task to My Day for this date first (add_to_my_day), pass the correct \`date\`, or wait for the My Day cache to warm. An open task due today counts as on today's My Day.",
     "ok": false,
     "reason": "task_not_on_my_day",
     "task_id": "T9",

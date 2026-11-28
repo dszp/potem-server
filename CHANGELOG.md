@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] – 2026-11-28
+
+### Added
+- **Live updates in the web client** (milestone 4): the page keeps a WebSocket open to the BFF's
+  new `/bff/socket`, which relays the server's push socket, and pulls when told something
+  changed. The 30-second poll runs only while the socket isn't open, and a page hidden for more
+  than 5 minutes closes its socket. No new variable, binding or secret.
+- **The web client edits tasks** (milestone 3a): adding and deleting tasks, moving them between
+  lists, and titles, notes, due dates, reminders, importance, steps, completion and My Day. Edits
+  queue in an outbox and go to the server as sync mutations through `POST /bff/api/sync/mutations`,
+  the BFF's one write route. An HTML note stays read-only; the rest of that task can be edited.
+- **Web client Worker, read-only** (`workers/web`): a backend-for-frontend that signs in to the
+  server as its own OAuth client (tokens stay in a sealed cookie) and proxies an allowlist of
+  `GET` requests, and a React app with smart lists, lists, task detail and search. Setup is in
+  DEPLOYMENT.md, "Web client".
+- **`web` deployment kind**: `"kind": "web"` in `deployment.jsonc` renders
+  `workers/web/wrangler.example.jsonc`, with `vars.SERVER_ORIGIN` and an optional `server_service`
+  binding. `npm run secrets` pushes `WEB_SESSION_SECRET` for it.
+
+### Changed
+- **`myday.reorder` and `reorder_my_day_task` accept open tasks due today** that aren't in My Day,
+  as the moved task or the reference, the way To Do does with "Show tasks due today in My Day" on.
+  Only the task's My Day order is written; it stays out of My Day for clients that don't show
+  due-today tasks. Those tasks also count as neighbours when the server computes the new order.
+- **`myday.remove` takes an optional `postponed_day`** and sets Substrate `PostponedDay` with the
+  removal, as To Do does to take a task that is only due today out of My Day. `/sync/info`
+  advertises both changes as `capabilities.my_day_due_today`.
+- **pnpm replaces npm.** `pnpm-lock.yaml` replaces `package-lock.json`, with the same package
+  versions, and `package.json` names the pnpm version in `packageManager`. Run `pnpm install`
+  (`corepack enable` provides pnpm), and pass a deployment's name without `--`:
+  `pnpm run deploy <name>`. `pnpm run` refuses while `node_modules` doesn't match the lockfile.
+  The deployment scripts run wrangler from `node_modules` directly instead of through `npx`.
+  The Node host image installs its runtime dependencies with pnpm in a separate stage.
+
+### Security
+- **The web session's idle timer moves only on user activity.** `last_seen` is updated by
+  `GET /bff/session` with `X-Potem-Activity: 1`, which the page sends after activity (at most
+  once a minute). Refreshes and plain session reads no longer move it, so the page's automatic
+  refreshes can't keep an unattended session signed in.
+
 ## [0.19.1] – 2026-11-27
 
 ### Added

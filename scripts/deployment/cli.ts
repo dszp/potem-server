@@ -21,7 +21,7 @@ import {
   wranglerEnv,
 } from "./checks.ts";
 import {
-  SECRET_NAMES,
+  secretNames,
   acquireDevLock,
   devLockHeld,
   readDevVar,
@@ -41,14 +41,14 @@ import {
   type CloudflareApi,
 } from "./live.ts";
 import { loadAndRender, removeRender, writeRender, type WranglerConfig } from "./render.ts";
-import { nodeRunner, type Runner } from "./runner.ts";
+import { nodeRunner, wranglerCommand, type Runner } from "./runner.ts";
 import { DeploymentRefusal, deploymentPaths, parseDeploymentFile, parseJsonc, type DeploymentFile } from "./schema.ts";
 
 export type CliDeps = {
   repoRoot: string;
   env: Record<string, string | undefined>;
   run: Runner;
-  // Runs `npx <args>` with cwd at the repo root, stdio inherited, `env` merged over
+  // Runs wrangler with `args` (see wranglerCommand) with cwd at the repo root, stdio inherited, `env` merged over
   // the process environment; resolves with the child's exit code once it has exited.
   spawnInteractive: (args: string[], env: Record<string, string>) => Promise<number>;
   // Whether wrangler will treat this session as interactive (it needs stdin and
@@ -137,7 +137,7 @@ async function runChecked(args: ParsedArgs, paths: Paths, deps: CliDeps): Promis
 // single `--flag[=value]` tokens).
 function wrangler(ctx: Ctx, head: string[], tail: string[] = []): Promise<number> {
   return ctx.deps.spawnInteractive(
-    ["wrangler", ...head, "-c", ctx.paths.rendered, WRANGLER_NO_ENV, ...tail, ...ctx.args.passthrough],
+    [...head, "-c", ctx.paths.rendered, WRANGLER_NO_ENV, ...tail, ...ctx.args.passthrough],
     wranglerEnv(ctx.dep),
   );
 }
@@ -166,7 +166,7 @@ async function check(ctx: Ctx): Promise<number> {
     deps.log(`rendered: ${ctx.paths.rendered}`);
     return 0;
   }
-  deps.log(`live Worker ${dep.worker_name}: found, KV bindings match`);
+  deps.log(`live Worker ${dep.worker_name}: found${dep.kind === "server" ? ", KV bindings match" : ""}`);
   deps.log(`custom domains attached: ${list(await attachedDomains(api, dep))}`);
   const cs = await checkDomainChangeset(api, dep);
   deps.log(`custom domain changeset: added: ${list(cs.added)}; removed: ${list(cs.removed)}; conflicting: ${list(cs.conflicting)}`);
@@ -306,7 +306,7 @@ function readDevVarsFile(ctx: Ctx): string {
 async function resolveAll(ctx: Ctx): Promise<[string, string][]> {
   const text = readDevVarsFile(ctx);
   const out: [string, string][] = [];
-  for (const name of SECRET_NAMES) {
+  for (const name of secretNames(ctx.dep.kind)) {
     const raw = readDevVar(text, name);
     if (raw === undefined || raw === "") continue;
     out.push([name, await resolveSecret(raw, ctx.dep.op_account, ctx.deps.run)]);
@@ -316,8 +316,9 @@ async function resolveAll(ctx: Ctx): Promise<[string, string][]> {
 
 async function secrets(ctx: Ctx): Promise<number> {
   const { dep, deps } = ctx;
-  // MS_CLIENT_SECRET also derives the key that seals the KV tokens, so a secret
-  // pushed to the wrong Worker is the most damaging wrong-target write.
+  // On the server, MS_CLIENT_SECRET also derives the key that seals the KV tokens,
+  // so a secret pushed to the wrong Worker is the most damaging wrong-target write.
+  // On the web Worker, WEB_SESSION_SECRET seals the session cookies.
   const api = await deps.api(dep);
   const { found } = await inspectLiveWorker(api, dep, { adopt: false });
   // On a missing Worker, `wrangler secret put` creates an empty draft one (its
@@ -329,12 +330,12 @@ async function secrets(ctx: Ctx): Promise<number> {
 
   const entries = await resolveAll(ctx);
   const present = new Set(entries.map(([n]) => n));
-  for (const name of SECRET_NAMES) if (!present.has(name)) deps.log(`${name}: skipped (empty)`);
+  for (const name of secretNames(dep.kind)) if (!present.has(name)) deps.log(`${name}: skipped (empty)`);
 
   publishRender(ctx);
   let failed = 0;
   for (const [name, value] of entries) {
-    const r = await deps.run("npx", ["wrangler", "secret", "put", name, "-c", ctx.paths.rendered, WRANGLER_NO_ENV], {
+    const r = await deps.run(...wranglerCommand(ctx.deps.repoRoot, ["secret", "put", name, "-c", ctx.paths.rendered, WRANGLER_NO_ENV]), {
       stdin: value,
       env: wranglerEnv(dep),
       cwd: ctx.deps.repoRoot,
@@ -372,7 +373,8 @@ async function dev(ctx: Ctx): Promise<number> {
 function spawnInteractive(repoRoot: string) {
   return (args: string[], env: Record<string, string>): Promise<number> =>
     new Promise((done) => {
-      const child = spawn("npx", args, { cwd: repoRoot, stdio: "inherit", env: { ...process.env, ...env }, shell: false });
+      const [cmd, argv] = wranglerCommand(repoRoot, args);
+      const child = spawn(cmd, argv, { cwd: repoRoot, stdio: "inherit", env: { ...process.env, ...env }, shell: false });
       // Replacing Node's default handlers keeps this process alive until the child
       // has exited, so a caller's cleanup (dev's secrets file) runs after it.
       const forward = (signal: NodeJS.Signals) => () => {
