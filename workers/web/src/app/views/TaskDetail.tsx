@@ -1,6 +1,9 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { DndContext, type DragEndEvent, closestCenter } from "@dnd-kit/core";
+import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import type { MirrorStore, MirrorTask } from "../../sync/store.ts";
 import { caretFromClick, focusAt } from "../caret.ts";
+import { announcements, dropIndex, dropRelation, screenReaderInstructions, swallowClickAfterDrop, useDragSensors } from "../drag.ts";
 import { DateEntry } from "../edit-session.ts";
 import type { Edits } from "../edits.ts";
 import {
@@ -41,6 +44,7 @@ import {
   XIcon,
 } from "./icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
+import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
 import { CompleteButton, StarButton } from "./TaskRow.tsx";
 
 /**
@@ -57,6 +61,7 @@ import { CompleteButton, StarButton } from "./TaskRow.tsx";
  * a file calls `onOpenAttachment` instead of navigating, so the session can
  * be checked before the download starts; the link still works without
  * script. `onDeleted` runs after the task is deleted here, to close the pane.
+ * With `edits` and `stepOrder` the steps reorder by dragging.
  */
 export function TaskDetail({
   store,
@@ -68,6 +73,7 @@ export function TaskDetail({
   edits,
   onDeleted,
   myDay,
+  stepOrder = false,
   task,
   placeholder,
 }: {
@@ -81,6 +87,8 @@ export function TaskDetail({
   onDeleted?: () => void;
   /** Whether the server has My Day on (capabilities.my_day); off hides the My Day row. */
   myDay: boolean;
+  /** Whether steps can be reordered (canReorderSteps). */
+  stepOrder?: boolean;
   task?: MirrorTask;
   placeholder?: ReactNode;
 }) {
@@ -151,9 +159,13 @@ export function TaskDetail({
             <StarButton on={important} onToggle={edits && (() => edits.setImportant(t.id, !important))} />
           </div>
           {steps.length > 0 && (
-            <ul className="steps" ref={stepList}>
-              {steps.map((s) => (
-                <li key={s.id} data-step={s.id} className={s.checked ? "done" : undefined}>
+            <Steps
+              steps={steps}
+              listRef={stepList}
+              sortable={edits !== undefined && stepOrder}
+              onReorder={(sid, index, shown) => edits?.reorderStep(sid, index, shown)}
+              renderStep={(s) => (
+                <>
                   <CompleteButton done={s.checked} onToggle={edits && (() => edits.setStepChecked(s.id, !s.checked))} />
                   {edits ? (
                     <>
@@ -178,9 +190,9 @@ export function TaskDetail({
                   ) : (
                     <span className="step-title">{s.title ?? ""}</span>
                   )}
-                </li>
-              ))}
-            </ul>
+                </>
+              )}
+            />
           )}
           {edits && (
             <div className="step-add">
@@ -621,5 +633,95 @@ function NoteEditor({ text, onSave }: { text: string; onSave: (text: string) => 
         <PencilIcon />
       </button>
     </section>
+  );
+}
+
+type Step = MirrorTask["steps"][number];
+
+/**
+ * A task's steps in shown order. With `sortable` they reorder by dragging;
+ * `onReorder` gets the drop index among the other steps, and isn't called for
+ * a drop back in place.
+ */
+function Steps({
+  steps,
+  listRef,
+  sortable,
+  onReorder,
+  renderStep,
+}: {
+  steps: Step[];
+  listRef: RefObject<HTMLUListElement | null>;
+  sortable: boolean;
+  onReorder: (sid: string, index: number, shown: string[]) => void;
+  renderStep: (s: Step) => ReactNode;
+}) {
+  const ids = useMemo(() => steps.map((s) => s.id), [steps]);
+  const sensors = useDragSensors();
+  const [dragging, setDragging] = useState<string | null>(null);
+  const titleOf = (id: string) => steps.find((s) => s.id === id)?.title || "step";
+  if (!sortable) {
+    return (
+      <ul className="steps" ref={listRef}>
+        {steps.map((s) => (
+          <li key={s.id} data-step={s.id} className={s.checked ? "done" : undefined}>
+            {renderStep(s)}
+          </li>
+        ))}
+      </ul>
+    );
+  }
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    swallowClickAfterDrop();
+    setDragging(null);
+    if (over === null) return;
+    const sid = String(active.id);
+    const index = dropIndex(ids, sid, String(over.id));
+    if (index !== ids.indexOf(sid)) onReorder(sid, index, ids.filter((x) => x !== sid));
+  };
+  const ghost = dragging === null ? undefined : steps.find((s) => s.id === dragging);
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      accessibility={{ announcements: announcements(titleOf, (a, o) => dropRelation(ids, a, o)), screenReaderInstructions }}
+      onDragStart={({ active }) => setDragging(String(active.id))}
+      onDragEnd={onDragEnd}
+      onDragCancel={() => {
+        swallowClickAfterDrop();
+        setDragging(null);
+      }}
+    >
+      <SortableContext items={ids} strategy={verticalListSortingStrategy}>
+        <ul className="steps" ref={listRef}>
+          {steps.map((s) => (
+            <SortableStep key={s.id} step={s}>
+              {renderStep(s)}
+            </SortableStep>
+          ))}
+        </ul>
+      </SortableContext>
+      <DragGhost>
+        {ghost && (
+          <ul className="steps step-ghost">
+            <li className={ghost.checked ? "done" : undefined}>
+              <CompleteButton done={ghost.checked} />
+              <span className="step-title">{ghost.title ?? ""}</span>
+            </li>
+          </ul>
+        )}
+      </DragGhost>
+    </DndContext>
+  );
+}
+
+function SortableStep({ step, children }: { step: Step; children: ReactNode }) {
+  const { rowProps, handleProps, isDragging } = useSortableRow(step.id);
+  const classes = [step.checked ? "done" : "", "sortable", isDragging ? "dragging" : ""].filter(Boolean).join(" ");
+  return (
+    <li data-step={step.id} className={classes} {...rowProps}>
+      <DragHandle label={`Move step ${step.title ?? ""}`} handle={handleProps} />
+      {children}
+    </li>
   );
 }

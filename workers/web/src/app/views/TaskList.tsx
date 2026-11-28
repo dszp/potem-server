@@ -1,5 +1,8 @@
+import { DndContext, type DragEndEvent, MeasuringStrategy, closestCenter } from "@dnd-kit/core";
+import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { announcements, dropIndex, dropRelation, screenReaderInstructions, swallowClickAfterDrop, useDragSensors } from "../drag.ts";
 import type { MirrorStore } from "../../sync/store.ts";
 import type { Edits } from "../edits.ts";
 import type { Notices } from "../editing.ts";
@@ -19,7 +22,8 @@ import { CompletedSummary, SectionHeading } from "./CompletedGroups.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { BackIcon } from "./icons.tsx";
 import { SMART_NAMES } from "./Sidebar.tsx";
-import { type RowOptions, TaskRow } from "./TaskRow.tsx";
+import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
+import { type RowOptions, TaskCard, TaskRow } from "./TaskRow.tsx";
 
 const EMPTY: Record<string, string> = {
   my_day: "Nothing in My Day.",
@@ -58,6 +62,31 @@ export function canAddTask(view: TaskView, listExists: boolean, myDay: boolean):
 }
 
 /**
+ * The tasks a view lets you drag, in shown order: a list's open tasks, and
+ * My Day's open tasks that are in My Day today (committed). A task My Day
+ * shows only because it is due today has no My Day order to change, so it
+ * stays put, and it isn't a neighbour a drop is placed after. Every other
+ * view, and the Completed section, has no manual order. Empty when `canEdit`
+ * is false (My Day off, or a list that doesn't exist).
+ */
+export function draggableTasks(
+  rows: readonly Row[],
+  view: TaskView,
+  today: string,
+  task: (id: string) => { my_day: { committed_day: string | null } } | undefined,
+  canEdit: boolean,
+): string[] {
+  if (!canEdit || (view.view === "smart" && view.list !== "my_day")) return [];
+  const open: string[] = [];
+  for (const r of rows) {
+    // The open tasks come first; the first heading starts the Completed section.
+    if (r.kind === "section") break;
+    if (view.view === "list" || task(r.id)?.my_day.committed_day === today) open.push(r.id);
+  }
+  return open;
+}
+
+/**
  * One list's tasks, virtualized: a smart list (SYNC-API 4.10) or a regular
  * list with its completed tasks in a closed "Completed" section. My Day's
  * Completed section starts open, as in the apps. Every list but Completed
@@ -67,6 +96,10 @@ export function canAddTask(view: TaskView, listExists: boolean, myDay: boolean):
  * on a Mac keyboard) asks to delete it, and Ctrl/Cmd-N goes to the add box.
  * Space and Delete act only with focus on the page, the list or the open
  * task's row (keyActsOnOpenTask).
+ *
+ * In a list and in My Day the open tasks reorder by dragging (draggableTasks).
+ * The dragged row's copy is a DragOverlay, so the virtualizer can unmount the
+ * row itself while the list scrolls.
  */
 export function TaskList({
   store,
@@ -131,6 +164,33 @@ export function TaskList({
     overscan: 8,
   });
 
+  const myDayView = view.view === "smart" && view.list === "my_day";
+  const sortable = useMemo(
+    () => draggableTasks(rows, view, today, (id) => store.task(id), view.view === "list" ? listExists : myDay),
+    [rows, view, today, store, listExists, myDay],
+  );
+  const sortableSet = useMemo(() => new Set(sortable), [sortable]);
+  const sensors = useDragSensors();
+  const [dragging, setDragging] = useState<string | null>(null);
+  const titleOf = (id: string) => store.task(id)?.title ?? "task";
+  const a11y = useMemo(
+    () => ({
+      announcements: announcements(titleOf, (a, o) => dropRelation(sortable, a, o)),
+      screenReaderInstructions,
+    }),
+    [store, sortable],
+  );
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    swallowClickAfterDrop();
+    setDragging(null);
+    if (over === null) return;
+    const sid = String(active.id);
+    const index = dropIndex(sortable, sid, String(over.id));
+    // Dropped back in place: nothing to send.
+    if (index === sortable.indexOf(sid)) return;
+    edits.reorderTask(sid, index, sortable.filter((x) => x !== sid), myDayView);
+  };
+
   const canAdd = canAddTask(view, listExists, myDay);
   const addBox = useRef<HTMLInputElement>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -194,7 +254,20 @@ export function TaskList({
     : null;
 
   const render = (r: Row): ReactNode =>
-    r.kind === "task" ? (
+    r.kind === "task" && sortableSet.has(r.id) ? (
+      <SortableTask id={r.id} title={titleOf(r.id)}>
+        <TaskRow
+          store={store}
+          id={r.id}
+          view={view}
+          today={today}
+          timeZone={timeZone}
+          selected={r.id === selectedTask}
+          options={options}
+          edits={edits}
+        />
+      </SortableTask>
+    ) : r.kind === "task" ? (
       <TaskRow
         store={store}
         id={r.id}
@@ -222,19 +295,48 @@ export function TaskList({
         {rows.length === 0 ? (
           <p className="empty">{view.view === "smart" ? EMPTY[view.list] : "No tasks."}</p>
         ) : (
-          <div className="task-rows" style={{ height: virtualizer.getTotalSize() }}>
-            {virtualizer.getVirtualItems().map((item) => (
-              <div
-                key={item.key}
-                className="vrow"
-                data-index={item.index}
-                ref={virtualizer.measureElement}
-                style={{ transform: `translateY(${item.start}px)` }}
-              >
-                {render(rows[item.index]!)}
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            // Rows mount and unmount as the list scrolls during a drag.
+            measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
+            accessibility={a11y}
+            onDragStart={({ active }) => setDragging(String(active.id))}
+            onDragEnd={onDragEnd}
+            onDragCancel={() => {
+              swallowClickAfterDrop();
+              setDragging(null);
+            }}
+          >
+            <SortableContext items={sortable} strategy={verticalListSortingStrategy}>
+              <div className="task-rows" style={{ height: virtualizer.getTotalSize() }}>
+                {virtualizer.getVirtualItems().map((item) => (
+                  <div
+                    key={item.key}
+                    className="vrow"
+                    data-index={item.index}
+                    ref={virtualizer.measureElement}
+                    style={{ transform: `translateY(${item.start}px)` }}
+                  >
+                    {render(rows[item.index]!)}
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
+            </SortableContext>
+            <DragGhost>
+              {dragging !== null && store.task(dragging) !== undefined && (
+                <TaskCard
+                  store={store}
+                  t={store.task(dragging)!}
+                  view={view}
+                  today={today}
+                  timeZone={timeZone}
+                  selected={dragging === selectedTask}
+                  options={options}
+                />
+              )}
+            </DragGhost>
+          </DndContext>
         )}
       </div>
       {canAdd && (
@@ -263,5 +365,16 @@ export function TaskList({
         />
       )}
     </main>
+  );
+}
+
+/** A task row that drags: the row moves aside for others, and its handle takes the keyboard. */
+function SortableTask({ id, title, children }: { id: string; title: string; children: ReactNode }) {
+  const { rowProps, handleProps, isDragging } = useSortableRow(id);
+  return (
+    <div className={`sortable${isDragging ? " dragging" : ""}`} {...rowProps}>
+      <DragHandle label={`Move ${title}`} handle={handleProps} />
+      {children}
+    </div>
   );
 }

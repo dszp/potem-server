@@ -1,9 +1,28 @@
+import {
+  type CollisionDetection,
+  DndContext,
+  type DragEndEvent,
+  type DragOverEvent,
+  closestCenter,
+  useDroppable,
+} from "@dnd-kit/core";
+import { SortableContext } from "@dnd-kit/sortable";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SmartList } from "../../sync/feed.ts";
 import { smartCounts } from "../../sync/smart-lists.ts";
 import type { MirrorStore } from "../../sync/store.ts";
+import {
+  type Relation,
+  type SideRef,
+  type SidebarLayout,
+  announcements,
+  screenReaderInstructions,
+  sidebarDrop,
+  swallowClickAfterDrop,
+  useDragSensors,
+} from "../drag.ts";
 import type { Edits } from "../edits.ts";
-import { type SidebarListItem, sidebarTree } from "../model.ts";
+import { type SidebarListItem, type SidebarTree, sidebarTree } from "../model.ts";
 import type { Route } from "../route.ts";
 import { useStoreKey } from "../use-store.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
@@ -24,6 +43,7 @@ import { NamePrompt } from "./NamePrompt.tsx";
 import { RouteLink } from "./RouteLink.tsx";
 import { SearchBox } from "./SearchBox.tsx";
 import { type MenuAction, type MenuEntry, type MenuItem, SidebarMenu, menuItems } from "./SidebarMenu.tsx";
+import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
 
 export const SMART_NAMES: Record<SmartList, string> = {
   my_day: "My Day",
@@ -92,6 +112,42 @@ export function leaveEndsPress(pointerType: string): boolean {
   return pointerType === "mouse";
 }
 
+/**
+ * The sidebar as drags see it (drag.ts SidebarLayout), and each draggable or
+ * droppable row by id. The default list and reference lists don't move; the
+ * top-level default list is a drop target meaning "just below it". A default
+ * list inside a group is neither.
+ */
+export function sidebarDragModel(tree: SidebarTree): { layout: SidebarLayout; refs: Map<string, SideRef>; names: Map<string, string> } {
+  const top: string[] = [];
+  const groups = new Map<string, string[]>();
+  const refs = new Map<string, SideRef>();
+  const names = new Map<string, string>();
+  for (const e of tree.top) {
+    if (e.kind === "list") {
+      names.set(e.list.id, e.list.name);
+      if (e.list.isDefault) refs.set(e.list.id, { kind: "default", id: e.list.id, groupId: null });
+      else {
+        top.push(e.list.id);
+        refs.set(e.list.id, { kind: "list", id: e.list.id, groupId: null });
+      }
+      continue;
+    }
+    top.push(e.id);
+    names.set(e.id, e.name);
+    refs.set(e.id, { kind: "group", id: e.id, groupId: null });
+    const members: string[] = [];
+    for (const l of e.lists) {
+      if (l.isDefault) continue;
+      members.push(l.id);
+      names.set(l.id, l.name);
+      refs.set(l.id, { kind: "list", id: l.id, groupId: e.id });
+    }
+    groups.set(e.id, members);
+  }
+  return { layout: { top, groups }, refs, names };
+}
+
 type Dialog =
   | { kind: "create_list"; groupId: string | null }
   | { kind: "create_group" }
@@ -137,6 +193,7 @@ export function Sidebar({
   const listsV = useStoreKey(store, "lists");
   const counts = useMemo(() => smartCounts(store, { today }), [store, today, tasksV]);
   const tree = useMemo(() => sidebarTree(store), [store, tasksV, listsV]);
+  const drag = useMemo(() => sidebarDragModel(tree), [tree]);
   // Which groups are closed; kept for this page only, as Microsoft keeps none.
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   const toggle = (id: string) =>
@@ -174,6 +231,49 @@ export function Sidebar({
     (selected ?? newListRef.current)?.focus();
   }, [deletedCount]);
 
+  // Dragging lists and groups (only when lists can be arranged). The rows
+  // don't move aside while dragging, since a drop can change container: the
+  // row under the pointer shows where the drop lands instead (drop-above,
+  // drop-below, or drop-into for a group's row).
+  const sensors = useDragSensors();
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [marker, setMarker] = useState<{ id: string; relation: Relation } | null>(null);
+  const placement = (active: string, over: string) => {
+    const a = drag.refs.get(active), o = drag.refs.get(over);
+    return a === undefined || o === undefined ? null : sidebarDrop(drag.layout, a, o);
+  };
+  const nameOf = (id: string) => drag.names.get(id) ?? "list";
+  const a11y = useMemo(
+    () => ({ announcements: announcements(nameOf, (a, o) => placement(a, o)?.relation ?? "same"), screenReaderInstructions }),
+    [drag],
+  );
+  // A group goes only among top-level rows; a list in a group stands for its group then.
+  const collision: CollisionDetection = (args) => {
+    const group = drag.refs.get(String(args.active.id))?.kind === "group";
+    return closestCenter(group ? { ...args, droppableContainers: args.droppableContainers.filter((c) => drag.refs.get(String(c.id))?.groupId === null) } : args);
+  };
+  const onDragOver = ({ active, over }: DragOverEvent) => {
+    const p = over === null ? null : placement(String(active.id), String(over.id));
+    setMarker(p === null || over === null || p.relation === "same" ? null : { id: String(over.id), relation: p.relation });
+  };
+  const endDrag = () => {
+    swallowClickAfterDrop();
+    setDragging(null);
+    setMarker(null);
+  };
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    endDrag();
+    const p = over === null ? null : placement(String(active.id), String(over.id));
+    if (p === null || p.relation === "same") return;
+    if (p.kind === "group") edits.placeGroup(p.sid, p.index, p.shown);
+    else {
+      edits.placeList(p.sid, { groupId: p.groupId, index: p.index, shown: p.shown });
+      // Show the list where it went.
+      if (p.groupId !== null) openGroup(p.groupId);
+    }
+  };
+  const markerClass = (id: string) => (marker?.id === id ? ` drop-${marker.relation}` : "");
+
   // The full name for a rename: the sidebar shows a leading emoji as the icon.
   const rawName = (e: MenuEntry) =>
     (e.kind === "list" ? store.lists().find((l) => l.id === e.id)?.name : store.groups().find((g) => g.id === e.id)?.name) ?? e.name;
@@ -206,41 +306,67 @@ export function Sidebar({
   };
 
   // A row and, when it has a menu, its ⋯ button. Siblings in one wrapper, so
-  // a drag handle can wrap the item later without nesting buttons in links.
-  const item = (entry: MenuEntry, row: ReactNode) => {
+  // the wrapper can take the drag without nesting buttons in links. `drag`
+  // is "move" for a row that drags, "target" for the default list (a drop
+  // goes just below it), or "none".
+  const item = (entry: MenuEntry, row: ReactNode, drag: "move" | "target" | "none" = "none") => {
     const items = menuItems(entry, canArrange);
     const open = menu?.entry.id === entry.id;
+    const props = {
+      className: `side-item${open ? " menu-open" : ""}${markerClass(entry.id)}`,
+      onContextMenu: (e: MouseEvent<HTMLElement>) => onContextMenu(entry, items, e),
+    };
+    const more = items.length > 0 && (
+      <button
+        type="button"
+        className="side-more"
+        aria-label={`More actions for ${entry.name}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        // A press on ⋯ opens its menu; it never starts a drag (drag.ts startsDrag).
+        data-no-drag=""
+        onPointerDown={() => {
+          pressedOpen.current = open ? entry.id : null;
+        }}
+        // A press dragged off the button ends with no click to clear it.
+        onPointerLeave={(e) => {
+          if (leaveEndsPress(e.pointerType)) pressedOpen.current = null;
+        }}
+        onPointerCancel={() => {
+          pressedOpen.current = null;
+        }}
+        onClick={(e) => onMoreClick(entry, items, e)}
+      >
+        {/* An SVG rather than "⋯": not every font has the glyph. */}
+        <MoreIcon />
+      </button>
+    );
+    if (canArrange && drag === "move") {
+      return (
+        <MovableItem id={entry.id} name={entry.name} {...props}>
+          {row}
+          {more}
+        </MovableItem>
+      );
+    }
+    if (canArrange && drag === "target") {
+      return (
+        <TargetItem id={entry.id} {...props}>
+          {row}
+          {more}
+        </TargetItem>
+      );
+    }
     return (
-      <div className={`side-item${open ? " menu-open" : ""}`} onContextMenu={(e) => onContextMenu(entry, items, e)}>
+      <div {...props}>
         {row}
-        {items.length > 0 && (
-          <button
-            type="button"
-            className="side-more"
-            aria-label={`More actions for ${entry.name}`}
-            aria-haspopup="menu"
-            aria-expanded={open}
-            onPointerDown={() => {
-              pressedOpen.current = open ? entry.id : null;
-            }}
-            // A press dragged off the button ends with no click to clear it.
-            onPointerLeave={(e) => {
-              if (leaveEndsPress(e.pointerType)) pressedOpen.current = null;
-            }}
-            onPointerCancel={() => {
-              pressedOpen.current = null;
-            }}
-            onClick={(e) => onMoreClick(entry, items, e)}
-          >
-            {/* An SVG rather than "⋯": not every font has the glyph. */}
-            <MoreIcon />
-          </button>
-        )}
+        {more}
       </div>
     );
   };
 
-  const listLink = (l: SidebarListItem, nested = false) => (
+  // `drag` as for item(): reference lists pass "none".
+  const listLink = (l: SidebarListItem, nested = false, drag: "move" | "none" = "move") => (
     <li key={l.id}>
       {item(
         { kind: "list", id: l.id, name: l.name, isDefault: l.isDefault },
@@ -256,6 +382,7 @@ export function Sidebar({
           <span className="side-name">{l.name}</span>
           {l.count !== null && l.count > 0 && <span className="side-count">{l.count}</span>}
         </RouteLink>,
+        l.isDefault ? (nested ? "none" : "target") : drag,
       )}
     </li>
   );
@@ -282,38 +409,63 @@ export function Sidebar({
           ))}
         </ul>
         <h2 className="side-heading">Lists</h2>
-        <ul className="side-list">
-          {tree.top.map((e) =>
-            e.kind === "list" ? (
-              listLink(e.list)
-            ) : (
-              <li key={e.id}>
-                {item(
-                  { kind: "group", id: e.id, name: e.name },
-                  <button
-                    type="button"
-                    className="side-row side-group"
-                    aria-expanded={!closed.has(e.id)}
-                    onClick={() => toggle(e.id)}
-                  >
-                    <span className="side-chevron">
-                      <ChevronIcon />
-                    </span>
-                    <span className="side-icon group-icon">
-                      <FolderIcon />
-                    </span>
-                    <span className="side-name">{e.name}</span>
-                  </button>,
-                )}
-                {!closed.has(e.id) && e.lists.length > 0 && <ul className="side-list">{e.lists.map((l) => listLink(l, true))}</ul>}
-              </li>
-            ),
-          )}
-        </ul>
+        <DndContext
+          sensors={sensors}
+          collisionDetection={collision}
+          accessibility={a11y}
+          onDragStart={({ active }) => setDragging(String(active.id))}
+          onDragOver={onDragOver}
+          onDragEnd={onDragEnd}
+          onDragCancel={endDrag}
+        >
+          <SortableContext items={drag.layout.top}>
+            <ul className="side-list">
+              {tree.top.map((e) =>
+                e.kind === "list" ? (
+                  listLink(e.list)
+                ) : (
+                  <li key={e.id}>
+                    {item(
+                      { kind: "group", id: e.id, name: e.name },
+                      <button
+                        type="button"
+                        className="side-row side-group"
+                        aria-expanded={!closed.has(e.id)}
+                        onClick={() => toggle(e.id)}
+                      >
+                        <span className="side-chevron">
+                          <ChevronIcon />
+                        </span>
+                        <span className="side-icon group-icon">
+                          <FolderIcon />
+                        </span>
+                        <span className="side-name">{e.name}</span>
+                      </button>,
+                      "move",
+                    )}
+                    {!closed.has(e.id) && e.lists.length > 0 && (
+                      <SortableContext items={drag.layout.groups.get(e.id) ?? []}>
+                        <ul className="side-list">{e.lists.map((l) => listLink(l, true))}</ul>
+                      </SortableContext>
+                    )}
+                  </li>
+                ),
+              )}
+            </ul>
+          </SortableContext>
+          <DragGhost>
+            {dragging !== null && (
+              <div className="side-row side-ghost">
+                <span className="side-icon">{drag.refs.get(dragging)?.kind === "group" ? <FolderIcon /> : <ListIcon />}</span>
+                <span className="side-name">{nameOf(dragging)}</span>
+              </div>
+            )}
+          </DragGhost>
+        </DndContext>
         {tree.reference.length > 0 && (
           <>
             <h2 className="side-heading">Reference</h2>
-            <ul className="side-list">{tree.reference.map((l) => listLink(l))}</ul>
+            <ul className="side-list">{tree.reference.map((l) => listLink(l, false, "none"))}</ul>
           </>
         )}
         <div className="side-new">
@@ -399,5 +551,28 @@ export function Sidebar({
         />
       )}
     </nav>
+  );
+}
+
+type ItemProps = { className: string; onContextMenu: (e: MouseEvent<HTMLElement>) => void; children: ReactNode };
+
+/** A sidebar row that drags: anywhere with a mouse or a long press, or from its handle with the keyboard. */
+function MovableItem({ id, name, className, onContextMenu, children }: ItemProps & { id: string; name: string }) {
+  const { rowProps, handleProps, isDragging } = useSortableRow(id, { shift: false });
+  return (
+    <div {...rowProps} className={`${className} sortable${isDragging ? " dragging" : ""}`} onContextMenu={onContextMenu}>
+      <DragHandle label={`Move ${name}`} handle={handleProps} />
+      {children}
+    </div>
+  );
+}
+
+/** The default list: it doesn't move, but a drop on it goes just below it. */
+function TargetItem({ id, className, onContextMenu, children }: ItemProps & { id: string }) {
+  const { setNodeRef } = useDroppable({ id });
+  return (
+    <div ref={setNodeRef} className={className} onContextMenu={onContextMenu}>
+      {children}
+    </div>
   );
 }

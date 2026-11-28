@@ -182,6 +182,7 @@ export function SearchDetail({
   onOpenAttachment,
   edits,
   myDay,
+  stepOrder,
 }: {
   store: MirrorStore;
   bff: BffFetch;
@@ -192,12 +193,14 @@ export function SearchDetail({
   onOpenAttachment: (href: string, name: string) => void;
   edits: Edits;
   myDay: boolean;
+  /** Whether a mirrored task's steps can be reordered (canReorderSteps). */
+  stepOrder: boolean;
 }) {
   useStoreKey(store, { task: id });
   const source = searchDetailSource(store, id);
   const [remote, retry] = useRemote(bff, source === "server" ? `tasks/${encodeURIComponent(id)}` : null, parseTaskResponse);
   const props = { store, id, today, timeZone, onBack, onOpenAttachment, myDay };
-  if (source === "store") return <TaskDetail {...props} edits={edits} onDeleted={onBack} />;
+  if (source === "store") return <TaskDetail {...props} edits={edits} stepOrder={stepOrder} onDeleted={onBack} />;
   if (source === "gone") return <TaskDetail {...props} placeholder={<p className="empty">This task no longer exists.</p>} />;
   switch (remote.status) {
     case "ok":

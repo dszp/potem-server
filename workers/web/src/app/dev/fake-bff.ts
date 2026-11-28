@@ -16,7 +16,8 @@
 // POST /bff/api/sync/mutations applies the task, My Day and step ops to the
 // fixture (see applyMutation), and the list and group ops (applySidebarMutation),
 // and appends each changed task, list or group to the feed, so the next pull
-// sees it. The edits last until the server restarts or the date
+// sees it. Each batch's ops are logged to the dev server's console
+// ("[fake-bff] mutations: …"), so a check can count what a gesture sent. The edits last until the server restarts or the date
 // changes (the fixture is rebuilt each day).
 
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -26,6 +27,7 @@ import { generateFeed, pageOf } from "../../../spike/fixture.ts";
 import type { FeedChange, FeedList, FeedTask } from "../../sync/feed.ts";
 import { todayIn } from "../loader.ts";
 import { orderedSteps } from "../model.ts";
+import { compareKeysDesc, orderBetween } from "../../sync/order-key.ts";
 
 const TIMEZONE = "America/New_York";
 const DAY_MS = 86_400_000;
@@ -70,6 +72,9 @@ function showcase(today: string): FeedChange[] {
     my_day: { committed_day: null, committed_order: null, postponed_day: null },
     subresources_complete: true, steps: [], links: [], attachments: [], body: null, due: null,
   } satisfies Omit<FeedTask, "title" | "order">;
+  // Order keys are instants (later nearer the top), as the server's are: on
+  // today's date, above the generated tasks, which start in 2025.
+  const key = (second: number) => `${today}T00:00:${String(second).padStart(2, "0")}.0000000Z`;
   const task = (id: string, order: string, over: Partial<FeedTask> & { title: string }): FeedChange => ({
     kind: "task", id, seq: ++seq, deleted: false, field_clock: {}, data: { ...base, order, ...over },
   });
@@ -84,13 +89,13 @@ function showcase(today: string): FeedChange[] {
         sort_key: null, theme: { color: "dark_blue", background: null }, image_id: null, image_style: null,
       },
     },
-    task("showcase-1", "9999999999", {
+    task("showcase-1", key(59), {
       title: "Plan the example offsite",
       importance: "high",
       due: day(0),
       reminder: { on: true, at: `${day(0)}T19:00:00Z` },
       recurrence: { pattern: { type: "weekly", interval: 1, daysOfWeek: ["monday", "thursday"] }, range: { type: "noEnd" } },
-      my_day: { committed_day: today, committed_order: "9999999999", postponed_day: null },
+      my_day: { committed_day: today, committed_order: key(59), postponed_day: null },
       body: { type: "html", content: "<div>Agenda draft at https://example.com/agenda.</div><div><br></div><div>Questions to mailto:someone@example.com&nbsp;by Friday.</div>" },
       steps: [
         step("st-a", "Pick a date", true),
@@ -100,7 +105,7 @@ function showcase(today: string): FeedChange[] {
       links: [{ id: "ln-1", url: "https://example.com/ticket/42", title: "Ticket 42", app: "Example Desk", external_id: null }],
       attachments: [{ id: "att-1", name: "agenda.txt", size: 325, content_type: "text/plain" }],
     }),
-    task("showcase-2", "9999999998", {
+    task("showcase-2", key(58), {
       title: "A note that tries to run script",
       due: day(-1),
       body: { type: "html", content: '<img src=x onerror=alert(1)>Plain words stay.<script>alert(2)</script> <a href="javascript:alert(3)">click</a>' },
@@ -109,16 +114,16 @@ function showcase(today: string): FeedChange[] {
         { id: "ln-3", url: "data:text/html,<b>x</b>", title: "Not a link either", app: null, external_id: null },
       ],
     }),
-    task("showcase-3", "9999999997", {
+    task("showcase-3", key(57), {
       title: "A text note with lines",
       body: { type: "text", content: "First line\nSecond line <b>stays as typed</b>\n\nhttps://example.com/after-a-blank" },
       due: day(5),
     }),
-    task("showcase-4", "9999999996", {
+    task("showcase-4", key(56), {
       title: "Finished example",
       status: "completed",
       completed_at: today,
-      my_day: { committed_day: today, committed_order: "1", postponed_day: null },
+      my_day: { committed_day: today, committed_order: "2024-12-31T00:00:00.0000000Z", postponed_day: null },
     }),
   ];
 }
@@ -134,7 +139,7 @@ function oldTasks(today: string): FeedChange[] {
     data: {
       list_id: "showcase-list", status: "completed", importance: "normal", categories: [], start: null, due: null,
       reminder: { on: false, at: null }, completed_at: `${day(120 + n)}T15:00:00Z`, recurrence: null,
-      created_at: `${day(200 + n)}T15:00:00Z`, modified_at: `${day(120 + n)}T15:00:00Z`, order: `${1000 + n}`,
+      created_at: `${day(200 + n)}T15:00:00Z`, modified_at: `${day(120 + n)}T15:00:00Z`, order: `${day(120 + n)}T15:00:00.0000000Z`,
       my_day: { committed_day: null, committed_order: null, postponed_day: null },
       subresources_complete: true, steps: [], links: [], attachments: [], body: null, ...over,
     },
@@ -164,7 +169,7 @@ type Result = { id: unknown; status: "applied"; sid: string } | { id: unknown; s
 /** The BFF's limit (MUTATIONS_MAX_BYTES in workers/web/src/bff/api.ts). */
 const MUTATIONS_MAX_BYTES = 256 * 1024;
 const FAKE_OPS = [
-  "task.create", "task.update", "task.delete", "task.move", "myday.add", "myday.remove",
+  "task.create", "task.update", "task.delete", "task.move", "task.reorder", "myday.add", "myday.remove", "myday.reorder",
   "step.create", "step.update", "step.delete", "step.reorder",
 ];
 const TASK_FIELDS = ["title", "body", "status", "completed_at", "importance", "due", "start", "reminder", "categories", "recurrence"];
@@ -173,14 +178,18 @@ const TASK_FIELDS = ["title", "body", "status", "completed_at", "importance", "d
  * One mutation against the "server's" tasks: the new task data, null for a
  * delete, or the reason it is rejected. A simplified copy of the server's ops
  * (packages/core/sync/mutations.ts): no field clocks, no Graph rules beyond
- * completion's date, and positions only for steps. The list and group ops go
- * to applySidebarMutation; the others the web client doesn't send yet (links,
- * attachments, task and My Day reorders) are rejected.
+ * completion's date. A reorder gives the task (or step) a key between its new
+ * neighbours (SYNC-API 5.2): a task among its list's tasks, a My Day task
+ * among today's committed My Day tasks, which is the only kind it accepts
+ * (the server's task_not_on_my_day and reference_not_on_my_day). The list
+ * and group ops go to applySidebarMutation; the others the web client doesn't
+ * send yet (links, attachments) are rejected.
  */
 function applyMutation(
   m: Mutation,
   find: (sid: string) => TaskChange | undefined,
   findStep: (sid: string) => TaskChange | undefined,
+  all: () => TaskChange[],
   today: string,
   now: string,
 ): { sid: string; data: FeedTask | null } | string {
@@ -201,7 +210,7 @@ function applyMutation(
       data: completion({
         list_id: f.list_id, title: f.title, status: "notStarted", body: null, importance: "normal", categories: [],
         due: null, start: null, reminder: { on: false, at: null }, completed_at: null, recurrence: null,
-        created_at: now, modified_at: now, order: String(Date.now()),
+        created_at: now, modified_at: now, order: orderBetween(null, null, new Date()),
         my_day: { committed_day: null, committed_order: null, postponed_day: null },
         subresources_complete: true, steps: [], links: [], attachments: [],
         ...(pick(TASK_FIELDS) as Partial<FeedTask>),
@@ -249,9 +258,27 @@ function applyMutation(
       if (typeof f.list_id !== "string") return "invalid_field:list_id";
       return { sid, data: { ...data, list_id: f.list_id, modified_at: now } };
     case "myday.add":
-      return { sid, data: { ...data, my_day: { ...data.my_day, committed_day: today, committed_order: String(Date.now()) }, modified_at: now } };
+      return { sid, data: { ...data, my_day: { ...data.my_day, committed_day: today, committed_order: orderBetween(null, null, new Date()) }, modified_at: now } };
     case "myday.remove":
       return { sid, data: { ...data, my_day: { ...data.my_day, committed_day: null, committed_order: null }, modified_at: now } };
+    case "task.reorder":
+    case "myday.reorder": {
+      const myDay = m.op === "myday.reorder";
+      const key = (t: FeedTask) => (myDay ? t.my_day.committed_order : t.order);
+      if (myDay && data.my_day.committed_day !== today) return "task_not_on_my_day";
+      // The other tasks in the container, nearest the top first.
+      const rest = all()
+        .filter((c) => c.id !== sid && (myDay ? c.data.my_day.committed_day === today : c.data.list_id === data.list_id))
+        .sort((a, b) => compareKeysDesc(key(a.data), key(b.data)));
+      const p = m.position ?? {};
+      const ref = p.before ?? p.after;
+      let at = p.top ? 0 : p.bottom ? rest.length : rest.findIndex((c) => c.id === ref);
+      if (at === -1) return myDay ? "reference_not_on_my_day" : "reference_not_sibling";
+      if (p.after) at++;
+      const order = orderBetween(at > 0 ? key(rest[at - 1]!.data) : null, at < rest.length ? key(rest[at]!.data) : null, new Date());
+      const next = myDay ? { ...data, my_day: { ...data.my_day, committed_order: order } } : { ...data, order };
+      return { sid, data: { ...next, modified_at: now } };
+    }
   }
   return "unknown_op";
 }
@@ -424,7 +451,10 @@ export function fakeBff(): Plugin {
     const find = (sid: string) => everything.find((c): c is TaskChange => isTask(c) && c.id === sid);
     const findStep = (sid: string) => everything.find((c): c is TaskChange => isTask(c) && c.data.steps.some((s) => s.id === sid));
     const results: Result[] = [];
-    for (const m of Array.isArray(batch.mutations) ? batch.mutations : []) {
+    const all = () => everything.filter(isTask);
+    const ops = Array.isArray(batch.mutations) ? batch.mutations : [];
+    console.log(`[fake-bff] mutations: ${ops.map((m) => `${String(m.op)} ${String(m.sid).slice(0, 8)} ${JSON.stringify(m.position ?? m.fields ?? {})}`).join("; ")}`);
+    for (const m of ops) {
       if (typeof m.op === "string" && SIDEBAR_OPS.includes(m.op)) {
         const out = applySidebarMutation(m, everything);
         if (typeof out === "string") {
@@ -443,7 +473,7 @@ export function fakeBff(): Plugin {
         results.push({ id: m.id, status: "applied", sid: m.sid as string });
         continue;
       }
-      const out = applyMutation(m, find, findStep, today, new Date().toISOString());
+      const out = applyMutation(m, find, findStep, all, today, new Date().toISOString());
       if (typeof out === "string") {
         results.push({ id: m.id, status: "rejected", error: out });
         continue;

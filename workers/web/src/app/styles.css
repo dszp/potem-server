@@ -704,6 +704,58 @@ dialog.name-prompt .confirm-buttons { margin-top: 16px; }
 }
 .saving { padding: 4px 10px; background: var(--card); color: var(--text-2); font-size: 12px; }
 
+/* ------------------------------------------------------------ drag */
+
+/* A row that drags: with a mouse anywhere on it, with a finger after a long
+   press (the callout would take that press), and from the keyboard by its
+   handle, which shows only while it has keyboard focus. */
+.sortable { position: relative; -webkit-touch-callout: none; touch-action: manipulation; }
+.sortable a { -webkit-user-drag: none; }
+.sortable.dragging { opacity: 0.4; }
+.drag-handle {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--card);
+  color: var(--text-2);
+  font-size: 14px;
+  opacity: 0;
+  pointer-events: none;
+}
+.drag-handle:focus-visible { opacity: 1; outline: 2px solid var(--accent-default); outline-offset: 0; }
+.drag-ghost { cursor: grabbing; }
+.drag-ghost .task-card, .side-ghost, .step-ghost { box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22); }
+/* The pointer is always over the copy: no hover tint on it. */
+.side-ghost, .side-ghost:hover, .drag-ghost .task-card:not(.selected):hover { background: var(--card); }
+.step-ghost { background: var(--card); border-radius: 8px; padding: 0 12px; }
+.step-ghost li { border-top: 0; }
+
+/* Where a sidebar drop lands: a line above or below the row under the
+   pointer, or the group's row lit for a drop into it. */
+.side-item.drop-above::before, .side-item.drop-below::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent-default);
+  pointer-events: none;
+}
+.side-item.drop-above::before { top: -1px; }
+.side-item.drop-below::after { bottom: -1px; }
+.side-item.drop-into > .side-row { background: color-mix(in srgb, var(--accent-default) 18%, transparent); outline: 2px solid var(--accent-default); outline-offset: -2px; }
+
 /* iOS zooms into any field under 16 px. */
 @media (max-width: 899px) {
   .add-input, .editable-input, .note-input, .name-input, .detail-list.move select { font-size: 17px; }

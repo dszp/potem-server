@@ -9,7 +9,7 @@ import {
 } from "react";
 import type { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError } from "./api.ts";
-import { type Loader, canArrangeLists, myDayOn, watchFocus } from "./loader.ts";
+import { type Loader, canArrangeLists, canReorderSteps, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
 import { type TaskView, unsavedEditsText } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
@@ -265,6 +265,7 @@ function Ready() {
             onOpenAttachment={onOpenAttachment}
             edits={editing.edits}
             myDay={myDay}
+            stepOrder={canReorderSteps(loader.info())}
           />
         ) : (
           <TaskDetail
@@ -276,6 +277,7 @@ function Ready() {
             onOpenAttachment={onOpenAttachment}
             edits={editing.edits}
             myDay={myDay}
+            stepOrder={canReorderSteps(loader.info())}
             onDeleted={closeTask}
           />
         ))}

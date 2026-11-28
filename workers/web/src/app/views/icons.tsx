@@ -160,3 +160,15 @@ export const MoreIcon = (p: P) => (
     <circle cx="18" cy="12" r="1.6" stroke="none" />
   </Svg>
 );
+
+/** The grip on a row's move handle: two columns of dots. */
+export const GripIcon = (p: P) => (
+  <Svg {...p} filled>
+    <circle cx="9" cy="6" r="1.5" stroke="none" />
+    <circle cx="15" cy="6" r="1.5" stroke="none" />
+    <circle cx="9" cy="12" r="1.5" stroke="none" />
+    <circle cx="15" cy="12" r="1.5" stroke="none" />
+    <circle cx="9" cy="18" r="1.5" stroke="none" />
+    <circle cx="15" cy="18" r="1.5" stroke="none" />
+  </Svg>
+);
