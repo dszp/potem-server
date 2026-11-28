@@ -46,14 +46,16 @@ import {
   XIcon,
 } from "./icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
+import { MAX_EVERY, PRESETS, type RepeatRule, type RepeatUnit, type Weekday, WEEKDAYS, presetRule, ruleOf, weekdayOf } from "../repeat.ts";
+import { nextItem } from "./SidebarMenu.tsx";
 import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
 import { CompleteButton, StarButton } from "./TaskRow.tsx";
 
 /**
  * One task: title and steps, My Day, reminder, due date, repeat, links and
  * files, the note, and the list and creation date. With `edits` the title,
- * steps, My Day, reminder, due date, a text note and the list can be changed
- * and the task deleted; repeat and links stay read-only, as does an HTML note (a flagged email's formatting would be lost if it
+ * steps, My Day, reminder, due date, repeat, a text note and the list can be changed
+ * and the task deleted; links stay read-only, as does an HTML note (a flagged email's formatting would be lost if it
  * were sent back as text). Without `edits` (a task that isn't in the store)
  * everything is read-only. The note and every title are untrusted and render
  * as text; only http:, https: and mailto: URLs become links. `task` shows a
@@ -298,9 +300,19 @@ export function TaskDetail({
               <CalendarIcon /> {due ? `Due ${due.text}` : "No due date"}
             </p>
           )}
-          <p className={`detail-line${repeat ? " set" : ""}`}>
-            <RepeatIcon /> {repeat ?? "Doesn't repeat"}
-          </p>
+          {edits ? (
+            <RepeatRow
+              key={`p-${t.id}`}
+              recurrence={t.recurrence}
+              label={repeat}
+              due={t.due ?? today}
+              onChange={(rule) => edits.setRepeat(t.id, rule)}
+            />
+          ) : (
+            <p className={`detail-line${repeat ? " set" : ""}`}>
+              <RepeatIcon /> {repeat ?? "Doesn't repeat"}
+            </p>
+          )}
         </section>
 
         <FilesCard
@@ -716,6 +728,215 @@ function DueRow({
         </button>
       )}
     </div>
+  );
+}
+
+const UNITS: ReadonlyArray<[RepeatUnit, string, string]> = [
+  ["day", "day", "days"],
+  ["week", "week", "weeks"],
+  ["month", "month", "months"],
+  ["year", "year", "years"],
+];
+const cap = (w: string) => w[0]!.toUpperCase() + w.slice(1);
+
+/**
+ * The repeat row: pressing it opens a menu of the five presets, "Custom…" and
+ * "Remove repeat". Arrows, Home and End move through it, Escape closes it and
+ * returns focus to the row, leaving the menu with Tab or a click closes it.
+ * A stored repeat the editor can't write back (ruleOf is null: a relative
+ * month, an end date) gets the presets and "Remove repeat" only, which replace
+ * it. `due` is the task's due date, or today when it has none (setting a
+ * repeat then makes the task due today).
+ */
+function RepeatRow({
+  recurrence,
+  label,
+  due,
+  onChange,
+}: {
+  recurrence: unknown;
+  label: string | null;
+  due: string;
+  onChange: (rule: RepeatRule | null) => void;
+}) {
+  const [mode, setMode] = useState<"closed" | "menu" | "custom">("closed");
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const items = useRef<(HTMLButtonElement | null)[]>([]);
+  const current = recurrence === null || recurrence === undefined ? null : ruleOf(recurrence);
+  const set = label !== null;
+  const canCustom = !set || current !== null;
+  const entries: Array<{ key: string; text: string; run: () => void }> = [
+    ...PRESETS.map((p) => ({ key: p.title, text: p.title, run: () => onChange(presetRule(p, due)) })),
+    ...(canCustom ? [{ key: "custom", text: "Custom…", run: () => setMode("custom") }] : []),
+    ...(set ? [{ key: "remove", text: "Remove repeat", run: () => onChange(null) }] : []),
+  ];
+  useEffect(() => {
+    if (mode === "menu") items.current[0]?.focus();
+  }, [mode]);
+  const close = (refocus: boolean) => {
+    setMode("closed");
+    if (refocus) trigger.current?.focus();
+  };
+  return (
+    <div
+      ref={root}
+      className="repeat"
+      onBlur={(e) => {
+        if (mode !== "closed" && !root.current?.contains(e.relatedTarget as Node | null)) setMode("closed");
+      }}
+    >
+      <div className={`detail-line${set ? " set" : ""}`}>
+        <RepeatIcon />
+        <button
+          ref={trigger}
+          type="button"
+          className="line-button"
+          aria-haspopup="menu"
+          aria-expanded={mode !== "closed"}
+          onClick={() => setMode(mode === "closed" ? "menu" : "closed")}
+        >
+          {label ?? "Repeat"}
+        </button>
+      </div>
+      {mode === "menu" && (
+        <div
+          className="repeat-menu"
+          role="menu"
+          aria-label="Repeat"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              close(true);
+              return;
+            }
+            const at = items.current.findIndex((b) => b === document.activeElement);
+            const to = nextItem(at, e.key, entries.length);
+            if (to !== null) {
+              e.preventDefault();
+              items.current[to]?.focus();
+            }
+          }}
+        >
+          {entries.map((en, i) => (
+            <button
+              key={en.key}
+              ref={(el) => {
+                items.current[i] = el;
+              }}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const opensForm = en.key === "custom";
+                en.run();
+                if (!opensForm) close(true);
+              }}
+            >
+              {en.text}
+            </button>
+          ))}
+        </div>
+      )}
+      {mode === "custom" && (
+        <RepeatForm
+          start={current}
+          due={due}
+          onSave={(rule) => {
+            onChange(rule);
+            close(true);
+          }}
+          onCancel={() => close(true)}
+        />
+      )}
+    </div>
+  );
+}
+
+function RepeatForm({
+  start,
+  due,
+  onSave,
+  onCancel,
+}: {
+  start: RepeatRule | null;
+  due: string;
+  onSave: (rule: RepeatRule) => void;
+  onCancel: () => void;
+}) {
+  const first = useRef<HTMLInputElement>(null);
+  const [every, setEvery] = useState(String(start?.every ?? 1));
+  const [unit, setUnit] = useState<RepeatUnit>(start?.unit ?? "day");
+  // With no days chosen, a weekly rule starts on the due date's weekday.
+  const [days, setDays] = useState<Weekday[]>(start?.weekdays ?? [weekdayOf(due)]);
+  useEffect(() => first.current?.focus(), []);
+  const n = /^\d+$/.test(every) ? Number(every) : 0;
+  const valid = n >= 1 && n <= MAX_EVERY && (unit !== "week" || days.length > 0);
+  const save = () => {
+    if (valid) onSave(unit === "week" ? { every: n, unit, weekdays: days } : { every: n, unit });
+  };
+  return (
+    <form
+      className="repeat-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        save();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onCancel();
+        }
+      }}
+    >
+      <div className="repeat-every">
+        <label>
+          Every{" "}
+          <input
+            ref={first}
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={MAX_EVERY}
+            step={1}
+            value={every}
+            onChange={(e) => setEvery(e.target.value)}
+          />
+        </label>
+        <select aria-label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as RepeatUnit)}>
+          {UNITS.map(([u, one, many]) => (
+            <option key={u} value={u}>
+              {n === 1 ? one : many}
+            </option>
+          ))}
+        </select>
+      </div>
+      {unit === "week" && (
+        <div className="repeat-days" role="group" aria-label="Days">
+          {WEEKDAYS.map((d) => {
+            const on = days.includes(d);
+            return (
+              <button
+                key={d}
+                type="button"
+                aria-label={cap(d)}
+                aria-pressed={on}
+                onClick={() => setDays(on ? days.filter((x) => x !== d) : [...days, d])}
+              >
+                {cap(d).slice(0, 1)}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <div className="repeat-actions">
+        <button type="submit" disabled={!valid}>
+          Save
+        </button>
+        <button type="button" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
   );
 }
 

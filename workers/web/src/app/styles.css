@@ -774,3 +774,61 @@ dialog.name-prompt .confirm-buttons { margin-top: 16px; }
   .date-input { font-size: 16px; }
   .edit-status { bottom: 84px; }
 }
+
+/* The repeat row's menu and custom form open under the row, inside the card. */
+.repeat-menu, .repeat-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 10px 34px;
+  padding: 6px;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+}
+.repeat-menu button {
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.repeat-menu button:hover, .repeat-menu button:focus-visible { background: var(--card-selected); }
+.repeat-form { padding: 10px; gap: 10px; }
+.repeat-every { display: flex; align-items: center; gap: 8px; }
+.repeat-every input, .repeat-every select {
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  padding: 4px 6px;
+}
+.repeat-every input { width: 5em; }
+.repeat-days { display: flex; gap: 6px; }
+.repeat-days button {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--separator);
+  border-radius: 50%;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.repeat-days button[aria-pressed="true"] { background: var(--accent-default); border-color: var(--accent-default); color: #fff; }
+.repeat-actions { display: flex; gap: 8px; }
+.repeat-actions button {
+  padding: 6px 14px;
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.repeat-actions button[type="submit"] { background: var(--accent-default); border-color: var(--accent-default); color: #fff; }
+.repeat-actions button:disabled { opacity: 0.5; cursor: default; }
+@media (max-width: 700px) { .repeat-every input, .repeat-every select { font-size: 17px; } }

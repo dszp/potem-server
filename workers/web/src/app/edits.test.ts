@@ -247,6 +247,45 @@ describe("task edits", () => {
     ]);
   });
 
+  it("setRepeat on a task with a due date sends the recurrence from that date", () => {
+    const { edits, sent } = setup(task("t2", { due: "2026-11-25" }));
+    edits.setRepeat("t2", { every: 1, unit: "day" });
+    expect(sent).toEqual([
+      {
+        op: "task.update", sid: "t2",
+        fields: {
+          recurrence: {
+            pattern: { interval: 1, firstDayOfWeek: "sunday", type: "daily" },
+            range: { type: "noEnd", startDate: "2026-11-25" },
+          },
+        },
+      },
+    ]);
+  });
+
+  it("setRepeat on a task with no due date also sends the owner's today", () => {
+    const { edits, sent } = setup();
+    edits.setRepeat("t1", { every: 1, unit: "month" });
+    expect(sent).toEqual([
+      {
+        op: "task.update", sid: "t1",
+        fields: {
+          due: OWNER_TODAY,
+          recurrence: {
+            pattern: { interval: 1, firstDayOfWeek: "sunday", type: "absoluteMonthly", dayOfMonth: 26 },
+            range: { type: "noEnd", startDate: OWNER_TODAY },
+          },
+        },
+      },
+    ]);
+  });
+
+  it("setRepeat null sends recurrence null", () => {
+    const { edits, sent } = setup();
+    edits.setRepeat("t1", null);
+    expect(sent).toEqual([{ op: "task.update", sid: "t1", fields: { recurrence: null } }]);
+  });
+
   it("setMyDay sends myday.add or myday.remove, with no fields", () => {
     const { edits, sent } = setup();
     edits.setMyDay("t1", true);

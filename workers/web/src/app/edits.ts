@@ -11,6 +11,7 @@ import { compareKeysDesc, compareSidebarOrder, orderedSteps } from "../sync/orde
 import type { Outbox } from "../sync/outbox.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import type { Loader } from "./loader.ts";
+import { type RepeatRule, recurrenceFor } from "./repeat.ts";
 import type { Route } from "./route.ts";
 
 export interface Edits {
@@ -31,6 +32,11 @@ export interface Edits {
   setDue(sid: string, date: string | null): void;
   /** `instant` is UTC ISO 8601; null turns the reminder off. */
   setReminder(sid: string, instant: string | null): void;
+  /**
+   * Sets the repeat, or clears it with null. A task with no due date also
+   * gets today's (the owner's), as To Do does; the repeat starts from that date.
+   */
+  setRepeat(sid: string, rule: RepeatRule | null): void;
   setMyDay(sid: string, on: boolean): void;
   move(sid: string, listId: string): void;
   remove(sid: string): void;
@@ -192,6 +198,16 @@ export function createEdits(
     // turns the reminder off and clears its time.
     setReminder: (sid, instant) =>
       update(sid, { reminder: instant === null ? { on: false, at: null } : { on: true, at: instant } }),
+
+    setRepeat(sid, rule) {
+      if (rule === null) {
+        update(sid, { recurrence: null });
+        return;
+      }
+      const due = store.task(sid)?.due ?? null;
+      const start = due ?? loader.today();
+      update(sid, due === null ? { due: start, recurrence: recurrenceFor(rule, start) } : { recurrence: recurrenceFor(rule, start) });
+    },
 
     setMyDay: (sid, on) => send({ op: on ? "myday.add" : "myday.remove", sid }),
 
