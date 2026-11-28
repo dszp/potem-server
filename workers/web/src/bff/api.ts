@@ -479,7 +479,7 @@ async function accessDenied(res: Response): Promise<boolean> {
 // be a same-origin script source or an inline page, so only inert types keep
 // their Content-Type, and attachments always download. (headers.ts also gives
 // every /bff/api response a sandbox CSP.)
-const RASTER_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+export const RASTER_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
 const ATTACHMENT_TYPES = [...RASTER_TYPES, "application/pdf"];
 
 function keepType(headers: Headers, allowed: string[]): void {

@@ -546,6 +546,8 @@ export function fakeBff(): Plugin {
 
   /** Upload sids already applied, so a repeat answers duplicate. */
   const uploaded = new Set<string>();
+  /** Uploaded bytes and type by sid, for GET /bff/api/attachments/<sid>. */
+  const files = new Map<string, { type: string; bytes: Buffer }>();
   /** The status the next upload answers instead of being applied (fail-next-upload). */
   let failNextUpload: number | null = null;
 
@@ -564,8 +566,10 @@ export function fakeBff(): Plugin {
     if (length === undefined) return send(res, 411, { error: "length_required" });
     if (!/^\d{1,16}$/.test(length)) return send(res, 400, { error: "bad_request" });
     if (Number(length) > UPLOAD_MAX_BYTES) return send(res, 413, { error: "too_large", max: UPLOAD_MAX_BYTES });
-    let size = 0;
-    for await (const chunk of req as AsyncIterable<Buffer>) size += chunk.length;
+    const chunks: Buffer[] = [];
+    for await (const chunk of req as AsyncIterable<Buffer>) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    const size = bytes.length;
     if (size === 0) return send(res, 400, { error: "bad_request", detail: "body" });
 
     const changes = feed();
@@ -583,6 +587,7 @@ export function fakeBff(): Plugin {
     const task = everything[at] as TaskChange;
     const contentType = (req.headers["content-type"] ?? "").trim() || "application/octet-stream";
     const attachment = { id: sid, name, size, content_type: contentType };
+    files.set(sid, { type: contentType, bytes });
     const change: TaskChange = {
       ...task,
       seq: ++seq,
@@ -663,6 +668,22 @@ export function fakeBff(): Plugin {
       if (words.length === 0 || words.join(" ").length > 256) return send(res, 400, { error: "bad_query" });
       const hits = everyTask().filter((t) => words.every((w) => t.data.title.toLowerCase().includes(w))).slice(0, 50);
       return send(res, 200, { results: hits });
+    }
+    const file = req.method === "GET" ? /^\/bff\/api\/attachments\/([0-9A-Za-z-]{1,64})$/.exec(url.pathname) : null;
+    if (file) {
+      // Like the BFF: an uploaded file's own type for a raster image or PDF, always as a download.
+      const hit = files.get(file[1]);
+      if (!hit) return send(res, 404, { error: "not_found" });
+      const media = hit.type.split(";")[0].trim().toLowerCase();
+      const keep = /^(image\/(png|jpeg|gif|webp|avif)|application\/pdf)$/.test(media);
+      res.writeHead(200, {
+        "content-type": keep ? hit.type : "application/octet-stream",
+        "content-disposition": "attachment",
+        "content-length": String(hit.bytes.length),
+        "x-content-type-options": "nosniff",
+      });
+      res.end(hit.bytes);
+      return;
     }
     const one = req.method === "GET" ? /^\/bff\/api\/tasks\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname) : null;
     if (one) {

@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Pending reorders and list and group edits show at once, at the place the server will put
   them. New dev dependencies, pinned: `@dnd-kit/core` 6.3.1, `@dnd-kit/sortable` 10.0.0,
   `@dnd-kit/utilities` 3.2.2.
+- **The web client previews image attachments.** Tapping a PNG, JPEG, GIF, WebP or AVIF file
+  opens it in a dialog with Download and Close; a Download button beside the file still saves
+  it at once. Other files download as before. The BFF's attachment route is unchanged: the
+  image loads as a same-origin `<img>`, and the session is checked first.
 
 ### Fixed
 - **A My Day drag between tied or one-second-apart tasks no longer snaps back.** To Do keeps

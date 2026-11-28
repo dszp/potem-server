@@ -112,6 +112,12 @@ export const FileIcon = (p: P) => (
   </Svg>
 );
 
+export const DownloadIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14" />
+  </Svg>
+);
+
 /** A task's completion circle: empty when open, filled with a tick when completed. */
 export const CircleIcon = ({ done, className }: P & { done: boolean }) => (
   <Svg className={className}>

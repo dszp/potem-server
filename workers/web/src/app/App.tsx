@@ -19,6 +19,7 @@ import { type SessionClient, watchSession } from "./session.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus } from "./views/Notice.tsx";
+import { ImagePreview } from "./views/ImagePreview.tsx";
 import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx";
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
@@ -198,6 +199,14 @@ function Ready() {
   const onOpenAttachment = (href: string, name: string) => {
     void openAttachment(session, href, name, saveWithAnchor(document));
   };
+  // The session check comes first for a preview too: the <img> request can't
+  // refresh a token that ran out.
+  const [preview, setPreview] = useState<{ href: string; name: string } | null>(null);
+  // Any navigation (Back included) closes it: the file belongs to the task that was open.
+  useEffect(() => setPreview(null), [route]);
+  const onPreviewAttachment = (href: string, name: string) => {
+    void openAttachment(session, href, name, (h, n) => setPreview({ href: h, name: n }));
+  };
   const closeTask = () => {
     // Replaced, not pushed: closing a task shouldn't grow the history stack.
     replaceRoute({ ...route, task: undefined });
@@ -269,6 +278,7 @@ function Ready() {
             timeZone={timeZone}
             onBack={closeTask}
             onOpenAttachment={onOpenAttachment}
+            onPreviewAttachment={onPreviewAttachment}
             edits={editing.edits}
             myDay={myDay}
             stepOrder={canReorderSteps(loader.info())}
@@ -282,6 +292,7 @@ function Ready() {
             timeZone={timeZone}
             onBack={closeTask}
             onOpenAttachment={onOpenAttachment}
+            onPreviewAttachment={onPreviewAttachment}
             edits={editing.edits}
             myDay={myDay}
             stepOrder={canReorderSteps(loader.info())}
@@ -289,6 +300,15 @@ function Ready() {
             onDeleted={closeTask}
           />
         ))}
+      {preview !== null && (
+        <ImagePreview
+          key={preview.href}
+          href={preview.href}
+          name={preview.name}
+          onDownload={() => onOpenAttachment(preview.href, preview.name)}
+          onClose={() => setPreview(null)}
+        />
+      )}
       <EditStatus outbox={editing.outbox} notices={editing.notices} />
     </div>
   );
