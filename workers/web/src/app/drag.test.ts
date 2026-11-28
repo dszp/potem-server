@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { announce, dropIndex, dropRelation, sidebarDrop, startsDrag } from "./drag.ts";
+import { announce, dropIndex, dropRelation, dropZone, sidebarDrop, startsDrag } from "./drag.ts";
 import { sidebarDragModel } from "./views/Sidebar.tsx";
 import { draggableTasks } from "./views/TaskList.tsx";
 
@@ -37,6 +37,10 @@ describe("dropIndex", () => {
 
   it("a drop on a row it doesn't know returns the current index", () => {
     expect(dropIndex(ids, "c", "zz")).toBe(2);
+  });
+
+  it("a drop on a row it doesn't know, from another container, goes nowhere", () => {
+    expect(dropIndex(["b", "c"], "x", "zz")).toBeNull();
   });
 });
 
@@ -205,5 +209,120 @@ describe("sidebarDragModel", () => {
     expect(refs.get("A")).toEqual({ kind: "list", id: "A", groupId: "G" });
     // Reference lists don't move and take no drops.
     expect(refs.has("R")).toBe(false);
+  });
+});
+
+describe("dropZone", () => {
+  const g = { kind: "group" as const, id: "G", groupId: null };
+  const l = { kind: "list" as const, id: "L", groupId: null };
+  it("splits a group's row into above, into and below for a list", () => {
+    expect(dropZone(g, 0.1, true)).toBe("above");
+    expect(dropZone(g, 0.24, true)).toBe("above");
+    expect(dropZone(g, 0.25, true)).toBe("into");
+    expect(dropZone(g, 0.5, true)).toBe("into");
+    expect(dropZone(g, 0.75, true)).toBe("into");
+    expect(dropZone(g, 0.8, true)).toBe("below");
+  });
+  it("splits any other row, and a group's row for a group, in halves", () => {
+    expect(dropZone(l, 0.4, true)).toBe("above");
+    expect(dropZone(l, 0.6, true)).toBe("below");
+    expect(dropZone(g, 0.4, false)).toBe("above");
+    expect(dropZone(g, 0.6, false)).toBe("below");
+  });
+  it("a fraction outside the row counts as its nearer edge", () => {
+    expect(dropZone(g, -0.5, true)).toBe("above");
+    expect(dropZone(g, 1.5, true)).toBe("below");
+  });
+  it("has no zone without a pointer (a keyboard drag), and only below for the default list", () => {
+    expect(dropZone(g, null, true)).toBeNull();
+    expect(dropZone({ kind: "default", id: "HOME", groupId: null }, 0.1, true)).toBe("below");
+  });
+});
+
+describe("sidebarDrop by pointer", () => {
+  // Top level: L1, G1 (open: A, B, C), L2, G2 (empty), G3 (closed: X).
+  const layout = {
+    top: ["L1", "G1", "L2", "G2", "G3"],
+    groups: new Map<string, string[]>([["G1", ["A", "B", "C"]], ["G2", []], ["G3", ["X"]]]),
+  };
+  const open = (id: string) => id === "G1";
+  const list = (id: string, groupId: string | null = null) => ({ kind: "list" as const, id, groupId });
+  const group = (id: string) => ({ kind: "group" as const, id, groupId: null });
+
+  it("a list in the top quarter of a group's row goes above the group", () => {
+    expect(sidebarDrop(layout, list("L2"), group("G1"), 0.1, open)).toEqual({
+      kind: "list", sid: "L2", groupId: null, index: 1, shown: ["L1", "G1", "G2", "G3"], relation: "above",
+    });
+    // Out of a group, directly above another group.
+    expect(sidebarDrop(layout, list("B", "G1"), group("G2"), 0.1, open)).toMatchObject({ groupId: null, index: 3, relation: "above" });
+  });
+
+  it("a list in the middle of a group's row goes into it at the top", () => {
+    expect(sidebarDrop(layout, list("L2"), group("G3"), 0.5, open)).toEqual({
+      kind: "list", sid: "L2", groupId: "G3", index: 0, shown: ["X"], relation: "into",
+    });
+  });
+
+  it("a list in the bottom quarter goes below a closed or empty group, and into an open one", () => {
+    expect(sidebarDrop(layout, list("L1"), group("G3"), 0.9, open)).toEqual({
+      kind: "list", sid: "L1", groupId: null, index: 4, shown: ["G1", "L2", "G2", "G3"], relation: "below",
+    });
+    expect(sidebarDrop(layout, list("L1"), group("G2"), 0.9, open)).toMatchObject({ groupId: null, index: 3, relation: "below" });
+    expect(sidebarDrop(layout, list("L1"), group("G1"), 0.9, open)).toMatchObject({ groupId: "G1", index: 0, relation: "into" });
+  });
+
+  it("a list on the lower half of another group's last list goes to that group's bottom", () => {
+    expect(sidebarDrop(layout, list("L1"), list("C", "G1"), 0.7, open)).toEqual({
+      kind: "list", sid: "L1", groupId: "G1", index: 3, shown: ["A", "B", "C"], relation: "below",
+    });
+    expect(sidebarDrop(layout, list("L1"), list("C", "G1"), 0.3, open)).toMatchObject({ index: 2, relation: "above" });
+  });
+
+  it("within one container, the half picks the side", () => {
+    expect(sidebarDrop(layout, list("A", "G1"), list("B", "G1"), 0.7, open)).toMatchObject({ index: 1, relation: "below" });
+    expect(sidebarDrop(layout, list("A", "G1"), list("B", "G1"), 0.3, open)).toMatchObject({ index: 0, relation: "same" });
+  });
+
+  it("a group goes above or below a row by halves, and below the group of a list in one", () => {
+    expect(sidebarDrop(layout, group("G3"), group("G1"), 0.3, open)).toMatchObject({ kind: "group", index: 1, relation: "above" });
+    expect(sidebarDrop(layout, group("G3"), group("G1"), 0.7, open)).toMatchObject({ kind: "group", index: 2, relation: "below" });
+    expect(sidebarDrop(layout, group("G3"), list("B", "G1"), 0.3, open)).toMatchObject({ kind: "group", index: 2, relation: "below" });
+    expect(sidebarDrop(layout, group("G2"), list("L2"), 0.7, open)).toMatchObject({ kind: "group", index: 3, relation: "same" });
+  });
+});
+
+describe("sidebarDrop with the default list inside a group", () => {
+  const layout = {
+    top: ["G"],
+    groups: new Map<string, string[]>([["G", ["HOME", "A", "B"]]]),
+    fixed: new Set(["HOME"]),
+  };
+  const home = { kind: "default" as const, id: "HOME", groupId: "G" };
+  const list = (id: string, groupId: string | null = null) => ({ kind: "list" as const, id, groupId });
+  const group = { kind: "group" as const, id: "G", groupId: null };
+
+  it("a drop into the group lands below the default list, never above", () => {
+    expect(sidebarDrop(layout, list("L"), group, 0.5, () => true)).toEqual({
+      kind: "list", sid: "L", groupId: "G", index: 1, shown: ["HOME", "A", "B"], relation: "into",
+    });
+    expect(sidebarDrop(layout, list("L"), group)).toMatchObject({ index: 1 });
+  });
+
+  it("a drop on the default list lands just below it", () => {
+    expect(sidebarDrop(layout, list("B", "G"), home, 0.1, () => true)).toMatchObject({ groupId: "G", index: 1, relation: "below" });
+    expect(sidebarDrop(layout, list("A", "G"), home, 0.1, () => true)).toMatchObject({ index: 1, relation: "same" });
+  });
+});
+
+describe("sidebarDragModel with a grouped default list", () => {
+  const item = (id: string, isDefault = false) => ({ id, name: id, emoji: null, isDefault, accent: null, count: 0 });
+  it("keeps it in the group's members as a fixed entry and a target", () => {
+    const { layout, refs } = sidebarDragModel({
+      top: [{ kind: "group", id: "G", name: "G", lists: [item("HOME", true), item("A")] }],
+      reference: [],
+    });
+    expect(layout.groups.get("G")).toEqual(["HOME", "A"]);
+    expect([...(layout.fixed ?? [])]).toEqual(["HOME"]);
+    expect(refs.get("HOME")).toEqual({ kind: "default", id: "HOME", groupId: "G" });
   });
 });

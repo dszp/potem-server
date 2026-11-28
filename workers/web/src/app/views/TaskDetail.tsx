@@ -677,7 +677,7 @@ function Steps({
     if (over === null) return;
     const sid = String(active.id);
     const index = dropIndex(ids, sid, String(over.id));
-    if (index !== ids.indexOf(sid)) onReorder(sid, index, ids.filter((x) => x !== sid));
+    if (index !== null && index !== ids.indexOf(sid)) onReorder(sid, index, ids.filter((x) => x !== sid));
   };
   const ghost = dragging === null ? undefined : steps.find((s) => s.id === dragging);
   return (

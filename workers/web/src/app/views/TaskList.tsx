@@ -186,8 +186,8 @@ export function TaskList({
     if (over === null) return;
     const sid = String(active.id);
     const index = dropIndex(sortable, sid, String(over.id));
-    // Dropped back in place: nothing to send.
-    if (index === sortable.indexOf(sid)) return;
+    // Dropped back in place, or nowhere: nothing to send.
+    if (index === null || index === sortable.indexOf(sid)) return;
     edits.reorderTask(sid, index, sortable.filter((x) => x !== sid), myDayView);
   };
 

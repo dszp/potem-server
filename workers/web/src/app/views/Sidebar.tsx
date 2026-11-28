@@ -2,10 +2,13 @@ import {
   type CollisionDetection,
   DndContext,
   type DragEndEvent,
-  type DragOverEvent,
+  type DragMoveEvent,
+  MeasuringStrategy,
   closestCenter,
+  pointerWithin,
   useDroppable,
 } from "@dnd-kit/core";
+import { getEventCoordinates } from "@dnd-kit/utilities";
 import { SortableContext } from "@dnd-kit/sortable";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SmartList } from "../../sync/feed.ts";
@@ -15,6 +18,7 @@ import {
   type Relation,
   type SideRef,
   type SidebarLayout,
+  type SidebarPlacement,
   announcements,
   screenReaderInstructions,
   sidebarDrop,
@@ -114,15 +118,17 @@ export function leaveEndsPress(pointerType: string): boolean {
 
 /**
  * The sidebar as drags see it (drag.ts SidebarLayout), and each draggable or
- * droppable row by id. The default list and reference lists don't move; the
- * top-level default list is a drop target meaning "just below it". A default
- * list inside a group is neither.
+ * droppable row by id. The default list and reference lists don't move. The
+ * default list is a drop target meaning "just below it"; inside a group it
+ * stays in the group's members as a fixed first entry, so nothing is placed
+ * above it there either.
  */
 export function sidebarDragModel(tree: SidebarTree): { layout: SidebarLayout; refs: Map<string, SideRef>; names: Map<string, string> } {
   const top: string[] = [];
   const groups = new Map<string, string[]>();
   const refs = new Map<string, SideRef>();
   const names = new Map<string, string>();
+  const fixed = new Set<string>();
   for (const e of tree.top) {
     if (e.kind === "list") {
       names.set(e.list.id, e.list.name);
@@ -138,14 +144,14 @@ export function sidebarDragModel(tree: SidebarTree): { layout: SidebarLayout; re
     refs.set(e.id, { kind: "group", id: e.id, groupId: null });
     const members: string[] = [];
     for (const l of e.lists) {
-      if (l.isDefault) continue;
       members.push(l.id);
       names.set(l.id, l.name);
-      refs.set(l.id, { kind: "list", id: l.id, groupId: e.id });
+      if (l.isDefault) fixed.add(l.id);
+      refs.set(l.id, { kind: l.isDefault ? "default" : "list", id: l.id, groupId: e.id });
     }
     groups.set(e.id, members);
   }
-  return { layout: { top, groups }, refs, names };
+  return { layout: { top, groups, fixed }, refs, names };
 }
 
 type Dialog =
@@ -234,36 +240,53 @@ export function Sidebar({
   // Dragging lists and groups (only when lists can be arranged). The rows
   // don't move aside while dragging, since a drop can change container: the
   // row under the pointer shows where the drop lands instead (drop-above,
-  // drop-below, or drop-into for a group's row).
+  // drop-below, or drop-into for a group's row). Where on that row the
+  // pointer is picks the side (drag.ts dropZone).
   const sensors = useDragSensors();
   const [dragging, setDragging] = useState<string | null>(null);
   const [marker, setMarker] = useState<{ id: string; relation: Relation } | null>(null);
-  const placement = (active: string, over: string) => {
-    const a = drag.refs.get(active), o = drag.refs.get(over);
-    return a === undefined || o === undefined ? null : sidebarDrop(drag.layout, a, o);
+  // The placement the last move computed: the drop and the announcements use
+  // it, since they don't see the pointer.
+  const last = useRef<{ active: string; over: string; p: SidebarPlacement | null } | null>(null);
+  const showsLists = (id: string) => !closed.has(id) && (drag.layout.groups.get(id)?.length ?? 0) > 0;
+  const placement = (e: DragMoveEvent): SidebarPlacement | null => {
+    const { active, over } = e;
+    if (over === null) return null;
+    const a = drag.refs.get(String(active.id)), o = drag.refs.get(String(over.id));
+    if (a === undefined || o === undefined) return null;
+    // The pointer's height within the row; none for a keyboard drag.
+    const start = getEventCoordinates(e.activatorEvent);
+    const fraction = start === null || over.rect.height === 0 ? null : (start.y + e.delta.y - over.rect.top) / over.rect.height;
+    return sidebarDrop(drag.layout, a, o, fraction, showsLists);
   };
+  const track = (e: DragMoveEvent) => {
+    const p = placement(e);
+    const over = e.over === null ? "" : String(e.over.id);
+    last.current = { active: String(e.active.id), over, p };
+    const next = p === null || p.relation === "same" ? null : { id: over, relation: p.relation };
+    setMarker((m) => (m?.id === next?.id && m?.relation === next?.relation ? m : next));
+  };
+  const lastRelation = (a: string, o: string): Relation =>
+    last.current?.active === a && last.current.over === o ? (last.current.p?.relation ?? "same") : "same";
   const nameOf = (id: string) => drag.names.get(id) ?? "list";
-  const a11y = useMemo(
-    () => ({ announcements: announcements(nameOf, (a, o) => placement(a, o)?.relation ?? "same"), screenReaderInstructions }),
-    [drag],
-  );
-  // A group goes only among top-level rows; a list in a group stands for its group then.
+  const a11y = useMemo(() => ({ announcements: announcements(nameOf, lastRelation), screenReaderInstructions }), [drag]);
+  // The row under the pointer, else (a keyboard drag) the nearest. A group
+  // goes only among top-level rows; a list in a group stands for its group then.
   const collision: CollisionDetection = (args) => {
     const group = drag.refs.get(String(args.active.id))?.kind === "group";
-    return closestCenter(group ? { ...args, droppableContainers: args.droppableContainers.filter((c) => drag.refs.get(String(c.id))?.groupId === null) } : args);
-  };
-  const onDragOver = ({ active, over }: DragOverEvent) => {
-    const p = over === null ? null : placement(String(active.id), String(over.id));
-    setMarker(p === null || over === null || p.relation === "same" ? null : { id: String(over.id), relation: p.relation });
+    const a = group ? { ...args, droppableContainers: args.droppableContainers.filter((c) => drag.refs.get(String(c.id))?.groupId === null) } : args;
+    const under = pointerWithin(a);
+    return under.length > 0 ? under : closestCenter(a);
   };
   const endDrag = () => {
     swallowClickAfterDrop();
     setDragging(null);
     setMarker(null);
   };
-  const onDragEnd = ({ active, over }: DragEndEvent) => {
+  const onDragEnd = (e: DragEndEvent) => {
     endDrag();
-    const p = over === null ? null : placement(String(active.id), String(over.id));
+    const p = placement(e);
+    last.current = null;
     if (p === null || p.relation === "same") return;
     if (p.kind === "group") edits.placeGroup(p.sid, p.index, p.shown);
     else {
@@ -382,7 +405,7 @@ export function Sidebar({
           <span className="side-name">{l.name}</span>
           {l.count !== null && l.count > 0 && <span className="side-count">{l.count}</span>}
         </RouteLink>,
-        l.isDefault ? (nested ? "none" : "target") : drag,
+        l.isDefault ? "target" : drag,
       )}
     </li>
   );
@@ -414,7 +437,10 @@ export function Sidebar({
           collisionDetection={collision}
           accessibility={a11y}
           onDragStart={({ active }) => setDragging(String(active.id))}
-          onDragOver={onDragOver}
+          // Rows can change size and place while the list scrolls.
+          measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
+          onDragMove={track}
+          onDragOver={track}
           onDragEnd={onDragEnd}
           onDragCancel={endDrag}
         >
@@ -444,7 +470,7 @@ export function Sidebar({
                       "move",
                     )}
                     {!closed.has(e.id) && e.lists.length > 0 && (
-                      <SortableContext items={drag.layout.groups.get(e.id) ?? []}>
+                      <SortableContext items={(drag.layout.groups.get(e.id) ?? []).filter((id) => !drag.layout.fixed?.has(id))}>
                         <ul className="side-list">{e.lists.map((l) => listLink(l, true))}</ul>
                       </SortableContext>
                     )}

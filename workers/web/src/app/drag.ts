@@ -19,12 +19,16 @@ import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
  * The index among `ids` without `active` that a drop of `active` on `over`
  * gives: `over`'s place, as dnd-kit's sortable moves an item. Moving down
  * lands below `over`, moving up above it, and from another container (when
- * `ids` doesn't hold `active`) above it. A drop on itself, or on a row `ids`
- * doesn't hold, returns `active`'s current index: the no-op.
+ * `ids` doesn't hold `active`) above it. A drop on itself returns `active`'s
+ * current index: the no-op. A drop on a row `ids` doesn't hold returns
+ * `active`'s current index too, or null when `ids` doesn't hold `active`
+ * either: there is no place for it, and the caller sends nothing.
  */
-export function dropIndex(ids: readonly string[], active: string, over: string): number {
+export function dropIndex(ids: readonly string[], active: string, over: string): number | null {
   const to = ids.indexOf(over);
-  return to === -1 ? ids.indexOf(active) : to;
+  if (to !== -1) return to;
+  const from = ids.indexOf(active);
+  return from === -1 ? null : from;
 }
 
 export type Relation = "above" | "below" | "same" | "into";
@@ -40,11 +44,13 @@ export function dropRelation(ids: readonly string[], active: string, over: strin
  * The sidebar as drags see it. `top` holds the top-level lists and groups in
  * order, without the default list (it never moves, and nothing goes above
  * it); `groups` holds each group's lists in order. Reference lists are in
- * neither: they don't move.
+ * neither: they don't move. `fixed` names group members that don't move: a
+ * default list inside a group, which keeps its place at the group's top.
  */
 export interface SidebarLayout {
   top: string[];
   groups: ReadonlyMap<string, string[]>;
+  fixed?: ReadonlySet<string>;
 }
 
 /** A sidebar row: a list (in a group or at the top level), a group, or the default list. */
@@ -54,23 +60,52 @@ export type SidebarPlacement =
   | { kind: "list"; sid: string; groupId: string | null; index: number; shown: string[]; relation: Relation }
   | { kind: "group"; sid: string; index: number; shown: string[]; relation: Relation };
 
+export type Zone = "above" | "into" | "below";
+
+/**
+ * Which part of the row under the pointer a drop is on. `fraction` is the
+ * pointer's height within the row (0 at the top, 1 at the bottom), or null
+ * without a pointer (a keyboard drag). A group's row, for a list (`into`
+ * true): the top quarter is above it, the bottom quarter below it, and the
+ * middle into it. Any other row: halves. The default list: always below.
+ */
+export function dropZone(over: SideRef, fraction: number | null, into: boolean): Zone | null {
+  if (over.kind === "default") return "below";
+  if (fraction === null) return null;
+  if (over.kind === "group" && into) return fraction < 0.25 ? "above" : fraction > 0.75 ? "below" : "into";
+  return fraction < 0.5 ? "above" : "below";
+}
+
 const without = (ids: readonly string[], id: string) => ids.filter((x) => x !== id);
 
 /**
  * Where a drop of `active` on `over` puts it, as Edits.placeList or
- * placeGroup take it.
+ * placeGroup take it. `fraction` is as for dropZone; `showsLists` says whether
+ * a group's lists are shown under its row (open and not empty).
  *
- * - On the default list: the top of the top level, just below it.
- * - A list on a group's row: that group, at the top.
- * - A list on a list: that list's container, at its place (dropIndex).
- * - A group on anything: the top level, at the place of the top-level row
- *   it is over (for a list in a group, that group).
+ * - On the default list: just below it, never above.
+ * - A list on a group's row: above the group, into it at the top (below any
+ *   fixed default list), or below it. Below an open group with lists is its
+ *   top, since that is where its first list is; below a closed or empty
+ *   group is the top level, after it.
+ * - A list on a list: above or below it, in that list's container.
+ * - A group on a row: above or below it at the top level; on a list inside a
+ *   group, below that group.
+ * - Without a pointer (a keyboard drag), a list on a group's row goes into it,
+ *   and on any other row takes that row's place (dropIndex).
  *
  * `relation` is "same" for a drop that leaves it where it is: the view sends
  * nothing then.
  */
-export function sidebarDrop(layout: SidebarLayout, active: SideRef, over: SideRef): SidebarPlacement {
-  const p = place(layout, active, over);
+export function sidebarDrop(
+  layout: SidebarLayout,
+  active: SideRef,
+  over: SideRef,
+  fraction: number | null = null,
+  showsLists: (groupId: string) => boolean = () => false,
+): SidebarPlacement | null {
+  const p = place(layout, active, over, dropZone(over, fraction, active.kind !== "group"), showsLists);
+  if (p === null) return null;
   // In place: the same container, at the index it already has. Edits would
   // judge that by sort keys, which can be tied; the view knows for sure.
   const from = p.kind === "group" ? null : active.groupId;
@@ -79,35 +114,53 @@ export function sidebarDrop(layout: SidebarLayout, active: SideRef, over: SideRe
   return from === to && ids.indexOf(active.id) === p.index ? { ...p, relation: "same" } : p;
 }
 
-function place(layout: SidebarLayout, active: SideRef, over: SideRef): SidebarPlacement {
+function place(layout: SidebarLayout, active: SideRef, over: SideRef, zone: Zone | null, showsLists: (id: string) => boolean): SidebarPlacement | null {
+  const members = (g: string) => layout.groups.get(g) ?? [];
+  const fixed = (id: string) => layout.fixed?.has(id) === true;
+  // A group's top: below the fixed lists that lead it.
+  const groupTop = (g: string) => {
+    const ids = without(members(g), active.id);
+    const i = ids.findIndex((id) => !fixed(id));
+    return i === -1 ? ids.length : i;
+  };
+  const top = without(layout.top, active.id);
+  const near = (ids: string[], id: string, z: "above" | "below") => {
+    const i = ids.indexOf(id);
+    return i === -1 ? null : z === "above" ? i : i + 1;
+  };
+
   if (active.kind === "group") {
-    const target = over.kind === "list" && over.groupId !== null ? over.groupId : over.id;
-    const shown = without(layout.top, active.id);
-    if (over.kind === "default") return { kind: "group", sid: active.id, index: 0, shown, relation: "below" };
-    return {
-      kind: "group",
-      sid: active.id,
-      index: dropIndex(layout.top, active.id, target),
-      shown,
-      relation: dropRelation(layout.top, active.id, target),
-    };
+    const group = (index: number | null, relation: Relation): SidebarPlacement | null =>
+      index === null ? null : { kind: "group", sid: active.id, index, shown: top, relation };
+    if (over.kind === "default" && over.groupId === null) return group(0, "below");
+    const target = over.groupId ?? over.id;
+    if (target === active.id) return group(layout.top.indexOf(active.id), "same");
+    if (zone === null) {
+      const index = dropIndex(layout.top, active.id, target);
+      return group(index, dropRelation(layout.top, active.id, target));
+    }
+    const z = over.groupId !== null || zone === "into" ? "below" : zone;
+    return group(near(top, target, z), z);
   }
+
+  const list = (groupId: string | null, index: number | null, relation: Relation): SidebarPlacement | null => {
+    if (index === null) return null;
+    const shown = groupId === null ? top : without(members(groupId), active.id);
+    return { kind: "list", sid: active.id, groupId, index, shown, relation };
+  };
   if (over.kind === "default") {
-    return { kind: "list", sid: active.id, groupId: null, index: 0, shown: without(layout.top, active.id), relation: "below" };
+    return over.groupId === null
+      ? list(null, 0, "below")
+      : list(over.groupId, near(without(members(over.groupId), active.id), over.id, "below"), "below");
   }
   if (over.kind === "group") {
-    const members = layout.groups.get(over.id) ?? [];
-    return { kind: "list", sid: active.id, groupId: over.id, index: 0, shown: without(members, active.id), relation: "into" };
+    if (zone === null || zone === "into" || (zone === "below" && showsLists(over.id))) return list(over.id, groupTop(over.id), "into");
+    return list(null, near(top, over.id, zone), zone);
   }
-  const ids = over.groupId === null ? layout.top : (layout.groups.get(over.groupId) ?? []);
-  return {
-    kind: "list",
-    sid: active.id,
-    groupId: over.groupId,
-    index: dropIndex(ids, active.id, over.id),
-    shown: without(ids, active.id),
-    relation: dropRelation(ids, active.id, over.id),
-  };
+  const ids = over.groupId === null ? layout.top : members(over.groupId);
+  if (zone === null) return list(over.groupId, dropIndex(ids, active.id, over.id), dropRelation(ids, active.id, over.id));
+  const z = zone === "into" ? "below" : zone;
+  return list(over.groupId, near(without(ids, active.id), over.id, z), z);
 }
 
 type Closest = { closest(selector: string): unknown };
