@@ -55,8 +55,8 @@ const BACKOFF_START_MS = 1000;
 const BACKOFF_CAP_MS = 30_000;
 // A mutation the server keeps answering `failed` with retry: true is given up
 // after this many answers, or once this long has passed since the first one.
-const MAX_FAILED_ANSWERS = 5;
-const MAX_FAILING_MS = 5 * 60_000;
+export const MAX_FAILED_ANSWERS = 5;
+export const MAX_FAILING_MS = 5 * 60_000;
 const PULL_RETRY_START_MS = 2000;
 
 /** The wait before retry number `failures` (from 1) of a send: 1 s, 2 s, 4 s … capped at 30 s. */

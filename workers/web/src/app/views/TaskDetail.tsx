@@ -104,9 +104,9 @@ export function TaskDetail({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmFile, setConfirmFile] = useState<{ id: string; name: string } | null>(null);
   const [dropping, setDropping] = useState(false);
-  // Files refused in the page (over 25 MiB): they never reach the uploader,
-  // so their rows are kept here, per task, until dismissed.
-  const [refused, setRefused] = useState<readonly { key: number; taskId: string; name: string }[]>([]);
+  // Files refused in the page (over 25 MiB, or empty): they never reach the
+  // uploader, so their rows are kept here, per task, until dismissed.
+  const [refused, setRefused] = useState<readonly { key: number; taskId: string; name: string; reason: string }[]>([]);
   const refusedKey = useRef(0);
   const allUploads = useSyncExternalStore(uploads?.subscribe ?? noSubscribe, uploads?.pending ?? noUploads);
   // After a step is deleted, focus goes to the next step (else the previous),
@@ -160,8 +160,9 @@ export function TaskDetail({
     if (!uploader) return;
     for (const f of files) {
       const r = uploader.add(t.id, f);
-      if ("refused" in r && r.refused === "too_large") {
-        setRefused((prev) => [...prev, { key: ++refusedKey.current, taskId: t.id, name: f.name }]);
+      if ("refused" in r && r.refused !== "stopped") {
+        const reason = r.refused;
+        setRefused((prev) => [...prev, { key: ++refusedKey.current, taskId: t.id, name: f.name, reason }]);
       }
     }
   };
@@ -424,7 +425,7 @@ function FilesCard({
   links: MirrorTask["links"];
   attachments: MirrorTask["attachments"];
   uploads: readonly Upload[];
-  refused: readonly { key: number; name: string }[];
+  refused: readonly { key: number; name: string; reason: string }[];
   onOpen: (href: string, name: string) => void;
   onDelete?: (a: { id: string; name: string }) => void;
   onAdd?: (files: Iterable<File>) => void;
@@ -485,7 +486,8 @@ function FilesCard({
             <span className="upload-state">
               — {u.state === "failed" ? `Couldn't upload: ${uploadFailureText(u.error)}` : "Uploading…"}
             </span>
-            {u.state === "failed" && (
+            {/* Not while its request is open: that can't be called back. */}
+            {u.state !== "sending" && (
               <button type="button" className="text-button" onClick={() => onDismissUpload(u.sid)}>
                 Dismiss
               </button>
@@ -495,7 +497,7 @@ function FilesCard({
         {refused.map((r) => (
           <p key={r.key} className="detail-line file upload failed">
             <FileIcon /> <span className="upload-name">{r.name}</span>
-            <span className="upload-state">— Couldn't upload: {uploadFailureText("too_large")}</span>
+            <span className="upload-state">— Couldn't upload: {uploadFailureText(r.reason)}</span>
             <button type="button" className="text-button" onClick={() => onDismissRefused(r.key)}>
               Dismiss
             </button>

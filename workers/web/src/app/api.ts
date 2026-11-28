@@ -76,18 +76,19 @@ export function createBffFetch(fetchFn: typeof fetch, session: SessionClient): B
  * file is (or application/octet-stream), with the task, sid and name in the
  * query. The browser sets Content-Length from the Blob, which the BFF
  * requires. A retry after a session refresh resends the same Blob, which a
- * fetch can read again. Resolves with the server's answer unchanged; the
+ * fetch can read again. `signal` aborts it (the uploader's sign-out). Resolves with the server's answer unchanged; the
  * uploader (uploads.ts) reads it.
  */
 export function sendUpload(
   bff: BffFetch,
-  req: { taskId: string; sid: string; file: Blob; name: string },
+  req: { taskId: string; sid: string; file: Blob; name: string; signal?: AbortSignal },
 ): Promise<Response> {
   const query = new URLSearchParams({ task_id: req.taskId, sid: req.sid, name: req.name });
   return bff(`attachments?${query}`, {
     method: "POST",
     body: req.file,
     contentType: req.file.type || "application/octet-stream",
+    ...(req.signal ? { signal: req.signal } : {}),
   });
 }
 

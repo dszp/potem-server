@@ -11,18 +11,27 @@
 // - A network failure (send throws), a 502 or 503, or a 409 in_progress is
 //   retried after the outbox's backoff (1 s doubling to 30 s), unless the
 //   body says retry: false (a 502 graph_403, say), which the server means as
-//   final. Any other answer ends the upload as `failed` with the server's
-//   error, shown until dismissed.
+//   final. Retryable answers are capped as the outbox caps `failed` with
+//   retry: the upload gives up on the sixth, or once more than 5 minutes have
+//   passed since the first, so one stuck upload can't hold the queue for
+//   ever. A thrown send (offline, a timeout) has no cap, as in the outbox.
+//   Any other answer ends the upload as `failed` with the server's error,
+//   shown until dismissed.
+// - Between attempts the upload is `waiting` and can be dismissed, which
+//   cancels the retry and lets the next upload go. Only the open request
+//   can't be called back.
 // - After applied or duplicate the uploader asks for a pull that starts after
 //   the answer (loader.pullAfter, as the outbox does) and keeps the upload
 //   listed until that pull succeeds, so the file never vanishes from the task
 //   between the answer and the pull. A failed pull is retried from 2 s.
 // - Files over 25 MiB are refused before sending: To Do's limit, which the
-//   BFF and server enforce too.
-// - drop() (sign-out) forgets everything and stops the uploader for good;
-//   an answer that arrives after it is ignored.
+//   BFF and server enforce too. Empty files are refused as well: the server
+//   answers an empty body 400 (packages/core/api/uploads.ts).
+// - drop() (sign-out) forgets everything, aborts the open request (so a file
+//   sign-out counted as lost doesn't attach after all) and stops the
+//   uploader for good; an answer that arrives after it is ignored.
 
-import { pullRetryDelayMs, retryDelayMs } from "../sync/outbox.ts";
+import { MAX_FAILED_ANSWERS, MAX_FAILING_MS, pullRetryDelayMs, retryDelayMs } from "../sync/outbox.ts";
 
 /** To Do's per-file limit, 25 MiB (SYNC-API §5.6). */
 export const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
@@ -38,6 +47,8 @@ export interface UploadRequest {
   sid: string;
   file: UploadSource;
   name: string;
+  /** Aborted when the uploader is dropped (sign-out); the sender passes it to its request. */
+  signal: AbortSignal;
 }
 
 export interface Upload {
@@ -56,6 +67,8 @@ export interface UploaderDeps {
   /** A pull that starts after this call (loader.pullAfter). */
   pullAfter(): Promise<void>;
   sleep(ms: number): Promise<void>;
+  /** Milliseconds now, for the 5-minute give-up; defaults to Date.now. */
+  now?(): number;
   newSid(): string;
   /** An upload ended: failed, or applied and pulled (it then leaves pending()). */
   onDone?(u: Upload): void;
@@ -63,12 +76,12 @@ export interface UploaderDeps {
 
 export interface Uploader {
   /** Queues `file` for `taskId`. Refuses a file over 25 MiB, and everything after drop(). */
-  add(taskId: string, file: File): Upload | { refused: "too_large" | "stopped" };
+  add(taskId: string, file: File): Upload | { refused: "too_large" | "empty" | "stopped" };
   /** Every upload not yet gone: waiting, sending, applied but not yet pulled, or failed. */
   pending(): readonly Upload[];
   /** How many the server hasn't answered yet: what closing the tab or signing out would lose. */
   unsent(): number;
-  /** Forgets a failed or waiting upload. One being sent can't be called back. */
+  /** Forgets a failed or waiting upload, cancelling its retry. One whose request is open can't be called back. */
   dismiss(sid: string): void;
   /** Forgets everything and stops; returns how many were unsent. */
   drop(): number;
@@ -80,9 +93,14 @@ interface Item {
   file: UploadSource;
   // The server answered applied or duplicate; waiting for a pull.
   answered: boolean;
+  // Ends the backoff sleep early (dismiss, drop).
+  wake?: () => void;
+  // sendOne has taken it.
+  started?: boolean;
 }
 
-type Outcome = { ok: true } | { retry: true } | { error: string };
+// `error` on a retry is what the upload fails with if it gives up.
+type Outcome = { ok: true } | { retry: true; error: string } | { error: string };
 
 const RETRY_STATUSES = new Set([502, 503]);
 
@@ -90,8 +108,8 @@ async function outcomeOf(res: Response): Promise<Outcome> {
   const body = (await res.json().catch(() => null)) as { status?: unknown; error?: unknown; retry?: unknown } | null;
   if (res.status === 200 && (body?.status === "applied" || body?.status === "duplicate")) return { ok: true };
   const error = typeof body?.error === "string" ? body.error : `http_${res.status}`;
-  if (RETRY_STATUSES.has(res.status) && body?.retry !== false) return { retry: true };
-  if (res.status === 409 && error === "in_progress") return { retry: true };
+  if (RETRY_STATUSES.has(res.status) && body?.retry !== false) return { retry: true, error };
+  if (res.status === 409 && error === "in_progress") return { retry: true, error };
   return { error };
 }
 
@@ -100,6 +118,8 @@ export function createUploader(deps: UploaderDeps): Uploader {
   let shown: readonly Upload[] = [];
   let running = false;
   let stopped = false;
+  const aborter = new AbortController();
+  const now = deps.now ?? (() => Date.now());
   const watchers = new Set<() => void>();
 
   const changed = () => {
@@ -146,16 +166,26 @@ export function createUploader(deps: UploaderDeps): Uploader {
     done(item.upload);
   };
 
-  // Sends one upload until it is answered for good.
+  const fail = (item: Item, error: string) => {
+    update(item, { ...item.upload, state: "failed", error });
+    done(item.upload);
+  };
+
+  // Sends one upload until it is answered for good, given up, or dismissed.
   const sendOne = async (item: Item) => {
-    update(item, { ...item.upload, state: "sending" });
     const { sid, taskId, name } = item.upload;
+    // Retryable answers (not thrown sends): how many, and when the first came.
+    let answers = 0;
+    let firstAnswer = 0;
     for (let failures = 1; ; failures++) {
+      update(item, { ...item.upload, state: "sending" });
       let outcome: Outcome;
+      let thrown = false;
       try {
-        outcome = await outcomeOf(await deps.send({ taskId, sid, file: item.file, name }));
+        outcome = await outcomeOf(await deps.send({ taskId, sid, file: item.file, name, signal: aborter.signal }));
       } catch {
-        outcome = { retry: true };
+        outcome = { retry: true, error: "network" };
+        thrown = true;
       }
       if (!live(item)) return;
       if ("ok" in outcome) {
@@ -163,12 +193,15 @@ export function createUploader(deps: UploaderDeps): Uploader {
         void settle(item);
         return;
       }
-      if ("error" in outcome) {
-        update(item, { ...item.upload, state: "failed", error: outcome.error });
-        done(item.upload);
-        return;
+      if (!("retry" in outcome)) return fail(item, outcome.error);
+      if (!thrown) {
+        if (answers === 0) firstAnswer = now();
+        answers += 1;
+        if (answers > MAX_FAILED_ANSWERS || now() - firstAnswer > MAX_FAILING_MS) return fail(item, outcome.error);
       }
-      await deps.sleep(retryDelayMs(failures));
+      update(item, { ...item.upload, state: "waiting" });
+      await Promise.race([deps.sleep(retryDelayMs(failures)), new Promise<void>((r) => (item.wake = r))]);
+      item.wake = undefined;
       if (!live(item)) return;
     }
   };
@@ -177,8 +210,11 @@ export function createUploader(deps: UploaderDeps): Uploader {
     running = true;
     try {
       for (;;) {
-        const next = items.find((i) => i.upload.state === "waiting");
+        // An item not yet started: one in a backoff is `waiting` too, but its
+        // own sendOne is the run's current await, so it is never picked here.
+        const next = items.find((i) => i.upload.state === "waiting" && !i.started);
         if (stopped || next === undefined) return;
+        next.started = true;
         await sendOne(next);
       }
     } finally {
@@ -190,6 +226,7 @@ export function createUploader(deps: UploaderDeps): Uploader {
     add(taskId, file) {
       if (stopped) return { refused: "stopped" };
       if (file.size > UPLOAD_MAX_BYTES) return { refused: "too_large" };
+      if (file.size === 0) return { refused: "empty" };
       const item: Item = {
         upload: { sid: deps.newSid(), taskId, name: file.name, size: file.size, state: "waiting" },
         file,
@@ -204,11 +241,15 @@ export function createUploader(deps: UploaderDeps): Uploader {
     unsent: () => items.filter((i) => i.upload.state !== "failed" && !i.answered).length,
     dismiss(sid) {
       const item = items.find((i) => i.upload.sid === sid);
-      if (item && item.upload.state !== "sending") remove(item);
+      if (!item || item.upload.state === "sending") return;
+      remove(item);
+      item.wake?.();
     },
     drop() {
       const n = items.filter((i) => i.upload.state !== "failed" && !i.answered).length;
       stopped = true;
+      aborter.abort();
+      for (const i of items) i.wake?.();
       if (items.length > 0) {
         items = [];
         changed();

@@ -286,3 +286,28 @@ export function announcements(
     onDragCancel: ({ active }) => announce.cancel(name(String(active.id))),
   };
 }
+
+/**
+ * Keeps a file dragged over the page from opening in the tab. A browser
+ * handles a file dropped anywhere nobody claimed by navigating to it, which
+ * would leave the app; only the task detail pane takes files. Listening on
+ * the window, this runs after any pane's handler: a drag a pane accepted
+ * (defaultPrevented) keeps its drop effect, any other drag carrying files is
+ * refused (dropEffect "none") and its drop swallowed. Drags without files
+ * (dnd-kit's pointer drags, dragged text) are left alone. Returns a function
+ * that stops it.
+ */
+export function blockStrayFileDrops(target: EventTarget): () => void {
+  const onDrag = (e: Event) => {
+    const dt = (e as DragEvent).dataTransfer;
+    if (!dt || !Array.from(dt.types).includes("Files") || e.defaultPrevented) return;
+    e.preventDefault();
+    if (e.type === "dragover") dt.dropEffect = "none";
+  };
+  target.addEventListener("dragover", onDrag);
+  target.addEventListener("drop", onDrag);
+  return () => {
+    target.removeEventListener("dragover", onDrag);
+    target.removeEventListener("drop", onDrag);
+  };
+}

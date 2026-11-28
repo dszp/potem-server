@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { announce, dropIndex, dropRelation, dropZone, pointerFraction, sidebarDrop, startsDrag } from "./drag.ts";
+import { announce, blockStrayFileDrops, dropIndex, dropRelation, dropZone, pointerFraction, sidebarDrop, startsDrag } from "./drag.ts";
 import { sidebarDragModel } from "./views/Sidebar.tsx";
 import { draggableTasks } from "./views/TaskList.tsx";
 
@@ -345,5 +345,56 @@ describe("pointerFraction", () => {
     expect(pointerFraction(null, rect)).toBeNull();
     expect(pointerFraction({ x: 0, y: 110 }, undefined)).toBeNull();
     expect(pointerFraction({ x: 0, y: 110 }, { top: 100, height: 0 })).toBeNull();
+  });
+});
+
+describe("blockStrayFileDrops", () => {
+  // An event as the window sees it: types from the drag, maybe already taken by a pane.
+  function dragEvent(type: string, types: string[], taken = false) {
+    const e = new Event(type, { cancelable: true });
+    const dataTransfer = { types, dropEffect: "move" };
+    Object.defineProperty(e, "dataTransfer", { value: dataTransfer });
+    if (taken) e.preventDefault();
+    return { e, dataTransfer };
+  }
+
+  it("stops the browser opening a file dragged or dropped anywhere outside a drop target", () => {
+    const target = new EventTarget();
+    blockStrayFileDrops(target);
+    const over = dragEvent("dragover", ["Files"]);
+    target.dispatchEvent(over.e);
+    expect(over.e.defaultPrevented).toBe(true);
+    expect(over.dataTransfer.dropEffect).toBe("none");
+    const drop = dragEvent("drop", ["Files"]);
+    target.dispatchEvent(drop.e);
+    expect(drop.e.defaultPrevented).toBe(true);
+  });
+
+  it("leaves drags without files alone", () => {
+    const target = new EventTarget();
+    blockStrayFileDrops(target);
+    for (const type of ["dragover", "drop"]) {
+      const d = dragEvent(type, ["text/plain"]);
+      target.dispatchEvent(d.e);
+      expect(d.e.defaultPrevented).toBe(false);
+      expect(d.dataTransfer.dropEffect).toBe("move");
+    }
+  });
+
+  it("keeps the drop effect a pane that takes the files chose", () => {
+    const target = new EventTarget();
+    blockStrayFileDrops(target);
+    const over = dragEvent("dragover", ["Files"], true);
+    over.dataTransfer.dropEffect = "copy";
+    target.dispatchEvent(over.e);
+    expect(over.dataTransfer.dropEffect).toBe("copy");
+  });
+
+  it("returns a function that stops blocking", () => {
+    const target = new EventTarget();
+    blockStrayFileDrops(target)();
+    const d = dragEvent("drop", ["Files"]);
+    target.dispatchEvent(d.e);
+    expect(d.e.defaultPrevented).toBe(false);
   });
 });

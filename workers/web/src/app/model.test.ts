@@ -572,6 +572,7 @@ describe("uploadFailureText", () => {
     expect(uploadFailureText("list_excluded")).toBe("This list doesn't sync.");
     expect(uploadFailureText("ambiguous_create")).toBe("The server couldn't tell which copy was yours. Check the task.");
     expect(uploadFailureText("unknown_task")).toBe("The task was deleted.");
+    expect(uploadFailureText("empty")).toBe("The file is empty.");
     expect(uploadFailureText("sid_in_use")).toBe("Try again later.");
     expect(uploadFailureText("http_404")).toBe("Try again later.");
   });
@@ -647,8 +648,8 @@ describe("moveTargets", () => {
 
 describe("unsavedEditsText", () => {
   it("counts the edits sign-out dropped, singular for one", () => {
-    expect(unsavedEditsText(1)).toBe("1 edit wasn't saved.");
-    expect(unsavedEditsText(3)).toBe("3 edits weren't saved.");
+    expect(unsavedEditsText(1)).toBe("1 change wasn't saved.");
+    expect(unsavedEditsText(3)).toBe("3 changes weren't saved.");
   });
 
   it("is null when nothing was dropped", () => {

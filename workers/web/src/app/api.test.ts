@@ -204,9 +204,11 @@ describe("sendUpload", () => {
   it("posts the file's bytes to /bff/api/attachments with the task, sid and name in the query", async () => {
     const { seen, bff } = recording([() => json({ status: "applied", sid: "s-1", cursor: "1" })]);
     const file = new File(["made-up"], "plan & notes.txt", { type: "text/plain" });
-    const res = await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: file.name });
+    const signal = new AbortController().signal;
+    const res = await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: file.name, signal });
     expect(res.status).toBe(200);
     expect(seen).toHaveLength(1);
+    expect(seen[0]!.init.signal).toBe(signal);
     const url = new URL(seen[0]!.url, "https://example.com");
     expect(url.pathname).toBe("/bff/api/attachments");
     expect([...url.searchParams]).toEqual([["task_id", "t-1"], ["sid", "s-1"], ["name", "plan & notes.txt"]]);
@@ -220,14 +222,14 @@ describe("sendUpload", () => {
   it("sends a file of unknown type as application/octet-stream", async () => {
     const { seen, bff } = recording([() => json({ status: "applied" })]);
     const file = new File(["x"], "blob");
-    await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: "blob" });
+    await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: "blob", signal: new AbortController().signal });
     expect(new Headers(seen[0]!.init.headers).get("content-type")).toBe("application/octet-stream");
   });
 
   it("after session_refresh_needed sends the same bytes again", async () => {
     const { seen, bff } = recording([refreshNeeded, () => json({ status: "applied" })]);
     const file = new File(["x"], "a.txt");
-    const res = await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: "a.txt" });
+    const res = await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: "a.txt", signal: new AbortController().signal });
     expect(res.status).toBe(200);
     expect(seen.map((s) => s.init.body)).toEqual([file, file]);
   });

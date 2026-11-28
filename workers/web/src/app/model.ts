@@ -273,16 +273,21 @@ const UPLOAD_FAILURES: Record<string, string> = {
   list_excluded: "This list doesn't sync.",
   ambiguous_create: "The server couldn't tell which copy was yours. Check the task.",
   unknown_task: "The task was deleted.",
+  // Refused in the page; the server answers an empty body 400.
+  empty: "The file is empty.",
 };
 
 /** Why an upload failed, for "Couldn't upload: …". */
 export const uploadFailureText = (error: string | undefined): string =>
   (error !== undefined && Object.hasOwn(UPLOAD_FAILURES, error) ? UPLOAD_FAILURES[error] : undefined) ?? "Try again later.";
 
-/** The signed-out screen's line for edits sign-out dropped; null when none were. */
+/**
+ * The signed-out screen's line for edits and uploads sign-out dropped; null
+ * when none were. "Change" covers both.
+ */
 export function unsavedEditsText(count: number | null): string | null {
   if (count === null || count <= 0) return null;
-  return count === 1 ? "1 edit wasn't saved." : `${count} edits weren't saved.`;
+  return count === 1 ? "1 change wasn't saved." : `${count} changes weren't saved.`;
 }
 
 // ---------------------------------------------------------------- sidebar

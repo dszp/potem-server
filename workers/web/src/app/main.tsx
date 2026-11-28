@@ -3,6 +3,7 @@ import "./styles.css";
 import { MirrorStore } from "../sync/store.ts";
 import { App, AppContext, type AppDeps } from "./App.tsx";
 import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
+import { blockStrayFileDrops } from "./drag.ts";
 import { dirtyEditors } from "./edit-session.ts";
 import { createEditing, watchOnline } from "./editing.ts";
 import { createLoader } from "./loader.ts";
@@ -42,6 +43,7 @@ window.addEventListener("beforeunload", (e) => {
   e.returnValue = "";
 });
 watchOnline(editing.outbox, window);
+blockStrayFileDrops(window);
 const deps: AppDeps = { store, session, loader, bff, editing };
 
 createRoot(document.getElementById("root")!).render(

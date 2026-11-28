@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { MAX_FAILED_ANSWERS, MAX_FAILING_MS } from "../sync/outbox.ts";
 import { type UploadRequest, UPLOAD_MAX_BYTES, createUploader } from "./uploads.ts";
 
 interface Sent {
@@ -12,9 +13,12 @@ const tick = async () => {
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
-function harness(opts: { pull?: () => Promise<void> } = {}) {
+function harness(opts: { pull?: () => Promise<void>; holdSleeps?: boolean } = {}) {
   const sent: Sent[] = [];
   const sleeps: number[] = [];
+  // With holdSleeps, a backoff lasts until wake() is called.
+  const sleepers: Array<() => void> = [];
+  let clock = 0;
   const done: string[] = [];
   let pulls = 0;
   let n = 0;
@@ -33,12 +37,17 @@ function harness(opts: { pull?: () => Promise<void> } = {}) {
     },
     sleep: (ms) => {
       sleeps.push(ms);
-      return Promise.resolve();
+      return opts.holdSleeps ? new Promise<void>((r) => sleepers.push(r)) : Promise.resolve();
     },
+    now: () => clock,
     newSid: () => `sid-${++n}`,
     onDone: (u) => done.push(`${u.sid}:${u.state}`),
   });
-  return { uploader, sent, sleeps, done, pulls: () => pulls };
+  return {
+    uploader, sent, sleeps, done, pulls: () => pulls,
+    wake: () => sleepers.shift()?.(),
+    advance: (ms: number) => (clock += ms),
+  };
 }
 
 const file = (name: string, text = "made-up bytes") => new File([text], name, { type: "text/plain" });
@@ -104,6 +113,105 @@ describe("createUploader", () => {
     expect(h.done).toEqual(["sid-1:failed"]);
     expect(h.sent.map((s) => s.req.sid)).toEqual(["sid-1", "sid-2"]);
     expect(h.uploader.unsent()).toBe(1);
+  });
+
+  it("fails ambiguous_create without retrying", async () => {
+    const h = harness();
+    h.uploader.add("task-1", file("a.txt"));
+    await tick();
+    h.sent[0]!.answer(409, { error: "ambiguous_create" });
+    await tick();
+    expect(h.sleeps).toEqual([]);
+    expect(h.sent).toHaveLength(1);
+    expect(h.uploader.pending()[0]).toMatchObject({ state: "failed", error: "ambiguous_create" });
+  });
+
+  it("gives up after as many retryable answers as the outbox allows", async () => {
+    const h = harness();
+    h.uploader.add("task-1", file("a.txt"));
+    h.uploader.add("task-1", file("b.txt"));
+    for (let i = 0; i < MAX_FAILED_ANSWERS; i++) {
+      await tick();
+      h.sent.at(-1)!.answer(503, { error: "write_busy", retry: true });
+    }
+    await tick();
+    expect(h.uploader.pending()[0]?.state).not.toBe("failed");
+    h.sent.at(-1)!.answer(503, { error: "write_busy", retry: true });
+    await tick();
+    expect(h.sent.filter((x) => x.req.sid === "sid-1")).toHaveLength(MAX_FAILED_ANSWERS + 1);
+    expect(h.uploader.pending()[0]).toMatchObject({ sid: "sid-1", state: "failed", error: "write_busy" });
+    // The queue moves on.
+    expect(h.sent.at(-1)!.req.sid).toBe("sid-2");
+  });
+
+  it("gives up once retryable answers have gone on longer than the outbox allows", async () => {
+    const h = harness();
+    h.uploader.add("task-1", file("a.txt"));
+    await tick();
+    h.sent[0]!.answer(409, { error: "in_progress", retry: true });
+    await tick();
+    h.advance(MAX_FAILING_MS + 1);
+    h.sent[1]!.answer(502, { error: "graph_unavailable", retry: true });
+    await tick();
+    expect(h.sent).toHaveLength(2);
+    expect(h.uploader.pending()[0]).toMatchObject({ state: "failed", error: "graph_unavailable" });
+  });
+
+  it("keeps retrying network failures without a limit", async () => {
+    const h = harness();
+    h.uploader.add("task-1", file("a.txt"));
+    for (let i = 0; i < MAX_FAILED_ANSWERS + 3; i++) {
+      await tick();
+      h.sent.at(-1)!.fail();
+    }
+    h.advance(MAX_FAILING_MS + 1);
+    await tick();
+    h.sent.at(-1)!.fail();
+    await tick();
+    expect(h.uploader.pending()[0]?.state).not.toBe("failed");
+    expect(h.sent).toHaveLength(MAX_FAILED_ANSWERS + 5);
+  });
+
+  it("dismiss during the wait between attempts cancels the retry and frees the queue", async () => {
+    const h = harness({ holdSleeps: true });
+    h.uploader.add("task-1", file("a.txt"));
+    h.uploader.add("task-1", file("b.txt"));
+    await tick();
+    h.sent[0]!.answer(503);
+    await tick();
+    expect(h.sleeps).toEqual([1000]);
+    expect(h.uploader.pending()[0]).toMatchObject({ sid: "sid-1", state: "waiting" });
+    h.uploader.dismiss("sid-1");
+    await tick();
+    expect(h.uploader.pending().map((u) => u.sid)).toEqual(["sid-2"]);
+    expect(h.sent.map((x) => x.req.sid)).toEqual(["sid-1", "sid-2"]);
+    h.wake(); // the old backoff ending late sends nothing
+    await tick();
+    expect(h.sent).toHaveLength(2);
+  });
+
+  it("dismiss can't call back an upload whose request is open", async () => {
+    const h = harness();
+    h.uploader.add("task-1", file("a.txt"));
+    await tick();
+    h.uploader.dismiss("sid-1");
+    expect(h.uploader.pending()).toHaveLength(1);
+  });
+
+  it("refuses an empty file without sending it", async () => {
+    const h = harness();
+    expect(h.uploader.add("task-1", new File([], "empty.txt"))).toEqual({ refused: "empty" });
+    await tick();
+    expect(h.sent).toEqual([]);
+  });
+
+  it("drop() aborts the request in flight", async () => {
+    const h = harness();
+    h.uploader.add("task-1", file("a.txt"));
+    await tick();
+    expect(h.sent[0]!.req.signal.aborted).toBe(false);
+    h.uploader.drop();
+    expect(h.sent[0]!.req.signal.aborted).toBe(true);
   });
 
   it("ends a 502 the server says won't succeed (retry: false)", async () => {
