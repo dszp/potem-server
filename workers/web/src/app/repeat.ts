@@ -84,6 +84,9 @@ export function ruleOf(recurrence: unknown): RepeatRule | null {
   if (!isRecord(recurrence) || !isRecord(recurrence.pattern) || !isRecord(recurrence.range)) return null;
   if (recurrence.range.type !== "noEnd") return null;
   const p = recurrence.pattern;
+  // A rule starting on another day changes which dates a weekly or yearly
+  // repeat fires on, and Save would overwrite it with "sunday".
+  if (p.firstDayOfWeek !== "sunday") return null;
   const every = p.interval;
   if (typeof every !== "number" || !Number.isInteger(every) || every < 1 || every > MAX_EVERY) return null;
   switch (p.type) {
@@ -102,4 +105,11 @@ export function ruleOf(recurrence: unknown): RepeatRule | null {
     default:
       return null;
   }
+}
+
+/** Whether the custom form's inputs make a rule: `every` is an integer 1 to 999, and weeks need a day. */
+export function formValid(every: string, unit: RepeatUnit, days: readonly Weekday[]): boolean {
+  if (!/^\d+$/.test(every)) return false;
+  const n = Number(every);
+  return n >= 1 && n <= MAX_EVERY && (unit !== "week" || days.length > 0);
 }

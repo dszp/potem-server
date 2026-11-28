@@ -46,7 +46,7 @@ import {
   XIcon,
 } from "./icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
-import { MAX_EVERY, PRESETS, type RepeatRule, type RepeatUnit, type Weekday, WEEKDAYS, presetRule, ruleOf, weekdayOf } from "../repeat.ts";
+import { MAX_EVERY, PRESETS, formValid, type RepeatRule, type RepeatUnit, type Weekday, WEEKDAYS, presetRule, ruleOf, weekdayOf } from "../repeat.ts";
 import { nextItem } from "./SidebarMenu.tsx";
 import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
 import { CompleteButton, StarButton } from "./TaskRow.tsx";
@@ -826,6 +826,7 @@ function RepeatRow({
               }}
               type="button"
               role="menuitem"
+              tabIndex={-1}
               onClick={() => {
                 const opensForm = en.key === "custom";
                 en.run();
@@ -870,7 +871,7 @@ function RepeatForm({
   const [days, setDays] = useState<Weekday[]>(start?.weekdays ?? [weekdayOf(due)]);
   useEffect(() => first.current?.focus(), []);
   const n = /^\d+$/.test(every) ? Number(every) : 0;
-  const valid = n >= 1 && n <= MAX_EVERY && (unit !== "week" || days.length > 0);
+  const valid = formValid(every, unit, days);
   const save = () => {
     if (valid) onSave(unit === "week" ? { every: n, unit, weekdays: days } : { every: n, unit });
   };

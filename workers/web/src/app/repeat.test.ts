@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { PRESETS, type RepeatRule, presetRule, recurrenceFor, ruleOf } from "./repeat.ts";
+import { afterEach, describe, expect, it } from "vitest";
+import { PRESETS, type RepeatRule, formValid, presetRule, recurrenceFor, ruleOf, weekdayOf } from "./repeat.ts";
 
 // 2026-11-25 is a Wednesday. The literals are what Apple's
 // RepeatPreset.recurrence(due:) produces for that date.
@@ -38,7 +38,23 @@ describe("recurrenceFor, presets (the Apple app's JSON)", () => {
       expect(recurrenceFor(presetRule(p, DUE), DUE)).toEqual(expected);
     });
   }
-  it("derives the weekday from the date string, whatever the zone", () => {
+  describe("in a zone far from UTC", () => {
+    const tz = process.env.TZ;
+    afterEach(() => {
+      if (tz === undefined) delete process.env.TZ;
+      else process.env.TZ = tz;
+    });
+    for (const zone of ["Pacific/Kiritimati", "America/Adak"]) {
+      it(`weekday of a date string in ${zone}`, () => {
+        process.env.TZ = zone;
+        // Local-time parsing would shift these across a day boundary.
+        expect(weekdayOf("2026-11-29")).toBe("sunday");
+        expect(weekdayOf("2026-11-25")).toBe("wednesday");
+        expect(weekdayOf("2026-01-01")).toBe("thursday");
+      });
+    }
+  });
+  it("derives the weekday from the date string", () => {
     // 2026-11-29 is a Sunday; 2026-01-01 a Thursday.
     expect(presetRule(PRESETS[2]!, "2026-11-29").weekdays).toEqual(["sunday"]);
     expect(presetRule(PRESETS[2]!, "2026-01-01").weekdays).toEqual(["thursday"]);
@@ -90,6 +106,10 @@ describe("ruleOf", () => {
       expect(back).toEqual(r);
     });
   }
+  it("is null for a firstDayOfWeek other than sunday", () => {
+    expect(ruleOf({ pattern: { interval: 1, firstDayOfWeek: "monday", type: "daily" }, range })).toBeNull();
+    expect(ruleOf({ pattern: { interval: 1, type: "daily" }, range })).toBeNull();
+  });
   it("is null for anything it can't round-trip", () => {
     const p = { interval: 1, firstDayOfWeek: "sunday" };
     expect(ruleOf(null)).toBeNull();
@@ -99,5 +119,17 @@ describe("ruleOf", () => {
     expect(ruleOf({ pattern: { ...p, type: "daily" }, range: { type: "numbered", startDate: DUE, numberOfOccurrences: 4 } })).toBeNull();
     expect(ruleOf({ pattern: { ...p, type: "weekly" }, range })).toBeNull();
     expect(ruleOf({ pattern: { ...p, interval: 0, type: "daily" }, range })).toBeNull();
+  });
+});
+
+describe("formValid", () => {
+  it("takes an integer from 1 to 999", () => {
+    for (const ok of ["1", "7", "999"]) expect(formValid(ok, "day", []), ok).toBe(true);
+    for (const bad of ["", "0", "1000", "-1", "1.5", "1e2", "abc", " 2"]) expect(formValid(bad, "day", []), bad).toBe(false);
+  });
+  it("needs a day for weeks only", () => {
+    expect(formValid("1", "week", [])).toBe(false);
+    expect(formValid("1", "week", ["monday"])).toBe(true);
+    expect(formValid("1", "month", [])).toBe(true);
   });
 });
