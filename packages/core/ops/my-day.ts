@@ -70,20 +70,26 @@ export function addToMyDay(
 
 // Clears CommittedDay. The list's manual order (OrderDateTime) is independent
 // of My Day and stays; PostponedDay is mirrored from the echo (the app sets it
-// to today on removal).
+// to today on removal). With `postponed_day`, PostponedDay is set to it too:
+// what To Do does to take a task that is only due today out of My Day, since
+// clearing CommittedDay alone leaves it in the "due today" clause.
 export function removeFromMyDay(
   ctx: OpsContext,
-  input: { list_id: string; task_id: string },
+  input: { list_id: string; task_id: string; postponed_day?: string },
 ): Promise<ToolResult<{ list_id: string; task_id: string; task: SubstrateTask }>> {
-  const { list_id, task_id } = input;
+  const { list_id, task_id, postponed_day } = input;
   return ctx.writes.run(async () => {
     const sub = await ctx.substrate();
-    const task = await sub.patchTask(list_id, task_id, { CommittedDay: null });
+    const task = await sub.patchTask(
+      list_id,
+      task_id,
+      postponed_day === undefined ? { CommittedDay: null } : { CommittedDay: null, PostponedDay: postponed_day },
+    );
     await bestEffort("index_update_my_day_failed", { task_id }, () =>
       ctx.index.updateMyDayFields(task_id, {
         committed_day: null,
         committed_order: null,
-        postponed_day: task.PostponedDay ? task.PostponedDay.slice(0, 10) : null,
+        postponed_day: task.PostponedDay ? task.PostponedDay.slice(0, 10) : (postponed_day ?? null),
       }),
     );
     return ok({ list_id, task_id, task });
@@ -91,10 +97,14 @@ export function removeFromMyDay(
 }
 
 // Moves the task within My Day for `date`. My Day spans lists, so neighbors are
-// the day's incomplete My Day tasks read from the cache (the set
-// list_my_day_tasks shows) and the only Substrate call is the write. The task,
-// and any reference, must already be on My Day for that day — except for `set`,
-// which writes the raw value with no membership check.
+// read from the cache and the only Substrate call is the write. For today they
+// are the day's incomplete My Day tasks plus the open tasks due today, which To
+// Do shows in My Day when "Show tasks due today in My Day" is on and orders by
+// CommittedOrder without committing them (queryMyDayReorderSet). Counting them
+// whether or not a client shows them keeps before/after/top/bottom right in
+// both views. The task, and any reference, must be in that set — except for
+// `set`, which writes the raw value with no membership check. Only
+// CommittedOrder is written, so an uncommitted task stays uncommitted.
 export function reorderMyDayTask(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; date?: string; position: ReorderPosition },
@@ -108,12 +118,13 @@ export function reorderMyDayTask(
       if (orderToMs(position.order) === null) return err("invalid_order", { order: position.order, hint: "Use an ISO 8601 timestamp." });
       newOrder = position.order;
     } else {
-      const { rows } = await ctx.index.queryMyDayForDate(day.value);
+      const today = todayInTimeZone(ctx.env.TIMEZONE);
+      const { rows } = await ctx.index.queryMyDayReorderSet(day.value, ctx.env.TIMEZONE, day.value === today);
       if (!findMyDayRowById(rows, task_id)) {
         return err("task_not_on_my_day", {
           task_id,
           date: day.value,
-          hint: "Add the task to My Day for this date first (add_to_my_day), pass the correct `date`, or wait for the My Day cache to warm.",
+          hint: "Add the task to My Day for this date first (add_to_my_day), pass the correct `date`, or wait for the My Day cache to warm. An open task due today counts as on today's My Day.",
         });
       }
       const computed = await computeOrder(position, {

@@ -145,6 +145,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   putSubscription(...a: Parameters<IndexCore["putSubscription"]>) { return this.#core.putSubscription(...a); }
   query(...a: Parameters<IndexCore["query"]>) { return this.#core.query(...a); }
   queryMyDayForDate(...a: Parameters<IndexCore["queryMyDayForDate"]>) { return this.#core.queryMyDayForDate(...a); }
+  queryMyDayReorderSet(...a: Parameters<IndexCore["queryMyDayReorderSet"]>) { return this.#core.queryMyDayReorderSet(...a); }
   reconcileSubscriptions(...a: Parameters<IndexCore["reconcileSubscriptions"]>) { return this.#core.reconcileSubscriptions(...a); }
   recreateSubscriptions(...a: Parameters<IndexCore["recreateSubscriptions"]>) { return this.#core.recreateSubscriptions(...a); }
   refreshToken(...a: Parameters<IndexCore["refreshToken"]>) { return this.#core.refreshToken(...a); }

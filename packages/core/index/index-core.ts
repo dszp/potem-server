@@ -45,6 +45,7 @@ import {
 } from "./sql";
 import { applyMigrations, seedAppSettings } from "./migrations";
 import {
+  bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
   type FeedResult, type FeedThemeImage, type ImageStyle, type SmartList, type SmartListTheme,
 } from "./change-feed";
@@ -1854,6 +1855,39 @@ export class IndexCore implements TokenProvider {
     return { rows };
   }
 
+  // The set myday.reorder positions against: the day's My Day (as
+  // queryMyDayForDate) plus, when `day` is today, the open tasks due that day.
+  // To Do shows those in My Day under "Show tasks due today in My Day" and
+  // stores a drag of one as CommittedOrder alone, without committing it. A
+  // task postponed to `day` (removed from My Day for it) stays out either way.
+  // Same sort as queryMyDayForDate.
+  queryMyDayReorderSet(day: string, timeZone: string, includeDue: boolean): { rows: TaskRow[] } {
+    if (!includeDue) return this.queryMyDayForDate(day);
+    // due_at is an instant; bareDate reads it as To Do does. The SQL window is
+    // a superset (a day either side covers every UTC offset); JS decides.
+    const dayMs = Date.parse(`${day}T00:00:00Z`);
+    const rows = (
+      this.#sql
+        .exec(
+          `SELECT * FROM tasks
+           WHERE (postponed_day IS NULL OR postponed_day <> ?)
+             AND (committed_day = ?
+                  OR (LOWER(status) <> 'completed' AND due_at >= ? AND due_at < ?))
+           ORDER BY committed_order IS NULL,
+                    committed_order DESC,
+                    order_datetime IS NULL,
+                    order_datetime DESC,
+                    task_id DESC`,
+          day,
+          day,
+          dayMs - 86_400_000,
+          dayMs + 2 * 86_400_000,
+        )
+        .toArray() as unknown as TaskRow[]
+    ).filter((r) => r.committed_day === day || bareDate(r.due_at, timeZone) === day);
+    return { rows };
+  }
+
   // Aggregate freshness of the budgeted per-list My Day scan, for
   // list_my_day_tasks to advertise staleness. The scan rotates through lists a
   // few per cycle (see #runMyDayScanBatch), recording one "myday:{listId}" row
@@ -2413,6 +2447,7 @@ export class IndexCore implements TokenProvider {
     account: { email: string };
     capabilities: {
       my_day: boolean;
+      my_day_due_today: boolean;
       step_order: boolean;
       sub_resources: boolean;
       list_appearance: boolean;
@@ -2438,6 +2473,10 @@ export class IndexCore implements TokenProvider {
       account: { email: this.#env.OWNER_EMAIL ?? "" },
       capabilities: {
         my_day: myDay,
+        // myday.reorder takes open tasks due today that aren't in My Day, and
+        // myday.remove takes postponed_day (section 5.2). A flag of its own so
+        // an app sends postponed_day only to a server that accepts the field.
+        my_day_due_today: myDay,
         // Step order is read from Substrate by the sub-resource scan.
         step_order: myDay && checklistCacheEnabled(this.#env),
         // The feed carries every task's steps, links and attachments only when
