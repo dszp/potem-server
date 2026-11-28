@@ -687,8 +687,9 @@ a pull never leaves a page applied without its cursor.
 
 ### Phase 3: a Windows app people install
 
-Delivers reminders, the tray, Open at Login, a global quick-add shortcut, an installer,
-code signing and automatic updates.
+Delivers reminders, the tray, Open at Login, a global quick-add shortcut, MSIX
+packaging, and distribution through the Microsoft Store with the Store's signing and
+updates.
 
 - **Reminders.** The Windows `ReminderScheduler` reads the `reminders` table
   ("Storage") and hands each upcoming reminder to Windows as a scheduled toast
@@ -735,40 +736,71 @@ code signing and automatic updates.
   the unpackaged build didn't need: Open at Login uses the manifest's startup task
   rather than a registry entry, Credential Manager behaves as before, and writes under
   `%LOCALAPPDATA%` land in the package's own data folder, which uninstalling removes.
-- **Microsoft Store.** The Store lists MSIX packages, and also lists Win32 apps
-  submitted as an MSI or EXE installer, so MSIX isn't what makes Store listing possible.
-  The difference is in signing and updates: the Store re-signs an MSIX submission with a
-  Microsoft certificate and delivers its updates, while an MSI or EXE submission must be
-  signed by the publisher, is downloaded from the publisher's own versioned URL, and
-  updates itself ([distribution paths](https://learn.microsoft.com/windows/apps/package-and-deploy/choose-distribution-path),
-  [MSIX package requirements](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements)).
-  With MSIX through the Store, the app needs no certificate for Store users and no
-  updater of its own.
-- **WinGet.** WinGet doesn't need MSIX: it installs EXE, MSI, WiX, NSIS (`nullsoft`),
-  Inno, Burn, ZIP, portable, APPX and MSIX installers
-  ([WinGet](https://learn.microsoft.com/windows/package-manager/winget/)). A manifest
-  submitted to the community repository can point at the signed `.msix` from a release,
-  or the app can be installed from the Store source (`msstore`).
-- **Signing outside the Store.** An MSIX downloaded directly must be signed by the
-  publisher. Azure Artifact Signing (formerly Trusted Signing) signs MSIX through
-  SignTool with its client tools, and Microsoft recommends it for production MSIX
-  signing ([signing an MSIX package](https://learn.microsoft.com/windows/msix/package/signing-package-overview)).
-  Its public-trust certificates are open to organizations in the USA, Canada, the EU and
-  the UK with three or more years of tax history, and to individuals in the USA and
-  Canada. Run it in CI on a Windows runner with the Azure credentials as secrets. Tauri's
-  own `signCommand` with `artifact-signing-cli`
-  ([Windows code signing](https://v2.tauri.app/distribute/sign/windows/)) signs the NSIS
-  and MSI outputs, and the executable inside the MSIX. A new publisher still sees
-  SmartScreen warnings on direct downloads until it builds reputation; Store installs
-  don't.
-- **Updates.** Store installs update through the Store. A directly downloaded MSIX
-  updates through an `.appinstaller` file the release publishes, which Windows checks.
-  `tauri-plugin-updater` updates NSIS and MSI installs, not MSIX, so it isn't used once
-  the app is MSIX.
+- **Distribution: the Microsoft Store only, at first.** The public gets the app from
+  the Store and nowhere else. The Store re-signs an MSIX submission with a Microsoft
+  certificate and delivers its updates
+  ([MSIX package requirements](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements)),
+  so the start needs no Azure Artifact Signing subscription (about $10 a month), no
+  certificate, no `.appinstaller` feed and no updater in the app. `tauri-plugin-updater`
+  isn't used: it updates NSIS and MSI installs, not MSIX. For the record, the Store also
+  lists Win32 apps submitted as an MSI or EXE installer, but those must be signed by the
+  publisher, download from the publisher's own versioned URL and update themselves
+  ([distribution paths](https://learn.microsoft.com/windows/apps/package-and-deploy/choose-distribution-path)),
+  so MSIX is what makes the Store route need no signing service.
+- **Store account.** An individual developer account, opened through
+  `storedeveloper.microsoft.com` with a government ID and a selfie, has no registration
+  fee; the old $19 fee is waived in that flow
+  ([individual registration](https://learn.microsoft.com/windows/apps/publish/whats-new-individual-developer)).
+  Company accounts are now free too in their new flow, which waives the earlier $99 fee
+  ([company registration](https://learn.microsoft.com/windows/apps/publish/whats-new-company-developer)),
+  so the one-time company fee no longer applies. An individual account can't later be
+  converted to a company account; publishing under a company name would need a new
+  account ([open a developer account](https://learn.microsoft.com/windows/apps/publish/partner-center/open-a-developer-account)).
+  I couldn't find the date each fee was dropped. The account waits on the owner choosing
+  its email address.
+- **WinGet.** WinGet installs Store apps through its built-in `msstore` source, using the
+  Store's product ID as the package ID, for example
+  `winget install <Store ID> -s msstore`
+  ([winget install](https://learn.microsoft.com/windows/package-manager/winget/install)).
+  No manifest in the community repository is needed. (WinGet doesn't require MSIX in
+  general: it also installs EXE, MSI, NSIS, Inno and other installers;
+  [WinGet](https://learn.microsoft.com/windows/package-manager/winget/).)
+- **Test builds on the owner's machines.** Sign the MSIX with a self-signed certificate
+  whose subject equals the manifest's `Publisher`, and trust it on each test machine.
+  Use the `Publisher` value Partner Center assigns to the reserved app name, so test and
+  Store builds share one identity. With the `winapp` CLI
+  ([signing guide](https://learn.microsoft.com/windows/msix/package/sign-msix-package-guide),
+  [winapp security guidance](https://learn.microsoft.com/windows/apps/dev-tools/winapp-cli/security)):
 
-Done when the MSIX installs from the Store and from a signed direct download, reminders
-fire on time with the app quit and after a reboot, both install routes update to the next
-release, and Open at Login and the quick-add shortcut work after a reboot.
+  ```powershell
+  # Once, on the build machine
+  winapp cert generate --manifest .\Package.appxmanifest --output .\devcert.pfx --export-cer --password <strong password>
+  winapp pack .\dist --cert .\devcert.pfx --cert-password <strong password>
+
+  # Once per test machine, as administrator: trust the public certificate only
+  Import-Certificate -FilePath .\devcert.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+  ```
+
+  Then double-click the `.msix`, or run `Add-AppxPackage`. Copy only the `.cer` to test
+  machines, never the `.pfx`, and keep the `.pfx` out of the repository: a machine that
+  trusts the certificate installs anything signed with it. Remove the certificate from
+  `TrustedPeople` when a machine stops being a test machine.
+- **Later option: direct download from potemlist.com.** Offering the MSIX outside the
+  Store would need four things. First, a publicly trusted signature, most cheaply from
+  Azure Artifact Signing (formerly Trusted Signing), which signs MSIX through SignTool and
+  is open to organizations in the USA, Canada, the EU and the UK with three or more years
+  of tax history, and to individuals in the USA and Canada
+  ([signing an MSIX package](https://learn.microsoft.com/windows/msix/package/signing-package-overview)).
+  Second, patience with SmartScreen: a new publisher's downloads show warnings until
+  reputation builds, which Microsoft says typically takes several weeks. Third, an update
+  path: an `.appinstaller` file published with each release, which Windows checks.
+  Fourth, the same signature on the package served by WinGet's community repository, if
+  it is listed there as well.
+
+Done when a self-signed test MSIX installs on the owner's test machines, the Store
+listing is live and installs (including through `winget ... -s msstore`), reminders fire
+on time with the app quit and after a reboot, a Store update reaches an installed copy,
+and Open at Login and the quick-add shortcut work after a reboot.
 
 ### Phase 4: local mode
 
