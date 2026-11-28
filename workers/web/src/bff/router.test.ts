@@ -61,6 +61,9 @@ describe("route", () => {
       ["/bff/api/sync/mutations", {}, 405],
       ["/bff/api/sync/changes", { method: "POST" }, 405],
       ["/bff/api/attachments/x", { method: "POST" }, 405],
+      ["/bff/api/attachments?task_id=t&sid=s&name=n", { method: "POST" }, 403],
+      ["/bff/api/attachments?task_id=t&sid=s&name=n", { method: "PUT", headers: csrf }, 405],
+      ["/bff/api/attachments", {}, 405],
       ["/bff/api/token", { method: "POST" }, 404],
       ["/auth/login", { method: "POST" }, 405],
       ["/auth/logout", {}, 405],
@@ -105,10 +108,11 @@ describe("route", () => {
     expect(res.headers.get("upgrade")).toBe("websocket");
   });
 
-  it("names the allowed method on a /bff/api 405: GET for a read path, POST for sync/mutations", async () => {
+  it("names the allowed method on a /bff/api 405: GET for a read path, POST for sync/mutations and attachments", async () => {
     expect((await route(req("/bff/api/sync/changes", { method: "POST" }), cfg))!.headers.get("allow")).toBe("GET");
     expect((await route(req("/bff/api/attachments/x", { method: "POST" }), cfg))!.headers.get("allow")).toBe("GET");
     expect((await route(req("/bff/api/sync/mutations"), cfg))!.headers.get("allow")).toBe("POST");
+    expect((await route(req("/bff/api/attachments", { method: "PUT" }), cfg))!.headers.get("allow")).toBe("POST");
   });
 
   it("proxies a mutation batch with the sandbox CSP and CORP on the response", async () => {

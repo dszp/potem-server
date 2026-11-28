@@ -19,6 +19,11 @@
 // sees it. Each batch's ops are logged to the dev server's console
 // ("[fake-bff] mutations: …"), so a check can count what a gesture sent. The edits last until the server restarts or the date
 // changes (the fixture is rebuilt each day).
+//
+// POST /bff/api/attachments takes an upload with the BFF's checks, adds
+// { id: sid, name, size, content_type } to the task's attachments and appends
+// the task to the feed. A repeat of a sid answers duplicate, as the server's
+// does (docs/SYNC-API.md section 5.6). The bytes are counted and dropped.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
@@ -168,6 +173,9 @@ type Result = { id: unknown; status: "applied"; sid: string } | { id: unknown; s
 
 /** The BFF's limit (MUTATIONS_MAX_BYTES in workers/web/src/bff/api.ts). */
 const MUTATIONS_MAX_BYTES = 256 * 1024;
+/** The BFF's upload checks (UPLOAD_MAX_BYTES, UPLOAD_SID in workers/web/src/bff/api.ts). */
+const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+const UPLOAD_SID = /^[0-9A-Za-z-]{1,64}$/;
 const FAKE_OPS = [
   "task.create", "task.update", "task.delete", "task.move", "task.reorder", "myday.add", "myday.remove", "myday.reorder",
   "step.create", "step.update", "step.delete", "step.reorder",
@@ -521,6 +529,49 @@ export function fakeBff(): Plugin {
     return send(res, 200, mutate(batch as { mutations?: Mutation[] }));
   }
 
+  /** Upload sids already applied, so a repeat answers duplicate. */
+  const uploaded = new Set<string>();
+
+  async function postUpload(req: IncomingMessage, res: ServerResponse, params: URLSearchParams): Promise<void> {
+    // The BFF's checks, in its order. Origin isn't checked: the dev server's origin varies.
+    if (req.headers["x-potem"] !== "1") return send(res, 403, { error: "forbidden" });
+    const keys = [...params.keys()];
+    const taskId = params.get("task_id") ?? "";
+    const sid = params.get("sid") ?? "";
+    const name = params.get("name") ?? "";
+    const nameChars = [...name].length;
+    if (keys.length !== 3 || !UPLOAD_SID.test(taskId) || !UPLOAD_SID.test(sid) || nameChars < 1 || nameChars > 255) {
+      return send(res, 400, { error: "bad_request" });
+    }
+    const length = req.headers["content-length"];
+    if (length === undefined) return send(res, 411, { error: "length_required" });
+    if (!/^\d{1,16}$/.test(length)) return send(res, 400, { error: "bad_request" });
+    if (Number(length) > UPLOAD_MAX_BYTES) return send(res, 413, { error: "too_large", max: UPLOAD_MAX_BYTES });
+    let size = 0;
+    for await (const chunk of req as AsyncIterable<Buffer>) size += chunk.length;
+    if (size === 0) return send(res, 400, { error: "bad_request", detail: "body" });
+
+    const changes = feed();
+    const cursor = String(changes.length);
+    console.log(`[fake-bff] upload: ${sid.slice(0, 8)} to ${taskId.slice(0, 8)}, ${size} bytes`);
+    if (uploaded.has(sid)) return send(res, 200, { status: "duplicate", sid, cursor });
+    const everything = cached!.everything;
+    const at = everything.findIndex((c) => c.kind === "task" && !c.deleted && c.id === taskId);
+    if (at === -1) return send(res, 404, { error: "unknown_task" });
+    const task = everything[at] as TaskChange;
+    const contentType = (req.headers["content-type"] ?? "").trim() || "application/octet-stream";
+    const attachment = { id: sid, name, size, content_type: contentType };
+    const change: TaskChange = {
+      ...task,
+      seq: ++seq,
+      data: { ...task.data, attachments: [...task.data.attachments, attachment], modified_at: new Date().toISOString() },
+    };
+    everything[at] = change;
+    changes.push(change);
+    uploaded.add(sid);
+    return send(res, 200, { status: "applied", sid, cursor });
+  }
+
   function send(res: ServerResponse, status: number, body?: unknown): void {
     res.statusCode = status;
     res.setHeader("cache-control", "no-store");
@@ -568,6 +619,9 @@ export function fakeBff(): Plugin {
         });
       case "POST /bff/api/sync/mutations":
         postMutations(req, res).catch(next);
+        return;
+      case "POST /bff/api/attachments":
+        postUpload(req, res, url.searchParams).catch(next);
         return;
       case "GET /bff/api/sync/changes": {
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get("limit") ?? 500) | 0));
