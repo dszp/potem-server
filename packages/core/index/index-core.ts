@@ -376,6 +376,15 @@ export class IndexCore implements TokenProvider {
     return { stored, configured, mismatch: configured !== stored };
   }
 
+  // TEST ONLY. Overwrites the stored source, which nothing else may do: the
+  // real switch of a populated index is a later design. Static, so it is no
+  // instance method and never part of the Durable Object's RPC surface.
+  static async __setSyncSourceForTest(core: IndexCore, source: SyncSource): Promise<void> {
+    await core.#decideSyncSource();
+    await core.#state.put(SYNC_SOURCE_KEY, source);
+    core.#sourceDecided = Promise.resolve();
+  }
+
   // Both sync entry points call this first; a mismatch is logged and sync skipped.
   async #syncRefused(): Promise<boolean> {
     const s = await this.syncSource();
@@ -1058,6 +1067,35 @@ export class IndexCore implements TokenProvider {
       )
       .toArray();
     return rows.length > 0 ? rows[0] : null;
+  }
+
+  // One task's whole row, or null. The local ops build their results from it.
+  getTaskRow(taskId: string): TaskRow | null {
+    return (this.#sql.exec("SELECT * FROM tasks WHERE task_id = ?", taskId).toArray()[0] as unknown as TaskRow | undefined) ?? null;
+  }
+
+  // A list's tasks and their manual order: the neighbours a local reorder
+  // places a task among.
+  listTaskOrders(listId: string): Array<{ task_id: string; order_datetime: string | null }> {
+    return this.#sql
+      .exec<{ task_id: string; order_datetime: string | null }>("SELECT task_id, order_datetime FROM tasks WHERE list_id = ?", listId)
+      .toArray();
+  }
+
+  // A task's linked resources as stored.
+  getLinkedResources(taskId: string): Array<{
+    link_id: string; task_id: string; list_id: string; web_url: string | null; display_name: string | null;
+    application_name: string | null; external_id: string | null;
+  }> {
+    return this.#sql
+      .exec<{
+        link_id: string; task_id: string; list_id: string; web_url: string | null; display_name: string | null;
+        application_name: string | null; external_id: string | null;
+      }>(
+        "SELECT link_id, task_id, list_id, web_url, display_name, application_name, external_id FROM linked_resources WHERE task_id = ? ORDER BY link_id",
+        taskId,
+      )
+      .toArray();
   }
 
   // Human-readable task title + owning list name for a task id, or null if the
@@ -2537,8 +2575,12 @@ export class IndexCore implements TokenProvider {
       serverId = crypto.randomUUID();
       await this.#state.put("sync:server_id", serverId);
     }
-    const myDay = myDayEnabled(this.#env);
-    const appearance = myDay && !this.#substrateUnavailable && !this.#appearanceUnavailable;
+    const source = (await this.syncSource()).stored;
+    // In local mode the index is the only copy of My Day, step order, every
+    // sub-resource and the sidebar, and the local ops write all of them.
+    const local = source === "local";
+    const myDay = local || myDayEnabled(this.#env);
+    const appearance = local || (myDay && !this.#substrateUnavailable && !this.#appearanceUnavailable);
     return {
       server_id: serverId,
       cursor: currentCursor(this.#sql),
@@ -2550,12 +2592,12 @@ export class IndexCore implements TokenProvider {
         // an app sends postponed_day only to a server that accepts the field.
         my_day_due_today: myDay,
         // Step order is read from Substrate by the sub-resource scan.
-        step_order: myDay && checklistCacheEnabled(this.#env),
+        step_order: local || (myDay && checklistCacheEnabled(this.#env)),
         // The feed carries every task's steps, links and attachments only when
         // the sub-resource scan runs (the checklist cache). Without it a task
         // carries just the ones written through this server, and those can go
         // stale when edited in another app.
-        sub_resources: checklistCacheEnabled(this.#env),
+        sub_resources: local || checklistCacheEnabled(this.#env),
         // Sidebar groups, order and theme are read from Substrate (section
         // 10.4). Off when the Exchange Online scope is missing or refused.
         list_appearance: appearance,
@@ -2572,7 +2614,7 @@ export class IndexCore implements TokenProvider {
         attachment_cache: !!this.#env.BLOBS,
         theme_images: !!this.#env.BLOBS,
         push: "websocket",
-        source: (await this.syncSource()).stored,
+        source,
       },
     };
   }

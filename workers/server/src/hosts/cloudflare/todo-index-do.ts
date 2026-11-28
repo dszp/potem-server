@@ -94,14 +94,17 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   forceSubstrateRefresh(...a: Parameters<IndexCore["forceSubstrateRefresh"]>) { return this.#core.forceSubstrateRefresh(...a); }
   getAccessToken(...a: Parameters<IndexCore["getAccessToken"]>) { return this.#core.getAccessToken(...a); }
   getChecklistItems(...a: Parameters<IndexCore["getChecklistItems"]>) { return this.#core.getChecklistItems(...a); }
+  getLinkedResources(...a: Parameters<IndexCore["getLinkedResources"]>) { return this.#core.getLinkedResources(...a); }
   getList(...a: Parameters<IndexCore["getList"]>) { return this.#core.getList(...a); }
   getMyDayFields(...a: Parameters<IndexCore["getMyDayFields"]>) { return this.#core.getMyDayFields(...a); }
   getMyDayScanState(...a: Parameters<IndexCore["getMyDayScanState"]>) { return this.#core.getMyDayScanState(...a); }
   getSubscriptions(...a: Parameters<IndexCore["getSubscriptions"]>) { return this.#core.getSubscriptions(...a); }
   getSubstrateAccessToken(...a: Parameters<IndexCore["getSubstrateAccessToken"]>) { return this.#core.getSubstrateAccessToken(...a); }
   getTaskMeta(...a: Parameters<IndexCore["getTaskMeta"]>) { return this.#core.getTaskMeta(...a); }
+  getTaskRow(...a: Parameters<IndexCore["getTaskRow"]>) { return this.#core.getTaskRow(...a); }
   isListSynced(...a: Parameters<IndexCore["isListSynced"]>) { return this.#core.isListSynced(...a); }
   listLists(...a: Parameters<IndexCore["listLists"]>) { return this.#core.listLists(...a); }
+  listTaskOrders(...a: Parameters<IndexCore["listTaskOrders"]>) { return this.#core.listTaskOrders(...a); }
   markChecklistDirty(...a: Parameters<IndexCore["markChecklistDirty"]>) { return this.#core.markChecklistDirty(...a); }
   markMyDayUnavailable(...a: Parameters<IndexCore["markMyDayUnavailable"]>) { return this.#core.markMyDayUnavailable(...a); }
   markReauthRequired(...a: Parameters<IndexCore["markReauthRequired"]>) { return this.#core.markReauthRequired(...a); }

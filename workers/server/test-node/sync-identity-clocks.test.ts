@@ -326,6 +326,7 @@ describe("a manual reorder", () => {
       substrate: async () => sub,
       accessToken: async () => "t",
       writes: { run: (fn: () => Promise<unknown>) => fn() },
+      source: "graph",
     } as unknown as OpsContext;
   }
 

@@ -1020,7 +1020,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, ...fields }): Promise<McpResponse> =>
         this.withGraph("create_task", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await createTask(this.#ops(graph), { list_id, ...fields });
+          const r = await createTask(await this.#ops(graph), { list_id, ...fields });
           return opResponse(r, ({ task, link_rules }) => jsonResult({ ok: true, list_id, task: detailedTask(task), link_rules }));
         }),
     );
@@ -1097,7 +1097,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, ...fields }): Promise<McpResponse> =>
         this.withGraph("update_task", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await updateTask(this.#ops(graph), { list_id, ...fields });
+          const r = await updateTask(await this.#ops(graph), { list_id, ...fields });
           return opResponse(r, ({ task, link_rules }) =>
             jsonResult({ ok: true, list_id, task: detailedTask(task), ...(link_rules ? { link_rules } : {}) }),
           );
@@ -1120,7 +1120,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, task_id }): Promise<McpResponse> =>
         this.withGraph("delete_task", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await deleteTask(this.#ops(graph), { list_id, task_id });
+          const r = await deleteTask(await this.#ops(graph), { list_id, task_id });
           return opResponse(r, () => jsonResult({ ok: true, task_id, list_id }));
         }),
     );
@@ -1139,7 +1139,7 @@ class ToDoTools implements TokenProvider {
       async ({ task_id, from_list, to_list }): Promise<McpResponse> =>
         this.withGraph("move_task", async (graph) => {
           const [from_list_id, to_list_id] = await Promise.all([this.resolveList(from_list), this.resolveList(to_list)]);
-          const r = await moveTask(this.#ops(graph), { task_id, from_list_id, to_list_id });
+          const r = await moveTask(await this.#ops(graph), { task_id, from_list_id, to_list_id });
           // An aborted copy is reported as ok:false in a normal (non-error) result.
           return opResponse(r, ({ status, ...rest }) => jsonResult({ ok: status === "moved", ...rest }));
         }),
@@ -1156,7 +1156,7 @@ class ToDoTools implements TokenProvider {
       },
       async ({ display_name }): Promise<McpResponse> =>
         this.withGraph("create_list", async (graph) => {
-          const r = await createList(this.#ops(graph), { display_name });
+          const r = await createList(await this.#ops(graph), { display_name });
           return opResponse(r, ({ list }) => jsonResult({ ok: true, list: summarizeList(list) }));
         }),
     );
@@ -1177,7 +1177,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, display_name }): Promise<McpResponse> =>
         this.withGraph("update_list", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await updateList(this.#ops(graph), { list_id, display_name });
+          const r = await updateList(await this.#ops(graph), { list_id, display_name });
           return opResponse(r, ({ list }) => jsonResult({ ok: true, list: summarizeList(list) }));
         }),
     );
@@ -1199,7 +1199,7 @@ class ToDoTools implements TokenProvider {
       async ({ list }): Promise<McpResponse> =>
         this.withGraph("delete_list", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await deleteList(this.#ops(graph), { list_id });
+          const r = await deleteList(await this.#ops(graph), { list_id });
           return opResponse(r, () => jsonResult({ ok: true, list_id }));
         }),
     );
@@ -1288,7 +1288,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("create_checklist_item", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await createStep(this.#ops(graph), { list_id, task_id, display_name, is_checked });
+          const r = await createStep(await this.#ops(graph), { list_id, task_id, display_name, is_checked });
           return opResponse(r, ({ item }) => jsonResult({ ok: true, list_id, task_id, item }));
         }),
     );
@@ -1310,7 +1310,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("update_checklist_item", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await updateStep(this.#ops(graph), { list_id, task_id, item_id, display_name, is_checked });
+          const r = await updateStep(await this.#ops(graph), { list_id, task_id, item_id, display_name, is_checked });
           return opResponse(r, ({ item }) => jsonResult({ ok: true, list_id, task_id, item }));
         }),
     );
@@ -1333,7 +1333,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("delete_checklist_item", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await deleteStep(this.#ops(graph), { list_id, task_id, item_id });
+          const r = await deleteStep(await this.#ops(graph), { list_id, task_id, item_id });
           return opResponse(r, () => jsonResult({ ok: true, list_id, task_id, item_id }));
         }),
     );
@@ -1469,7 +1469,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("create_linked_resource", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await createLink(this.#ops(graph), { list_id, task_id, ...fields });
+          const r = await createLink(await this.#ops(graph), { list_id, task_id, ...fields });
           return opResponse(r, ({ linked_resource }) => jsonResult({ ok: true, list_id, task_id, linked_resource }));
         }),
     );
@@ -1496,7 +1496,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("update_linked_resource", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await updateLink(this.#ops(graph), { list_id, task_id, ...fields });
+          const r = await updateLink(await this.#ops(graph), { list_id, task_id, ...fields });
           return opResponse(r, ({ linked_resource }) => jsonResult({ ok: true, list_id, task_id, linked_resource }));
         }),
     );
@@ -1519,7 +1519,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("delete_linked_resource", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await deleteLink(this.#ops(graph), { list_id, task_id, resource_id });
+          const r = await deleteLink(await this.#ops(graph), { list_id, task_id, resource_id });
           return opResponse(r, () => jsonResult({ ok: true, list_id, task_id, resource_id }));
         }),
     );
@@ -3050,7 +3050,7 @@ class ToDoTools implements TokenProvider {
         this.withSubstrate("add_to_my_day", async (sub) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await addToMyDay(this.#ops(new GraphClient(this), sub), { list_id, task_id, date });
+          const r = await addToMyDay(await this.#ops(new GraphClient(this), sub), { list_id, task_id, date });
           return opResponse(r, ({ day, task }) => {
             const committed_day = committedDatePart(task.CommittedDay);
             return jsonResult({
@@ -3088,7 +3088,7 @@ class ToDoTools implements TokenProvider {
         this.withSubstrate("remove_from_my_day", async (sub) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await removeFromMyDay(this.#ops(new GraphClient(this), sub), { list_id, task_id });
+          const r = await removeFromMyDay(await this.#ops(new GraphClient(this), sub), { list_id, task_id });
           return opResponse(r, ({ task }) => {
             const committed_day = committedDatePart(task.CommittedDay);
             return jsonResult({
@@ -3310,7 +3310,7 @@ class ToDoTools implements TokenProvider {
             { reference: "reference_task_id", order: "order_datetime" },
           );
           if (!pos.ok) return errFrom(pos);
-          const r = await reorderTask(this.#ops(new GraphClient(this), sub), { list_id, task_id, position: pos.value });
+          const r = await reorderTask(await this.#ops(new GraphClient(this), sub), { list_id, task_id, position: pos.value });
           return opResponse(r, ({ task, order_datetime: newOrder }) =>
             jsonResult({
               ok: true,
@@ -3369,7 +3369,7 @@ class ToDoTools implements TokenProvider {
             { reference: "reference_item_id", order: "order_datetime" },
           );
           if (!pos.ok) return errFrom(pos);
-          const r = await reorderStep(this.#ops(new GraphClient(this), sub), { list_id, task_id, item_id, position: pos.value });
+          const r = await reorderStep(await this.#ops(new GraphClient(this), sub), { list_id, task_id, item_id, position: pos.value });
           return opResponse(r, ({ order_datetime: newOrder, ordered_items }) =>
             jsonResult({ ok: true, list_id, task_id, item_id, position, order_datetime: newOrder, ordered_items }),
           );
@@ -3424,7 +3424,7 @@ class ToDoTools implements TokenProvider {
             { reference: "reference_task_id", order: "committed_order" },
           );
           if (!pos.ok) return errFrom(pos);
-          const r = await reorderMyDayTask(this.#ops(new GraphClient(this), sub), { list_id, task_id, date, position: pos.value });
+          const r = await reorderMyDayTask(await this.#ops(new GraphClient(this), sub), { list_id, task_id, date, position: pos.value });
           return opResponse(r, ({ day, task, committed_order: newOrder }) =>
             reorderMyDayResponse({ list_id, task_id, date: day, position, task, newOrder }),
           );
@@ -3652,13 +3652,15 @@ class ToDoTools implements TokenProvider {
   // The ops context for one write tool call: its own WriteLease (one writer),
   // the call's GraphClient, and the Substrate client withSubstrate built (or
   // one built on demand — move_task's re-parent).
-  #ops(graph: GraphClient, sub?: SubstrateClient): OpsContext {
+  async #ops(graph: GraphClient, sub?: SubstrateClient): Promise<OpsContext> {
+    const index = this.#index();
     return opsContext({
       env: this.ctx.env,
       graph,
-      index: this.#index(),
+      index,
       substrate: sub ? async () => sub : () => this.#buildSubstrateClient(),
       accessToken: () => this.getAccessToken(),
+      source: (await index.syncSource()).stored,
     });
   }
 
