@@ -208,7 +208,7 @@ describe("reorderMyDayTask with tasks due today", () => {
     const h = setup({
       routes: [
         (m, u, b) => {
-          if (m !== "PATCH" || !u.includes("substrate.office.com")) return undefined;
+          if (m !== "PATCH" || new URL(u).hostname !== "substrate.office.com") return undefined;
           patches.push(b);
           return json({ Id: "x", ...(b as object) });
         },
@@ -274,7 +274,7 @@ describe("myday.remove with postponed_day", () => {
       vars: { ENABLE_MY_DAY: "true" },
       routes: [
         (m, u, b) => {
-          if (m !== "PATCH" || !u.includes("substrate.office.com")) return undefined;
+          if (m !== "PATCH" || new URL(u).hostname !== "substrate.office.com") return undefined;
           patches.push(b);
           return json({ Id: "x", ...(b as object) });
         },
