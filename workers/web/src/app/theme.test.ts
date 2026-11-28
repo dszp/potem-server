@@ -106,16 +106,17 @@ describe("styles.css dark tokens", () => {
     const open = css.indexOf("{", start);
     return css.slice(open + 1, css.indexOf("}", open));
   };
-  const decls = (body: string) => body.replace(/\/\*[\s\S]*?\*\//g, "").split(/;\s*\n/).map((s) => s.trim()).filter((s) => s.startsWith("--") || s.startsWith("color-scheme")).sort();
+  // name -> value, in source order, comments stripped.
+  const tokens = (body: string): Array<[string, string]> =>
+    [...body.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/(--[\w-]+|color-scheme)\s*:\s*([^;]+);/g)].map((m) => [m[1]!, m[2]!.trim()]);
 
-  it("the attribute rule and the system-dark rule carry the same declarations", () => {
-    const explicit = decls(block(':root[data-theme="dark"]'));
-    const system = decls(block(':root:not([data-theme="light"])'));
-    expect(explicit.length).toBeGreaterThan(20);
-    expect(system.length).toBe(explicit.length);
-    expect(explicit).toContain("--theme-dark_blue: #7d8ee0");
-    expect(explicit).toEqual(system);
-    expect(explicit).toContain("color-scheme: dark");
+  it("the attribute rule and the system-dark rule carry the same names and values, in order", () => {
+    const explicit = tokens(block(':root[data-theme="dark"]'));
+    const system = tokens(block(':root:not([data-theme="light"])'));
+    expect(explicit.length).toBeGreaterThan(30);
+    expect(new Map(explicit).get("--theme-dark_blue")).toBe("#7d8ee0");
+    expect(new Map(explicit).get("color-scheme")).toBe("dark");
+    expect(system).toEqual(explicit);
   });
 
   it("pins color-scheme for an explicit light choice", () => {
