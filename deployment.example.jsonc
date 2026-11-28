@@ -30,6 +30,8 @@
   // Optional. Overrides for vars that exist in wrangler.example.jsonc. SERVICE_BASE_URL is not allowed here.
   "vars": {
     "TIMEZONE": "UTC"
+    // "SYNC_SOURCE": "local" keeps tasks in the server's own index instead of Microsoft To Do. It takes effect
+    // only on an empty index; a stored source is never changed, and a different value stops sync (/health: 503).
   },
   // Optional, "web" only. The server Worker's name; the web Worker reaches it through a service binding named SERVER.
   // "server_service": "potem-example",

@@ -44,6 +44,7 @@ import {
   type SyncStatusReport,
 } from "./sql";
 import { applyMigrations, seedAppSettings } from "./migrations";
+import { parseSyncSource, type SyncSource } from "./sync-source";
 import {
   bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
@@ -274,6 +275,8 @@ const REAUTH_KEY = "auth:reauth";
 // KV's 60 s worst-case staleness after a write, plus margin.
 const PENDING_LISTS_CONFIG_KEY = "config:lists:pending";
 const LISTS_CONFIG_PENDING_MS = 90_000;
+// The stored sync source (index/sync-source.ts), written once per index.
+const SYNC_SOURCE_KEY = "sync:source";
 
 export class IndexCore implements TokenProvider {
   readonly #sql: SqlDb;
@@ -333,6 +336,51 @@ export class IndexCore implements TokenProvider {
         log.warn("migration_alarm_failed", { error: String(e) }),
       );
     }
+  }
+
+  // -- Sync source -----------------------------------------------------------
+  // The first call on an index with no stored source decides it: a populated
+  // index (a list or task row, or Microsoft tokens) is a Graph mirror and stays
+  // "graph" whatever SYNC_SOURCE says; an empty one takes SYNC_SOURCE, and an
+  // invalid value stores nothing. It runs here rather than in bootstrap()
+  // because loadTokens is async. Hosts and the sync entry points call it
+  // before acting, and the memo makes concurrent first calls share one decision.
+  #sourceDecided: Promise<void> | null = null;
+
+  #decideSyncSource(): Promise<void> {
+    this.#sourceDecided ??= (async () => {
+      if ((await this.#state.get<SyncSource>(SYNC_SOURCE_KEY)) !== undefined) return;
+      const populated =
+        this.#sql.exec("SELECT 1 FROM lists LIMIT 1").toArray().length > 0 ||
+        this.#sql.exec("SELECT 1 FROM tasks LIMIT 1").toArray().length > 0 ||
+        // Index-only callers (some tests, tools) build an env without KV; no KV, no tokens.
+        (this.#env.TODO_CACHE ? (await loadTokens(this.#env)) !== null : false);
+      const source = populated ? "graph" : parseSyncSource(this.#env.SYNC_SOURCE);
+      if (source) await this.#state.put(SYNC_SOURCE_KEY, source);
+    })().catch((e) => {
+      this.#sourceDecided = null;
+      throw e;
+    });
+    return this.#sourceDecided;
+  }
+
+  // stored is what the index runs as (ops use it); configured is what
+  // SYNC_SOURCE asks for. They differ on a mismatch, and then no sync runs.
+  // An index with nothing stored (invalid variable) reports "graph" as stored
+  // and mismatches via configured null.
+  async syncSource(): Promise<{ stored: SyncSource; configured: SyncSource | null; mismatch: boolean }> {
+    await this.#decideSyncSource();
+    const stored = (await this.#state.get<SyncSource>(SYNC_SOURCE_KEY)) ?? "graph";
+    const configured = parseSyncSource(this.#env.SYNC_SOURCE);
+    return { stored, configured, mismatch: configured !== stored };
+  }
+
+  // Both sync entry points call this first; a mismatch is logged and sync skipped.
+  async #syncRefused(): Promise<boolean> {
+    const s = await this.syncSource();
+    if (!s.mismatch) return false;
+    log.warn("sync_source_mismatch", { stored: s.stored, configured: s.configured });
+    return true;
   }
 
   // -- MCP grant epoch + re-auth state --------------------------------------
@@ -2457,7 +2505,7 @@ export class IndexCore implements TokenProvider {
       attachment_cache: boolean;
       theme_images: boolean;
       push: "none" | "websocket";
-      source: "graph";
+      source: SyncSource;
     };
   }> {
     let serverId = await this.#state.get<string>("sync:server_id");
@@ -2500,7 +2548,7 @@ export class IndexCore implements TokenProvider {
         attachment_cache: !!this.#env.BLOBS,
         theme_images: !!this.#env.BLOBS,
         push: "websocket",
-        source: "graph",
+        source: (await this.syncSource()).stored,
       },
     };
   }
@@ -2605,6 +2653,7 @@ export class IndexCore implements TokenProvider {
   // Arm the alarm ~now if none is pending. Called by the cron heartbeat and on
   // cold reads so a fresh index warms without waiting for the next cron tick.
   async ensureSyncing(): Promise<void> {
+    if (await this.#syncRefused()) return;
     const pending = await this.#alarms.getAlarm();
     if (pending === null) await this.#alarms.setAlarm(Date.now() + 1);
   }
@@ -2802,6 +2851,7 @@ export class IndexCore implements TokenProvider {
   // One sync cycle per alarm, then re-arm: soon if anything is still mid-cycle
   // (baseline draining), else at the configured interval.
   async alarm(): Promise<void> {
+    if (await this.#syncRefused()) return;
     // Cold / never-authorized: nothing to sync. Don't re-arm — ensureSyncing()
     // (cron heartbeat or a post-/authorize read) restarts the loop.
     if (!(await loadTokens(this.#env))) return;

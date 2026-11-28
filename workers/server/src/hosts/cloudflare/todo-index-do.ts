@@ -30,7 +30,11 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
     // object, so idle sockets cost no duration (docs/SYNC-API.md section 7.1).
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     // Runs once per instance before any request is delivered.
-    ctx.blockConcurrencyWhile(async () => this.#core.bootstrap());
+    // The sync source is decided here too, so it is stored before any request.
+    ctx.blockConcurrencyWhile(async () => {
+      this.#core.bootstrap();
+      await this.#core.syncSource();
+    });
   }
 
   // Push socket upgrade (docs/SYNC-API.md section 7.2). Reached only through
@@ -130,6 +134,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   pruneMutations(...a: Parameters<IndexCore["pruneMutations"]>) { return this.#core.pruneMutations(...a); }
   resolveSids(...a: Parameters<IndexCore["resolveSids"]>) { return this.#core.resolveSids(...a); }
   syncChanges(...a: Parameters<IndexCore["syncChanges"]>) { return this.#core.syncChanges(...a); }
+  syncSource(...a: Parameters<IndexCore["syncSource"]>) { return this.#core.syncSource(...a); }
   syncInfo(...a: Parameters<IndexCore["syncInfo"]>) { return this.#core.syncInfo(...a); }
   refreshListSync(...a: Parameters<IndexCore["refreshListSync"]>) { return this.#core.refreshListSync(...a); }
   updateListsConfig(...a: Parameters<IndexCore["updateListsConfig"]>) { return this.#core.updateListsConfig(...a); }

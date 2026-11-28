@@ -21,10 +21,16 @@ export default {
     const app = appEnv(env);
 
     if (url.pathname === "/health") {
-      return new Response(
-        JSON.stringify({ ok: true, service: "mstodo-mcp", version: VERSION }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      // A stored sync source that disagrees with SYNC_SOURCE means no sync is
+      // running; report it as down rather than healthy.
+      const source = await ownerIndex(app).syncSource();
+      const body = source.mismatch
+        ? { ok: false, service: "mstodo-mcp", version: VERSION, error: "sync_source_mismatch", stored: source.stored, configured: source.configured }
+        : { ok: true, service: "mstodo-mcp", version: VERSION, source: source.stored };
+      return new Response(JSON.stringify(body), {
+        status: source.mismatch ? 503 : 200,
+        headers: { "content-type": "application/json" },
+      });
     }
 
     // The app's Associated Domains file (docs/SYNC-API.md section 8); null

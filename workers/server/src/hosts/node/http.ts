@@ -9,6 +9,7 @@ import { handleWebhook } from "@potem/core/subscriptions/webhook-handler";
 import { VERSION } from "@potem/core/version";
 import { handleAppleAssociation } from "@potem/core/auth/apple-association";
 import { log } from "@potem/core/log";
+import { ownerIndex } from "@potem/core/owner-index";
 import { oauthFront, type McpHandler } from "../shared/oauth";
 import { parsePublicOrigin, type NodeEnv } from "./env";
 import { bodyCapFor, limitBody, tooLarge } from "./body-limit";
@@ -104,7 +105,14 @@ export function createHandler(env: NodeEnv, options: { publicOrigin: string }) {
     const rewritten = toPublicOrigin(incoming, publicOrigin);
     const url = new URL(rewritten.url);
     if (url.pathname === "/health") {
-      return Response.json({ ok: true, service: "mstodo-mcp", version: VERSION, host: "node" });
+      const source = await ownerIndex(env).syncSource();
+      if (source.mismatch) {
+        return Response.json(
+          { ok: false, service: "mstodo-mcp", version: VERSION, host: "node", error: "sync_source_mismatch", stored: source.stored, configured: source.configured },
+          { status: 503 },
+        );
+      }
+      return Response.json({ ok: true, service: "mstodo-mcp", version: VERSION, host: "node", source: source.stored });
     }
 
     // Core's upload handler buffers the whole form (up to ~61 MiB) before it
