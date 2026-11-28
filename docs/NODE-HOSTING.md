@@ -85,15 +85,17 @@ syncing Microsoft To Do. The sync API and the MCP tools work without calling Mic
 Sign-in still uses the Microsoft account in `OWNER_EMAIL`, so the Entra registration is
 still required.
 
-The server reads `SYNC_SOURCE` once, at startup on an empty database, and stores the
-result in the database. After that:
+The server decides the mode at its first startup on a database and stores it there:
 
-- A database that already holds lists, tasks or Microsoft tokens stays in Graph mode,
-  even with `SYNC_SOURCE=local`.
-- When `SYNC_SOURCE` disagrees with the stored mode, the server runs no sync and
-  `/health` answers `503` with `"error": "sync_source_mismatch"` and the `stored` and
-  `configured` values. Set `SYNC_SOURCE` back to the stored value to recover.
-- A healthy `/health` reports the mode as `"source"`.
+- An empty database takes the mode from `SYNC_SOURCE`.
+- A database that already holds lists, tasks or Microsoft tokens is stored as Graph
+  mode, even with `SYNC_SOURCE=local`.
+
+Later startups use the stored mode. When `SYNC_SOURCE` disagrees with it, the server
+runs no sync and `/health` answers `503` with `"ok": false`, `"service"`, `"version"`,
+`"host": "node"`, `"error": "sync_source_mismatch"` and the `stored` and `configured`
+values. Set `SYNC_SOURCE` back to the stored value to recover. A healthy `/health`
+reports the mode as `"source"`.
 
 In local mode:
 

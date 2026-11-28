@@ -959,10 +959,10 @@ because the body is binary. They are deleted here, with `attachment.delete`.
 
 In local mode (section 10) every op writes the server's index and nothing goes to
 Graph or Substrate; the Write-through column doesn't apply. On a local server without
-a blob store, `attachment.delete` is `rejected` with `attachments_unavailable`, and the
-upload and download routes answer `501` with `{"error":"attachments_unavailable"}`.
-The MCP tools that manage Graph sync answer `unavailable_in_local_mode` there; no sync
-mutation does.
+a blob store, the attachment upload and download routes answer `501` with
+`{"error":"attachments_unavailable"}` (section 10.2). No attachment row can exist
+there, so `attachment.delete` is `rejected` with `unknown_attachment`. The MCP tools
+that manage Graph sync answer `unavailable_in_local_mode` there; no sync mutation does.
 
 ### 5.3 Response
 
@@ -1455,7 +1455,8 @@ the stored mode wins:
   whatever `SYNC_SOURCE` says.
 - When `SYNC_SOURCE` disagrees with the stored mode, or isn't `graph` or `local`, the
   server runs no sync and `/health` answers `503` with
-  `{"error":"sync_source_mismatch","stored":…,"configured":…}`. A healthy `/health`
+  `{"ok":false,"service":…,"version":…,"error":"sync_source_mismatch","stored":…,"configured":…}`
+  (the Node host adds `"host":"node"`). A healthy `/health`
   reports the mode as `source`.
 
 In `local` mode the mutation handler and the MCP tools call the same `ops/` functions
@@ -1490,9 +1491,16 @@ blob store is a directory (`BLOB_DIR`, `docs/NODE-HOSTING.md`).
 
 In local mode the blob store holds the only copy of every attachment. The server stores
 the bytes before it writes the attachment's row. Without a blob store a local server
-still runs: attachment uploads, downloads and `attachment.delete` answer
-`attachments_unavailable`, and `capabilities.attachment_download`,
-`attachment_upload`, `attachment_cache` and `theme_images` are `false`.
+still runs, and these answer `attachments_unavailable`:
+
+- `POST /api/v1/attachments` and `GET /api/v1/attachments/{sid}`, with `501`;
+- the connector's `/upload` and `/download` links, with `501`;
+- the MCP tools `create_upload_link`, `get_attachment`, `mint_download_link` and
+  `remove_attachment`.
+
+Uploads are refused, so no attachment row exists and `attachment.delete` is `rejected`
+with `unknown_attachment`. `capabilities.attachment_download`, `attachment_upload`,
+`attachment_cache` and `theme_images` are `false`.
 
 ### 10.3 IDs for new items
 

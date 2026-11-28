@@ -408,7 +408,7 @@ that the stored mode wins:
   `/health` answers `503`:
 
   ```json
-  { "ok": false, "error": "sync_source_mismatch", "stored": "graph", "configured": "local" }
+  { "ok": false, "service": "mstodo-mcp", "version": "0.20.0", "error": "sync_source_mismatch", "stored": "graph", "configured": "local" }
   ```
 
   Set `SYNC_SOURCE` back to the stored value and deploy to recover.
@@ -417,7 +417,9 @@ that the stored mode wins:
 In local mode, delta sync, Graph change notifications (the webhook answers `404`) and
 the Microsoft token refresh are off. The `resync`, `subscription_status` and
 `recreate_subscriptions` tools answer `unavailable_in_local_mode`. Without an R2
-bucket, attachment tools and routes answer `attachments_unavailable`. A sign-in by a
+bucket, the attachment upload and download routes answer `501` and the MCP
+attachment tools (`create_upload_link`, `get_attachment`, `mint_download_link`,
+`remove_attachment`) answer `attachments_unavailable`. A sign-in by a
 different Microsoft account than the one already stored is refused with `403`
 (`owner_mismatch`), and nothing is deleted.
 
