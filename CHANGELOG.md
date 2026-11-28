@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] – 2026-11-28
+
 ### Added
 - **Live updates in the web client** (milestone 4): the page keeps a WebSocket open to the BFF's
   new `/bff/socket`, which relays the server's push socket, and pulls when told something
