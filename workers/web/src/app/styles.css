@@ -46,8 +46,60 @@
   --theme-light_grey: #5e6a75;
 }
 
+/* Light, Dark or System (src/app/theme.ts). public/theme.js sets data-theme
+   to "light" or "dark" before first paint; with no attribute the system's
+   setting decides. CSS can't share one declaration block across the @media
+   boundary, so the dark tokens are written twice, and theme.test.ts fails if
+   the two copies differ. Edit both. */
+:root[data-theme="light"] { color-scheme: light; }
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #1e1e1e;
+  --sidebar-bg: #2a2725;
+  --pane-bg: #1e1e1e;
+  --card: #2c2c2e;
+  --card-selected: #1f3a5c;
+  --text: #f2f2f7;
+  --text-2: #a1a1a6;
+  --text-3: #6e6e73;
+  --separator: #3a3a3c;
+  --row-hover: rgba(255, 255, 255, 0.06);
+  --row-current: rgba(255, 255, 255, 0.12);
+  --accent-default: #0a84ff;
+  --overdue: #ff453a;
+  --today: #0a84ff;
+  --shadow: none;
+
+  --smart-my_day: #0a84ff;
+  --smart-important: #0a84ff;
+  --smart-planned: #0a84ff;
+  --smart-all: #0a84ff;
+  --smart-completed: #0a84ff;
+  --group: #0a84ff;
+
+  /* On a dark background the pale themes read in their own colour. */
+  --theme-dark_blue: #7d8ee0;
+  --theme-dark_purple: #b67fc1;
+  --theme-dark_rose: #dc6f8e;
+  --theme-dark_red: #e06c61;
+  --theme-dark_green: #4fb07f;
+  --theme-dark_teal: #3fb0a8;
+  --theme-dark_grey: #94a0ab;
+  --theme-light_blue: #dce8f7;
+  --theme-light_purple: #efe3f7;
+  --theme-light_rose: #fbe0e6;
+  --theme-light_red: #f7e4dc;
+  --theme-light_green: #d9f0e3;
+  --theme-light_teal: #d3efee;
+  --theme-light_grey: #e4e8ec;
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
     --bg: #1e1e1e;
     --sidebar-bg: #2a2725;
     --pane-bg: #1e1e1e;
@@ -331,6 +383,27 @@ button { font: inherit; color: inherit; }
   color: var(--accent-default);
   padding: 6px 0;
   cursor: pointer;
+}
+.side-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.appearance {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.appearance select {
+  font: inherit;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  padding: 2px 4px;
 }
 
 /* ------------------------------------------------------------ task list */

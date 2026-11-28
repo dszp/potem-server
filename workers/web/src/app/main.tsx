@@ -8,6 +8,7 @@ import { dirtyEditors } from "./edit-session.ts";
 import { createEditing, watchOnline } from "./editing.ts";
 import { createLoader } from "./loader.ts";
 import { createSessionClient } from "./session.ts";
+import { getTheme, setTheme } from "./theme.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
 
 // One mirror, session, loader and outbox per page. The mirror lives only in memory: a
@@ -44,7 +45,12 @@ window.addEventListener("beforeunload", (e) => {
 });
 watchOnline(editing.outbox, window);
 blockStrayFileDrops(window);
-const deps: AppDeps = { store, session, loader, bff, editing };
+// The browser's own theme store; a desktop host supplies its own Appearance.
+const appearance = {
+  get: () => getTheme({ storage }),
+  set: (theme: Parameters<typeof setTheme>[0]) => setTheme(theme, { storage, root: document.documentElement }),
+};
+const deps: AppDeps = { store, session, loader, bff, editing, appearance };
 
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onSignOut={() => session.logout()} onReload={() => window.location.reload()}>

@@ -19,6 +19,7 @@ import { type SessionClient, watchSession } from "./session.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus } from "./views/Notice.tsx";
+import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx";
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
@@ -29,6 +30,7 @@ export interface AppDeps {
   loader: Loader;
   bff: BffFetch;
   editing: Editing;
+  appearance: Appearance;
 }
 
 export const AppContext = createContext<AppDeps | null>(null);
@@ -157,7 +159,7 @@ function useRoute(): Route {
  * list, with a back control on each.
  */
 function Ready() {
-  const { store, session, loader, bff, editing } = useApp();
+  const { store, session, loader, bff, editing, appearance } = useApp();
   const route = useRoute();
   const today = useToday(loader);
   // Pending edits are shown against the owner's today ("due today", My Day).
@@ -221,9 +223,12 @@ function Ready() {
         }}
         footer={
           <>
-            <button type="button" className="sign-out" onClick={signOut} disabled={signingOut}>
-              {signingOut ? "Signing out…" : "Sign out"}
-            </button>
+            <div className="side-footer-row">
+              <button type="button" className="sign-out" onClick={signOut} disabled={signingOut}>
+                {signingOut ? "Signing out…" : "Sign out"}
+              </button>
+              <AppearanceSelect appearance={appearance} />
+            </div>
             {signOutFailed && <p className="small">Sign-out didn't finish. Try again.</p>}
           </>
         }
