@@ -7,6 +7,9 @@
 import type { SqlDb } from "../ports";
 import type { UpdateTaskInput } from "../ops/tasks";
 import { toGraphDate, toGraphDateTime } from "../util/dates";
+import type { PatternedRecurrence } from "../graph/types";
+import { nextOccurrence } from "../local/recurrence";
+import { bareDate } from "./change-feed";
 
 // What a client may set on a task: the update input without its addressing.
 export type TaskFields = Omit<UpdateTaskInput, "list_id" | "task_id" | "if_match">;
@@ -40,6 +43,14 @@ export interface LocalDeps {
   nowMs?: number;
   // The owner's IANA zone: "today" for a completion, and bare dates, follow it.
   timeZone: string;
+}
+
+// Thrown from inside a change to abort it after it has already written: the
+// transaction rolls back, and IndexCore.applyLocal turns this into the result.
+export class LocalAbort extends Error {
+  constructor(readonly result: LocalResult) {
+    super(`local change aborted: ${result.ok ? "ok" : result.reason}`);
+  }
 }
 
 const notFound = (field?: string): LocalResult => (field ? { ok: false, reason: "not_found", field } : { ok: false, reason: "not_found" });
@@ -142,6 +153,54 @@ function insertRuleLink(sql: SqlDb, link: RuleLink, taskId: string, listId: stri
   );
 }
 
+// A task just completed with a recurrence: insert the next instance in the same
+// transaction (SYNC-API section 10.1). The finished instance keeps its
+// recurrence. What carries over is "my call, verify against To Do": list,
+// title, body, importance, categories, the next recurrence, the steps unchecked
+// and a reminder shifted by the days the due date moved. My Day, start date,
+// links and attachments do not. A sid the minter hands out twice aborts the
+// whole change, completion included.
+function insertNextInstance(
+  sql: SqlDb, deps: LocalDeps,
+  done: { taskId: string; listId: string; order: string | null; cols: TaskColumns; nowMs: number },
+): void {
+  const c = done.cols;
+  const rec = JSON.parse(c.recurrence_json as string) as PatternedRecurrence;
+  const base = bareDate(c.due_at, deps.timeZone) ?? bareDate(c.completed_at, deps.timeZone);
+  if (!base) return;
+  const next = nextOccurrence(rec, base);
+  if (!next) return;
+  const dueMs = Date.parse(`${next.due}T00:00:00Z`);
+  const shift = c.due_at === null ? 0 : dueMs - Date.parse(`${base}T00:00:00Z`);
+  const sid = deps.mintSid();
+  if (!claimSid(sql, "task", sid, done.nowMs)) throw new LocalAbort({ ok: false, reason: "sid_in_use" });
+  const cols: TaskColumns = {
+    ...c,
+    status: "notStarted", completed_at: null, start_at: null,
+    due_at: dueMs,
+    reminder_at: c.reminder_at === null ? null : c.reminder_at + shift,
+    recurrence_json: JSON.stringify(next.rec),
+  };
+  const steps = sql.exec<{ display_name: string | null }>(
+    "SELECT display_name FROM checklist_items WHERE task_id = ? ORDER BY created_at, item_id", done.taskId,
+  ).toArray();
+  sql.exec(
+    `INSERT INTO tasks (task_id, list_id, ${TASK_WRITE_COLUMNS.join(", ")}, created_at, modified_at,
+       has_checklist, has_attachments, order_datetime, checklist_synced_at)
+     VALUES (?, ?, ${TASK_WRITE_COLUMNS.map(() => "?").join(", ")}, ?, ?, ?, 0, ?, ?)`,
+    sid, done.listId, ...TASK_WRITE_COLUMNS.map((k) => cols[k]), done.nowMs, done.nowMs, steps.length ? 1 : 0, done.order, done.nowMs,
+  );
+  // One ms apart: the feed orders steps by created_at, and minted sids are random.
+  for (const [i, step] of steps.entries()) {
+    const stepSid = deps.mintSid();
+    if (!claimSid(sql, "step", stepSid, done.nowMs)) throw new LocalAbort({ ok: false, reason: "sid_in_use" });
+    sql.exec(
+      "INSERT INTO checklist_items (item_id, task_id, list_id, display_name, is_checked, created_at, checked_at) VALUES (?, ?, ?, ?, 0, ?, NULL)",
+      stepSid, sid, done.listId, step.display_name, done.nowMs + i,
+    );
+  }
+}
+
 export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDeps): LocalResult {
   const nowMs = deps.nowMs ?? Date.now();
   switch (change.op) {
@@ -215,7 +274,6 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
       if (!made.ok) return invalid(made.field);
       if (change.rule_link && !change.rule_link.sid) return invalid("rule_link");
       if (change.rule_link && !sidFree(sql, "link", change.rule_link.sid)) return { ok: false, reason: "sid_in_use" };
-      if (made.cols.recurrence_json && made.cols.status === "completed") throw new Error("recurrence not implemented: completing a recurring task (Task 4)");
       if (!claimSid(sql, "task", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
       const c = made.cols;
       // checklist_synced_at marks the steps, links and attachments as known:
@@ -227,6 +285,9 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
         change.sid, change.list, ...TASK_WRITE_COLUMNS.map((k) => c[k]), change.now_ms, change.now_ms, change.order, change.now_ms,
       );
       if (change.rule_link) insertRuleLink(sql, change.rule_link, change.sid, change.list, nowMs);
+      if (c.recurrence_json && c.status === "completed") {
+        insertNextInstance(sql, deps, { taskId: change.sid, listId: change.list, order: change.order, cols: c, nowMs: change.now_ms });
+      }
       return { ok: true, key: change.sid };
     }
     case "task.update": {
@@ -239,14 +300,15 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
       if (change.rule_link && !change.rule_link.sid) return invalid("rule_link");
       if (change.rule_link && !sidFree(sql, "link", change.rule_link.sid)) return { ok: false, reason: "sid_in_use" };
       const c = made.cols;
-      if (c.recurrence_json && c.status === "completed" && row.status !== "completed") {
-        throw new Error("recurrence not implemented: completing a recurring task (Task 4)");
-      }
       sql.exec(
         `UPDATE tasks SET ${TASK_WRITE_COLUMNS.map((k) => `${k} = ?`).join(", ")}, modified_at = ? WHERE task_id = ?`,
         ...TASK_WRITE_COLUMNS.map((k) => c[k]), change.now_ms, change.task,
       );
       if (change.rule_link) insertRuleLink(sql, change.rule_link, change.task, row.list_id, nowMs);
+      if (c.recurrence_json && c.status === "completed" && row.status !== "completed") {
+        const order = sql.exec<{ order_datetime: string | null }>("SELECT order_datetime FROM tasks WHERE task_id = ?", change.task).toArray()[0]?.order_datetime ?? null;
+        insertNextInstance(sql, deps, { taskId: change.task, listId: row.list_id, order, cols: c, nowMs: change.now_ms });
+      }
       return { ok: true, key: change.task };
     }
     case "task.delete": {

@@ -34,6 +34,9 @@ const feedTask = (core: Core, sid: string): FeedTask => {
   return (c as { data: FeedTask }).data;
 };
 
+const liveTasks = (core: Core): Array<FeedTask & { id: string }> =>
+  pull(core, null).changes.flatMap((c) => (c.kind === "task" && !c.deleted ? [{ ...(c as { data: FeedTask }).data, id: c.id }] : []));
+
 const create = (core: Core, sid = "task-example-1", fields = {}, extra = {}) =>
   core.applyLocal({ op: "task.create", sid, list: "list-example-1", fields: { title: "Write report", ...fields }, order: "2026-11-28T10:00:00Z", now_ms: NOW, ...extra });
 
@@ -93,15 +96,86 @@ describe("applyLocal: tasks", () => {
     expect(feedTask(core, "task-example-1").completed_at).toBe("2026-11-20");
   });
 
-  it("completing a recurring task throws and rolls back until recurrence lands", async () => {
+  const daily = { pattern: { type: "daily", interval: 1 }, range: { type: "noEnd", startDate: "2026-11-01" } };
+
+  it("completing a repeating task inserts the next instance with a new sid", async () => {
     const core = await index();
-    await create(core, "task-example-1", { recurrence: { pattern: { type: "daily", interval: 1 }, range: { type: "noEnd" } } });
+    await create(core, "task-example-1", {
+      due: "2026-11-30",
+      recurrence: daily,
+      reminder: "2026-11-30T09:00:00Z",
+      isReminderOn: true,
+      importance: "high",
+      categories: ["Example"],
+      body: "Notes",
+    });
+    core.replaceChecklistItems("task-example-1", "list-example-1", [
+      { id: "step-example-1", displayName: "Step one", isChecked: true } as never,
+      { id: "step-example-2", displayName: "Step two", isChecked: false } as never,
+    ]);
+    const { cursor } = pull(core, null);
+    expect(
+      await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 }),
+    ).toEqual({ ok: true, key: "task-example-1" });
+
+    const tasks = liveTasks(core);
+    expect(tasks).toHaveLength(2);
+    const done = tasks.find((t) => t.id === "task-example-1")!;
+    const next = tasks.find((t) => t.id !== "task-example-1")!;
+    expect(done).toMatchObject({ status: "completed", due: "2026-11-30" });
+    expect(done.recurrence).toBeTruthy();
+    expect(next.id).toMatch(/^[0-9a-f]{32}$/);
+    expect(next).toMatchObject({
+      list_id: "list-example-1",
+      title: "Write report",
+      status: "notStarted",
+      due: "2026-12-01",
+      importance: "high",
+      categories: ["Example"],
+      body: { content: "Notes" },
+      reminder: { on: true, at: "2026-12-01T09:00:00.000Z" },
+      completed_at: null,
+      my_day: expect.anything(),
+    });
+    expect(next.recurrence).toEqual(daily);
+    expect(next.steps.map((s) => [s.title, s.checked])).toEqual([["Step one", false], ["Step two", false]]);
+    expect(next.steps.map((s) => s.id)).not.toContain("step-example-1");
+    expect(next.links).toEqual([]);
+    expect(pull(core, cursor).changes.some((c) => c.kind === "task" && c.id === next.id)).toBe(true);
+  });
+
+  it("a failed next-instance insert rolls back the completion", async () => {
+    const core = await index();
+    await create(core, "task-example-1", { due: "2026-11-30", recurrence: daily });
+    await create(core, "task-example-2");
     const before = pull(core, null);
-    await expect(
-      core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 }),
-    ).rejects.toThrow(/recurrence not implemented/);
+    // The next instance would take a sid that another task already holds.
+    expect(
+      await core.applyLocal(
+        { op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 },
+        { mintSid: () => "task-example-2" },
+      ),
+    ).toMatchObject({ ok: false, reason: "sid_in_use" });
     expect(pull(core, before.cursor).changes).toEqual([]);
     expect(feedTask(core, "task-example-1").status).toBe("notStarted");
+  });
+
+  it("an ended range completes without a next instance", async () => {
+    const core = await index();
+    await create(core, "task-example-1", {
+      due: "2026-11-30",
+      recurrence: { pattern: { type: "daily", interval: 1 }, range: { type: "numbered", startDate: "2026-11-01", numberOfOccurrences: 1 } },
+    });
+    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 });
+    expect(liveTasks(core)).toHaveLength(1);
+  });
+
+  it("creating an already-completed repeating task also inserts the next instance, from today without a due date", async () => {
+    const core = await index();
+    await create(core, "task-example-1", { status: "completed", recurrence: daily });
+    const tasks = liveTasks(core);
+    expect(tasks).toHaveLength(2);
+    expect(tasks.find((t) => t.id !== "task-example-1")).toMatchObject({ status: "notStarted", due: "2026-11-29" });
   });
 
   it("task.move keeps the sid and moves the steps", async () => {
