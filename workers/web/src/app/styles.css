@@ -46,8 +46,60 @@
   --theme-light_grey: #5e6a75;
 }
 
+/* Light, Dark or System (src/app/theme.ts). public/theme.js sets data-theme
+   to "light" or "dark" before first paint; with no attribute the system's
+   setting decides. CSS can't share one declaration block across the @media
+   boundary, so the dark tokens are written twice, and theme.test.ts fails if
+   the two copies differ. Edit both. */
+:root[data-theme="light"] { color-scheme: light; }
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #1e1e1e;
+  --sidebar-bg: #2a2725;
+  --pane-bg: #1e1e1e;
+  --card: #2c2c2e;
+  --card-selected: #1f3a5c;
+  --text: #f2f2f7;
+  --text-2: #a1a1a6;
+  --text-3: #6e6e73;
+  --separator: #3a3a3c;
+  --row-hover: rgba(255, 255, 255, 0.06);
+  --row-current: rgba(255, 255, 255, 0.12);
+  --accent-default: #0a84ff;
+  --overdue: #ff453a;
+  --today: #0a84ff;
+  --shadow: none;
+
+  --smart-my_day: #0a84ff;
+  --smart-important: #0a84ff;
+  --smart-planned: #0a84ff;
+  --smart-all: #0a84ff;
+  --smart-completed: #0a84ff;
+  --group: #0a84ff;
+
+  /* On a dark background the pale themes read in their own colour. */
+  --theme-dark_blue: #7d8ee0;
+  --theme-dark_purple: #b67fc1;
+  --theme-dark_rose: #dc6f8e;
+  --theme-dark_red: #e06c61;
+  --theme-dark_green: #4fb07f;
+  --theme-dark_teal: #3fb0a8;
+  --theme-dark_grey: #94a0ab;
+  --theme-light_blue: #dce8f7;
+  --theme-light_purple: #efe3f7;
+  --theme-light_rose: #fbe0e6;
+  --theme-light_red: #f7e4dc;
+  --theme-light_green: #d9f0e3;
+  --theme-light_teal: #d3efee;
+  --theme-light_grey: #e4e8ec;
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
     --bg: #1e1e1e;
     --sidebar-bg: #2a2725;
     --pane-bg: #1e1e1e;
@@ -247,6 +299,79 @@ button { font: inherit; color: inherit; }
 .smart-all { color: var(--smart-all); }
 .smart-completed { color: var(--smart-completed); }
 .list-icon { color: var(--accent, var(--accent-default)); }
+/* A row and its ⋯ button. The button shows on hover and keyboard focus, and
+   always where there is no hover (touch); the count makes way for it. */
+.side-item { position: relative; }
+.side-more {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+}
+.side-more:hover { background: var(--row-hover); color: var(--text); }
+.side-more:focus-visible { outline: 2px solid var(--accent-default); outline-offset: -2px; }
+.side-item:hover .side-more,
+.side-item:focus-within .side-more,
+.side-item.menu-open .side-more { opacity: 1; }
+.side-item:has(.side-more):hover .side-count,
+.side-item:has(.side-more):focus-within .side-count,
+.side-item.menu-open .side-count { visibility: hidden; }
+@media (hover: none) {
+  .side-more { opacity: 1; }
+  .side-item:has(.side-more) .side-row { padding-right: 40px; }
+  .side-item:has(.side-more) .side-count { visibility: visible; }
+}
+.side-menu {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  padding: 4px;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.side-menu button {
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.side-menu button:hover, .side-menu button:focus-visible { background: var(--row-hover); outline: none; }
+.side-menu button.danger { color: var(--overdue); }
+.side-new { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 14px 8px 4px; }
+.side-new-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  color: var(--accent-default);
+  font: inherit;
+  cursor: pointer;
+}
 .side-footer {
   border-top: 1px solid var(--separator);
   padding: 8px 16px;
@@ -258,6 +383,27 @@ button { font: inherit; color: inherit; }
   color: var(--accent-default);
   padding: 6px 0;
   cursor: pointer;
+}
+.side-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.appearance {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.appearance select {
+  font: inherit;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  padding: 2px 4px;
 }
 
 /* ------------------------------------------------------------ task list */
@@ -387,6 +533,18 @@ button { font: inherit; color: inherit; }
 .detail-line.file a { flex: 1; color: var(--text); text-decoration: none; font-weight: 500; }
 .detail-line.file a:hover { text-decoration: underline; }
 .file-size { color: var(--text-2); font-size: 13px; }
+/* The upload rows sit in their own live region (a div), so the separator
+   rule above doesn't reach them or the "Add file" line after them. */
+.detail-line + .uploads > .detail-line:first-child,
+.uploads > .detail-line + .detail-line,
+.uploads:has(> .detail-line) + .detail-line,
+.detail-line + .uploads:empty + .detail-line { border-top: 1px solid var(--separator); }
+.detail-line.upload { color: var(--text-2); }
+.upload-name { font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+.upload-state { flex: 1; }
+.detail-line.upload.failed .upload-state { color: var(--overdue); }
+/* A drag carrying files is over the pane: it takes the drop. */
+.detail-pane.dropping { outline: 2px dashed var(--accent-default); outline-offset: -6px; }
 .note { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 14px; min-height: 64px; }
 .detail-footer {
   display: flex;
@@ -574,6 +732,24 @@ dialog.confirm p { margin: 0 0 16px; overflow-wrap: anywhere; }
 }
 .confirm-buttons .danger { background: var(--overdue); border-color: var(--overdue); color: var(--on-accent); }
 
+dialog.name-prompt { width: min(92vw, 380px); box-sizing: border-box; }
+dialog.name-prompt h2 { margin: 0 0 12px; font-size: 16px; }
+.name-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.name-input:focus-visible { outline: 2px solid var(--accent-default); outline-offset: 0; }
+dialog.name-prompt .small { margin: 8px 0 0; }
+dialog.name-prompt .confirm-buttons { margin-top: 16px; }
+.confirm-buttons .primary { background: var(--accent-default); border-color: var(--accent-default); color: var(--on-accent); }
+.confirm-buttons button:disabled { opacity: 0.5; cursor: default; }
+
 /* Refused edits and "Saving…", bottom centre, above everything. */
 .edit-status {
   position: fixed;
@@ -613,9 +789,119 @@ dialog.confirm p { margin: 0 0 16px; overflow-wrap: anywhere; }
 }
 .saving { padding: 4px 10px; background: var(--card); color: var(--text-2); font-size: 12px; }
 
+/* ------------------------------------------------------------ drag */
+
+/* A row that drags: with a mouse anywhere on it, with a finger after a long
+   press (the callout would take that press), and from the keyboard by its
+   handle, which shows only while it has keyboard focus. */
+.sortable { position: relative; -webkit-touch-callout: none; touch-action: manipulation; }
+.sortable a { -webkit-user-drag: none; }
+.sortable.dragging { opacity: 0.4; }
+.drag-handle {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--card);
+  color: var(--text-2);
+  font-size: 14px;
+  opacity: 0;
+  pointer-events: none;
+}
+.drag-handle:focus-visible { opacity: 1; outline: 2px solid var(--accent-default); outline-offset: 0; }
+.drag-ghost { cursor: grabbing; }
+.drag-ghost .task-card, .side-ghost, .step-ghost { box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22); }
+/* The pointer is always over the copy: no hover tint on it. */
+.side-ghost, .side-ghost:hover, .drag-ghost .task-card:not(.selected):hover { background: var(--card); }
+.step-ghost { background: var(--card); border-radius: 8px; padding: 0 12px; }
+.step-ghost li { border-top: 0; }
+
+/* Where a sidebar drop lands: a line above or below the row under the
+   pointer, or the group's row lit for a drop into it. */
+.side-item.drop-above::before, .side-item.drop-below::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent-default);
+  pointer-events: none;
+}
+.side-item.drop-above::before { top: -1px; }
+.side-item.drop-below::after { bottom: -1px; }
+.side-item.drop-into > .side-row { background: color-mix(in srgb, var(--accent-default) 18%, transparent); outline: 2px solid var(--accent-default); outline-offset: -2px; }
+
 /* iOS zooms into any field under 16 px. */
 @media (max-width: 899px) {
-  .add-input, .editable-input, .note-input, .detail-list.move select { font-size: 17px; }
+  .add-input, .editable-input, .note-input, .name-input, .detail-list.move select { font-size: 17px; }
   .date-input { font-size: 16px; }
   .edit-status { bottom: 84px; }
 }
+
+/* The repeat row's menu and custom form open under the row, inside the card. */
+.repeat-menu, .repeat-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 10px 34px;
+  padding: 6px;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+}
+.repeat-menu button {
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.repeat-menu button:hover, .repeat-menu button:focus-visible { background: var(--card-selected); }
+.repeat-form { padding: 10px; gap: 10px; }
+.repeat-every { display: flex; align-items: center; gap: 8px; }
+.repeat-every input, .repeat-every select {
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  padding: 4px 6px;
+}
+.repeat-every input { width: 5em; }
+.repeat-days { display: flex; gap: 6px; }
+.repeat-days button {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--separator);
+  border-radius: 50%;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.repeat-days button[aria-pressed="true"] { background: var(--accent-default); border-color: var(--accent-default); color: #fff; }
+.repeat-actions { display: flex; gap: 8px; }
+.repeat-actions button {
+  padding: 6px 14px;
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.repeat-actions button[type="submit"] { background: var(--accent-default); border-color: var(--accent-default); color: #fff; }
+.repeat-actions button:disabled { opacity: 0.5; cursor: default; }
+@media (max-width: 700px) { .repeat-every input, .repeat-every select { font-size: 17px; } }

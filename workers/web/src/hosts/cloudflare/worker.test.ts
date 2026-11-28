@@ -19,6 +19,8 @@ const HSTS = "max-age=31536000";
 
 const ROBOTS = readFileSync(new URL("../../../public/robots.txt", import.meta.url), "utf8");
 
+const THEME_JS = readFileSync(new URL("../../../public/theme.js", import.meta.url), "utf8");
+
 // The built public/ directory is what ASSETS serves; the fake serves the same
 // robots.txt and an index.html for everything else (the SPA fallback).
 function fakeAssets() {
@@ -28,6 +30,7 @@ function fakeAssets() {
     fetch: async (req: Request) => {
       calls.push(req);
       const { pathname } = new URL(req.url);
+      if (pathname === "/theme.js") return new Response(THEME_JS, { headers: { "content-type": "text/javascript" } });
       if (pathname === "/robots.txt") return new Response(ROBOTS, { headers: { "content-type": "text/plain" } });
       return new Response("<!doctype html><title>Potem</title>", { headers: { "content-type": "text/html" } });
     },
@@ -143,6 +146,16 @@ describe("assets", () => {
       expect(res.headers.get("strict-transport-security"), method).toBe(HSTS);
     }
     expect(assets.calls).toHaveLength(0);
+  });
+
+  it("serves /theme.js from assets (not the SPA fallback) with the security headers", async () => {
+    const { env, assets } = fakeEnv();
+    const res = await call(env, `${WEB}/theme.js`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(THEME_JS);
+    expect(res.headers.get("content-security-policy")).toBe(CSP);
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(assets.calls.map((r) => new URL(r.url).pathname)).toEqual(["/theme.js"]);
   });
 
   it("serves robots.txt from public/ and it disallows everything", async () => {

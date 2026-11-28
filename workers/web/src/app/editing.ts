@@ -1,14 +1,16 @@
 // Wires the edit path together, once per page: the outbox sends through the
-// BFF's one write route, the store shows what is pending, sign-out drops the
-// unsent edits, and refused edits become notices for the UI to show.
+// BFF's mutations route and the uploader through its upload route, the store
+// shows what is pending, sign-out drops the unsent edits and uploads, and
+// refused edits become notices for the UI to show.
 
 import type { Mutation, Op, SendResult } from "../sync/mutation.ts";
 import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError } from "./api.ts";
+import { type BffFetch, SignedOutError, sendUpload } from "./api.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
-import type { Loader } from "./loader.ts";
+import { type Loader, canArrangeLists, myDayDueToday } from "./loader.ts";
 import type { SessionClient } from "./session.ts";
+import { type Uploader, type UploaderDeps, createUploader } from "./uploads.ts";
 
 /** localStorage key for this browser's client_id (SYNC-API §5.1). Not sensitive. */
 export const CLIENT_ID_KEY = "potem.client_id";
@@ -66,10 +68,13 @@ export interface Notices {
 export interface Editing {
   outbox: Outbox;
   edits: Edits;
+  uploads: Uploader;
+  /** Edits and uploads the server hasn't answered: what closing the tab would lose. */
+  unsent(): number;
   notices: Notices;
   /** Gives the store today's date again; the app calls it when its today changes (midnight, a wake). */
   refreshContext(): void;
-  /** How many edits sign-out dropped unsent; null while signed in. */
+  /** How many edits and uploads sign-out dropped unsent; null while signed in. */
   discarded(): number | null;
 }
 
@@ -78,13 +83,15 @@ type KeyValueStorage = Pick<Storage, "getItem" | "setItem">;
 export interface EditingDeps {
   bff: BffFetch;
   store: MirrorStore;
-  loader: Pick<Loader, "pullAfter" | "today">;
+  loader: Pick<Loader, "pullAfter" | "today" | "info" | "onPulled">;
   session: Pick<SessionClient, "onSignedOut">;
   /** localStorage, or null when the browser has none. */
   storage: KeyValueStorage | null;
   random?: () => string;
   now?: () => Date;
   schedule?: (fn: () => void, ms: number) => Cancel;
+  /** Sends one upload; defaults to sendUpload over `bff`. The page passes one with a longer timeout. */
+  upload?: UploaderDeps["send"];
 }
 
 // The stored id, or a new one saved for next time. Storage can throw (blocked
@@ -181,13 +188,16 @@ export function createEditing(deps: EditingDeps): Editing {
   const random = deps.random ?? (() => crypto.randomUUID());
   const id = clientId(deps.storage, random);
 
+  const schedule = deps.schedule ?? platformSchedule;
   const outbox = createOutbox({
     send: (batch) => sendMutations(bff, id, batch),
     // Not reload(): a pull already in flight may predate the server's write.
-    pull: () => loader.pullAfter(),
+    // This pull started after every applied create's answer, so a task it
+    // lacks is one the server doesn't have.
+    pull: () => loader.pullAfter().then(() => abandonLostUploads(outbox.unsent())),
     now: deps.now ?? (() => new Date()),
     random,
-    schedule: deps.schedule ?? platformSchedule,
+    schedule,
     isSignedOut: (err) => err instanceof SignedOutError,
     isPermanent: (err) => err instanceof MutationsHttpError && PERMANENT.has(err.status),
   });
@@ -208,13 +218,44 @@ export function createEditing(deps: EditingDeps): Editing {
   outbox.subscribe(push);
   store.subscribe("lists", refreshContext);
 
+  // A failed upload is shown beside the task's files (TaskDetail), not as a
+  // notice, so the uploader needs no onDone here. An upload waits until the
+  // base (the server's state) has its task, and is rechecked whenever the
+  // store's tasks change: the pull that brings a new task notifies "tasks".
+  const uploads = createUploader({
+    send: deps.upload ?? ((req) => sendUpload(bff, req)),
+    pullAfter: () => loader.pullAfter(),
+    sleep: (ms) => new Promise<void>((resolve) => void schedule(resolve, ms)),
+    ready: (taskId) => store.baseTask(taskId) !== undefined,
+    newSid: random,
+  });
+  store.subscribe("tasks", () => uploads.recheck());
+
+  // Fails the held uploads whose task the base lacks after a successful pull,
+  // unless a task.create for it is still in `creating`: the create was
+  // rejected, or applied and the task deleted since. Only after a successful
+  // pull: during one, a 410 resync empties the base for a moment.
+  function abandonLostUploads(creating: readonly Mutation[]): void {
+    const sids = new Set(creating.filter((m) => m.op === "task.create").map((m) => m.sid));
+    for (const u of uploads.pending()) {
+      if (u.state === "waiting" && !sids.has(u.taskId) && store.baseTask(u.taskId) === undefined) uploads.abandon(u.taskId);
+    }
+  }
+  // After every pull, whoever started it (push, poll, focus), so a task deleted
+  // elsewhere while nothing is edited here fails its held uploads too. Such a
+  // pull may have started before a create's answer, so an applied create whose
+  // own pull hasn't landed (still in pending()) keeps its uploads waiting;
+  // the outbox's pull above settles those.
+  loader.onPulled(() => abandonLostUploads(outbox.pending()));
+
   // Registered before the app renders, so the count is set before the
   // signed-out screen reads it. endSession has already cleared and sealed the
   // store, and seal() drops the overlay, so discarding after it shows nothing
-  // different on screen.
+  // different on screen. Dropping the uploads also stops an upload whose send
+  // throws SignedOutError from being retried.
   let discarded: number | null = null;
   session.onSignedOut(() => {
-    discarded = outbox.discard();
+    discarded = outbox.discard() + uploads.drop();
   });
   // After sign-out an edit has nowhere to go (the store is sealed and the
   // outbox stopped); queuing it would only miscount what was lost.
@@ -225,6 +266,8 @@ export function createEditing(deps: EditingDeps): Editing {
   // would otherwise stay until dismissed.
   const recover = (text: unknown) => (typeof text === "string" && text !== "" ? { recoverText: text } : {});
   outbox.onRejected((m, r) => {
+    // The task will never reach the server, so neither will its uploads.
+    if (m.op === "task.create") uploads.abandon(m.sid);
     const body = m.op === "task.update" ? (m.fields?.["body"] as { content?: unknown } | null | undefined) : undefined;
     notices.add({ op: m.op, sid: m.sid, error: r.error, ...recover(body?.content) });
   });
@@ -232,9 +275,14 @@ export function createEditing(deps: EditingDeps): Editing {
 
   return {
     outbox,
-    edits: createEdits(guarded, store, loader, random, (sid, text) =>
-      notices.add({ op: "task.update", sid, error: "note_changed", ...recover(text) }),
-    ),
+    uploads,
+    unsent: () => outbox.unsent().length + uploads.unsent(),
+    edits: createEdits(guarded, store, loader, {
+      newSid: random,
+      onNoteRefused: (sid, text) => notices.add({ op: "task.update", sid, error: "note_changed", ...recover(text) }),
+      canArrangeLists: () => canArrangeLists(loader.info()),
+      myDayDueToday: () => myDayDueToday(loader.info()),
+    }),
     notices,
     refreshContext,
     discarded: () => discarded,

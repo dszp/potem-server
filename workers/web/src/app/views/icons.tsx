@@ -153,3 +153,22 @@ export const PencilIcon = (p: P) => (
     <path d="M15.5 5.5l3 3L8 19H5v-3zM13.5 7.5l3 3" />
   </Svg>
 );
+export const MoreIcon = (p: P) => (
+  <Svg {...p} filled>
+    <circle cx="6" cy="12" r="1.6" stroke="none" />
+    <circle cx="12" cy="12" r="1.6" stroke="none" />
+    <circle cx="18" cy="12" r="1.6" stroke="none" />
+  </Svg>
+);
+
+/** The grip on a row's move handle: two columns of dots. */
+export const GripIcon = (p: P) => (
+  <Svg {...p} filled>
+    <circle cx="9" cy="6" r="1.5" stroke="none" />
+    <circle cx="15" cy="6" r="1.5" stroke="none" />
+    <circle cx="9" cy="12" r="1.5" stroke="none" />
+    <circle cx="15" cy="12" r="1.5" stroke="none" />
+    <circle cx="9" cy="18" r="1.5" stroke="none" />
+    <circle cx="15" cy="18" r="1.5" stroke="none" />
+  </Svg>
+);

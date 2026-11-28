@@ -8,8 +8,7 @@
 
 import type { FeedTask, SmartList } from "../sync/feed.ts";
 import type { Op } from "../sync/mutation.ts";
-
-type FeedStep = FeedTask["steps"][number];
+import { compareSidebarOrder as sidebarOrder, orderedSteps } from "../sync/order-key.ts";
 import { bodyText } from "../sync/plain-text.ts";
 import { listTasks, smartListTasks } from "../sync/smart-lists.ts";
 import type { MirrorList, MirrorStore, MirrorTask } from "../sync/store.ts";
@@ -197,18 +196,71 @@ export function neighborAfterRemoval(ids: readonly string[], removed: string): s
 
 // ---------------------------------------------------------------- notices
 
-// What a refused edit was, for the notice: the words after "Couldn't".
+// What a refused edit was, for the notice: the words after "Couldn't". An op
+// the web app doesn't send (link.*, theme_image.delete, settings.update)
+// falls back to "save".
 const NOTICE_ACTIONS: Partial<Record<Op, string>> = {
+  "list.create": "add the list",
+  "list.update": "save the list",
+  "list.delete": "delete the list",
+  "list.reorder": "move the list",
+  "list_group.create": "add the group",
+  "list_group.update": "rename the group",
+  "list_group.delete": "delete the group",
+  "list_group.reorder": "move the group",
   "task.create": "add the task",
   "task.update": "save",
   "task.delete": "delete the task",
   "task.move": "move the task",
+  "task.reorder": "move the task",
   "myday.add": "add the task to My Day",
   "myday.remove": "remove the task from My Day",
+  "myday.reorder": "move the task in My Day",
   "step.create": "add the step",
   "step.update": "save the step",
   "step.delete": "delete the step",
+  "step.reorder": "move the step",
+  "attachment.delete": "delete the file",
 };
+
+type Subject = "task" | "step" | "list" | "group" | "file";
+
+// What the op acts on, from its prefix (myday.* acts on a task).
+function subjectOf(op: Op): Subject {
+  const prefix = op.slice(0, op.indexOf("."));
+  if (prefix === "list") return "list";
+  if (prefix === "list_group") return "group";
+  if (prefix === "step") return "step";
+  if (prefix === "attachment") return "file";
+  return "task";
+}
+
+// Where to look after an ambiguous create (SYNC-API 5.4).
+const CHECK_WHERE: Record<Subject, string> = { task: "the list", step: "the task", list: "the sidebar", group: "the sidebar", file: "the task" };
+
+// The server's not-found reasons (packages/core/ops) and the thing each one
+// names: the server reports a missing group by these even on a list op.
+const NOT_FOUND: Record<string, Subject> = {
+  unknown_list_group: "group",
+  list_group_not_found: "group",
+  list_not_found: "list",
+  task_not_found: "task",
+  unknown_task: "task",
+  unknown_step: "step",
+  checklist_item_not_found: "step",
+};
+
+// A reorder whose neighbour (SYNC-API 5.2 `position`) the server couldn't use:
+// it moved, was deleted, or isn't beside the item any more.
+const POSITION_REFUSALS = new Set([
+  "unknown_reference",
+  "reference_not_sibling",
+  "reference_has_no_order",
+  "reference_not_in_list",
+  "reference_not_found",
+  "reference_not_on_my_day",
+  "reference_has_no_committed_order",
+]);
 
 /**
  * The notice for an edit the server refused (SYNC-API 5.3 `rejected`, a
@@ -236,7 +288,7 @@ const FIELD_NAMES: Record<string, string> = {
  */
 export function noticeText(op: Op, error: string, fields: readonly string[] = []): string {
   const action = NOTICE_ACTIONS[op] ?? "save";
-  const subject = op.startsWith("step.") ? "step" : "task";
+  const subject = subjectOf(op);
   if (error === "superseded") {
     const names = op.startsWith("task.") ? fields.map((f) => FIELD_NAMES[f] ?? f) : [`the ${subject}`];
     const what = names.length > 0 ? names.join(" and ") : `the ${subject}`;
@@ -244,10 +296,18 @@ export function noticeText(op: Op, error: string, fields: readonly string[] = []
   }
   if (error === "note_changed") return "Couldn't save your note: the task changed elsewhere.";
   if (error === "ambiguous_create") {
-    return `Couldn't confirm the new ${subject}: it may have been added twice. Check the list.`;
+    return `Couldn't confirm the new ${subject}: it may have been added twice. Check ${CHECK_WHERE[subject]}.`;
   }
+  const gone = error === "deleted" ? subject : Object.hasOwn(NOT_FOUND, error) ? NOT_FOUND[error] : undefined;
   let reason: string;
-  if (error === "deleted") reason = action.includes(subject) ? "it was deleted elsewhere" : `the ${subject} was deleted elsewhere`;
+  if (gone !== undefined) reason = gone === subject && action.includes(subject) ? "it was deleted elsewhere" : `the ${gone} was deleted elsewhere`;
+  // No order value fits between the two neighbors (Substrate keeps a list's
+  // to the whole second, SYNC-API 10.4); moving a neighbor makes room.
+  else if (error === "order_precision_exhausted") reason = `there's no room between those two ${subject}s. Move one of them, then try again`;
+  else if (POSITION_REFUSALS.has(error)) reason = "the order changed elsewhere. Try again";
+  else if (error === "list_appearance_unavailable") reason = "this server can't change list order, groups or colors";
+  else if (error === "default_list") reason = "the default list can't be moved or grouped";
+  else if (error === "task_not_on_my_day") reason = "it's no longer in My Day";
   else if (error === "list_excluded") reason = "that list doesn't sync";
   else if (error === "too_large") reason = "the edit is too large to send";
   else if (error === "no_default_list") reason = "no default list yet";
@@ -265,38 +325,29 @@ export function editStatusText(unsent: boolean, online: boolean): string | null 
   return online ? "Saving…" : "Offline — changes will be sent when you reconnect.";
 }
 
-/** The signed-out screen's line for edits sign-out dropped; null when none were. */
+// SYNC-API 5.6's refusals the owner can act on. The rest (sid_in_use, a
+// bad_request, a Graph refusal) have nothing for them to change, so they get
+// the generic line.
+const UPLOAD_FAILURES: Record<string, string> = {
+  too_large: "Files can be at most 25 MB.",
+  list_excluded: "This list doesn't sync.",
+  ambiguous_create: "The server couldn't tell which copy was yours. Check the task.",
+  unknown_task: "The task was deleted.",
+  // Refused in the page; the server answers an empty body 400.
+  empty: "The file is empty.",
+};
+
+/** Why an upload failed, for "Couldn't upload: …". */
+export const uploadFailureText = (error: string | undefined): string =>
+  (error !== undefined && Object.hasOwn(UPLOAD_FAILURES, error) ? UPLOAD_FAILURES[error] : undefined) ?? "Try again later.";
+
+/**
+ * The signed-out screen's line for edits and uploads sign-out dropped; null
+ * when none were. "Change" covers both.
+ */
 export function unsavedEditsText(count: number | null): string | null {
   if (count === null || count <= 0) return null;
-  return count === 1 ? "1 edit wasn't saved." : `${count} edits weren't saved.`;
-}
-
-// ---------------------------------------------------------------- order keys
-
-// An order or sort key is an ISO instant in mixed forms (with and without
-// fractional seconds; the server writes up to seven digits). Compared as
-// instants (SYNC-API 10.4): whole seconds, then the fraction as 7 digits.
-function instantKey(s: string): [number, number] | null {
-  const dot = s.indexOf(".");
-  const whole = dot === -1 ? s : `${s.slice(0, dot)}Z`;
-  const ms = Date.parse(whole);
-  if (Number.isNaN(ms)) return null;
-  let frac = 0;
-  if (dot !== -1) {
-    const digits = /^\d*/.exec(s.slice(dot + 1))![0].slice(0, 7);
-    frac = Number(digits.padEnd(7, "0"));
-  }
-  return [Math.floor(ms / 1000), frac];
-}
-
-/** Latest first; a missing or unreadable key last; 0 when tied. */
-function byKeyDesc(a: string | null, b: string | null): number {
-  const x = a === null ? null : instantKey(a);
-  const y = b === null ? null : instantKey(b);
-  if (x && y) return y[0] - x[0] || y[1] - x[1];
-  if (x) return -1;
-  if (y) return 1;
-  return 0;
+  return count === 1 ? "1 change wasn't saved." : `${count} changes weren't saved.`;
 }
 
 // ---------------------------------------------------------------- sidebar
@@ -323,7 +374,8 @@ export interface SidebarListItem {
   id: string;
   name: string;
   emoji: string | null;
-  icon: "home" | "list";
+  /** The default list (wellknown defaultList): the home icon, and no rename or delete. */
+  isDefault: boolean;
   accent: Accent | null;
   /** Open tasks; null when hidden (reference lists). */
   count: number | null;
@@ -339,9 +391,6 @@ export interface SidebarTree {
 }
 
 const isDefault = (l: MirrorList) => l.wellknown === "defaultList";
-const nameCompare = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-const sidebarOrder = (a: { key: string | null; name: string }, b: { key: string | null; name: string }) =>
-  byKeyDesc(a.key, b.key) || nameCompare(a.name, b.name);
 
 export function sidebarTree(store: MirrorStore): SidebarTree {
   const open = new Map<string, number>();
@@ -355,7 +404,7 @@ export function sidebarTree(store: MirrorStore): SidebarTree {
       id: l.id,
       name: title,
       emoji,
-      icon: isDefault(l) ? "home" : "list",
+      isDefault: isDefault(l),
       accent: accentOf(l.theme.color),
       count: l.sync === "reference" ? null : (open.get(l.id) ?? 0),
     };
@@ -511,17 +560,8 @@ export function taskRows(
 
 // ---------------------------------------------------------------- detail
 
-/** Steps as To Do shows them: ordered ones latest first, then the rest by creation. */
-export function orderedSteps(steps: readonly FeedStep[]): FeedStep[] {
-  return steps
-    .map((s, i) => ({ s, i }))
-    .sort((a, b) => {
-      const x = a.s.created_at, y = b.s.created_at;
-      const byCreated = x !== null && y !== null && x !== y ? (x < y ? -1 : 1) : 0;
-      return byKeyDesc(a.s.order, b.s.order) || byCreated || a.i - b.i;
-    })
-    .map(({ s }) => s);
-}
+// Steps' shown order lives in the engine, because the overlay needs it.
+export { orderedSteps };
 
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

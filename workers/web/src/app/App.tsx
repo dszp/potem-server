@@ -9,17 +9,18 @@ import {
 } from "react";
 import type { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError } from "./api.ts";
-import { type Loader, myDayOn, watchFocus } from "./loader.ts";
+import { type Loader, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
 import { type TaskView, unsavedEditsText } from "./model.ts";
-import { type Route, currentRoute, replaceRoute, subscribeRoute } from "./route.ts";
+import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { openAttachment, saveWithAnchor } from "./download.ts";
 import { type Editing, flushWithin } from "./editing.ts";
 import { type SessionClient, watchSession } from "./session.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus } from "./views/Notice.tsx";
-import { Sidebar } from "./views/Sidebar.tsx";
+import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx";
+import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 
@@ -29,6 +30,7 @@ export interface AppDeps {
   loader: Loader;
   bff: BffFetch;
   editing: Editing;
+  appearance: Appearance;
 }
 
 export const AppContext = createContext<AppDeps | null>(null);
@@ -157,13 +159,14 @@ function useRoute(): Route {
  * list, with a back control on each.
  */
 function Ready() {
-  const { store, session, loader, bff, editing } = useApp();
+  const { store, session, loader, bff, editing, appearance } = useApp();
   const route = useRoute();
   const today = useToday(loader);
   // Pending edits are shown against the owner's today ("due today", My Day).
   useEffect(() => editing.refreshContext(), [editing, today]);
   const timeZone = loader.info()?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const myDay = myDayOn(loader.info());
+  const uploads = canUploadAttachments(loader.info()) ? editing.uploads : undefined;
   const [sidebarShown, setSidebarShown] = useState(false);
   const [signOutFailed, setSignOutFailed] = useState(false);
 
@@ -207,11 +210,25 @@ function Ready() {
         route={route}
         today={today}
         onNavigate={() => setSidebarShown(false)}
+        edits={editing.edits}
+        canArrange={canArrangeLists(loader.info())}
+        onListCreated={(sid) => {
+          navigate({ view: "list", id: sid });
+          setSidebarShown(false);
+        }}
+        onDeletingList={(sid) => {
+          // Replaced, not pushed: Back shouldn't lead to the deleted list or task.
+          const next = afterListDelete(route, sid, openTaskListId(route, store));
+          if (next !== route) replaceRoute(next);
+        }}
         footer={
           <>
-            <button type="button" className="sign-out" onClick={signOut} disabled={signingOut}>
-              {signingOut ? "Signing out…" : "Sign out"}
-            </button>
+            <div className="side-footer-row">
+              <button type="button" className="sign-out" onClick={signOut} disabled={signingOut}>
+                {signingOut ? "Signing out…" : "Sign out"}
+              </button>
+              <AppearanceSelect appearance={appearance} />
+            </div>
             {signOutFailed && <p className="small">Sign-out didn't finish. Try again.</p>}
           </>
         }
@@ -254,6 +271,8 @@ function Ready() {
             onOpenAttachment={onOpenAttachment}
             edits={editing.edits}
             myDay={myDay}
+            stepOrder={canReorderSteps(loader.info())}
+            uploads={uploads}
           />
         ) : (
           <TaskDetail
@@ -265,6 +284,8 @@ function Ready() {
             onOpenAttachment={onOpenAttachment}
             edits={editing.edits}
             myDay={myDay}
+            stepOrder={canReorderSteps(loader.info())}
+            uploads={uploads}
             onDeleted={closeTask}
           />
         ))}

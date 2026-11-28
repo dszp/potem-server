@@ -58,8 +58,10 @@ export function generateFeed(opts: FixtureOpts): FeedChange[] {
     while (s.length < target) s += words(3 + int(8)) + ". ";
     return s.slice(0, target);
   };
-  // Order strings sort lexicographically; zero-padded index keeps feed order.
-  const order = (i: number) => String(i).padStart(10, "0");
+  // Order keys as the server writes them (To Do's OrderDateTime: an instant,
+  // later nearer the top), a minute apart from 2025-01-01, so a reorder has
+  // room between neighbours. Same width throughout, so they also sort as text.
+  const order = (i: number) => `${new Date(Date.UTC(2025, 0, 1) + i * 60_000).toISOString().slice(0, 19)}.0000000Z`;
 
   const out: FeedChange[] = [];
   let seq = 0;

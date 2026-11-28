@@ -1,5 +1,6 @@
 // The session endpoint, the refresh, and the proxy to the server's sync API
-// (docs/SYNC-API.md): reads, plus the one write, POST sync/mutations.
+// (docs/SYNC-API.md): reads, plus the two writes, POST sync/mutations and
+// POST attachments (an upload, streamed).
 //
 // Only GET /bff/session and POST /bff/session/refresh (with sign-in, callback
 // and logout in auth.ts) write the session cookie with a new record. A proxied
@@ -56,7 +57,7 @@ const READ_PATHS = [
   "link-rules",
   "lists/excluded",
 ].map((p) => new RegExp(`^${p}$`));
-/** The one sync API path the web app writes to. */
+/** The mutations path: the web app's edits. Uploads go to UPLOAD_PATH. */
 const MUTATIONS_PATH = "sync/mutations";
 /**
  * The largest mutation batch passed on: the server's own limit
@@ -64,6 +65,17 @@ const MUTATIONS_PATH = "sync/mutations";
  * server would refuse is refused here before it is read in full.
  */
 const MUTATIONS_MAX_BYTES = 256 * 1024;
+/** The upload path, after /api/v1/. Its GET sibling, attachments/{id}, is a read. */
+const UPLOAD_PATH = "attachments";
+/**
+ * The largest upload passed on: the server's (PER_FILE_MAX_BYTES in
+ * packages/core/upload/graph-upload.ts, To Do's 25 MiB), so a file the server
+ * would refuse never leaves the BFF.
+ */
+const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+/** An upload's task_id and sid. Looser than the server's UUID check, which still runs. */
+const UPLOAD_SID = /^[0-9A-Za-z-]{1,64}$/;
+const UPLOAD_PARAMS = ["task_id", "sid", "name"] as const;
 
 export function jsonResponse(body: unknown, status: number, cookies: string[] = [], extra: Record<string, string> = {}): Response {
   const headers = new Headers({ "content-type": "application/json", ...extra });
@@ -93,7 +105,14 @@ async function sessionCookie(s: Sealer, session: Session, cfg: BffConfig): Promi
   return cookieHeader(SESSION_COOKIE, await s.seal(SESSION_COOKIE, session), sessionEnd(session, cfg) - cfg.now());
 }
 
-export type ApiRoute = { path: string; method: "GET" | "POST" };
+/**
+ * An allowlisted /api/v1 path, its one method, and which handler serves it.
+ * Each write names its own kind, so a new write path gets a handler of its
+ * own rather than falling through to another write's.
+ */
+export type ApiRoute =
+  | { path: string; method: "GET"; kind: "read" }
+  | { path: string; method: "POST"; kind: "mutations" | "upload" };
 
 /**
  * The /api/v1 path for the part of a /bff/api/ path after the prefix, still
@@ -105,8 +124,9 @@ export type ApiRoute = { path: string; method: "GET" | "POST" };
 export function apiRoute(raw: string): ApiRoute | null {
   if (raw.includes("%") || raw.includes("..") || raw.includes("//") || raw.includes("\\")) return null;
   if (raw.split("/").some((segment) => segment === "")) return null;
-  if (raw === MUTATIONS_PATH) return { path: `/api/v1/${raw}`, method: "POST" };
-  return READ_PATHS.some((re) => re.test(raw)) ? { path: `/api/v1/${raw}`, method: "GET" } : null;
+  if (raw === MUTATIONS_PATH) return { path: `/api/v1/${raw}`, method: "POST", kind: "mutations" };
+  if (raw === UPLOAD_PATH) return { path: `/api/v1/${raw}`, method: "POST", kind: "upload" };
+  return READ_PATHS.some((re) => re.test(raw)) ? { path: `/api/v1/${raw}`, method: "GET", kind: "read" } : null;
 }
 
 /** GET /bff/session */
@@ -229,15 +249,23 @@ export async function handleRefresh(req: Request, cfg: BffConfig): Promise<Respo
 }
 
 /**
- * GET /bff/api/<read path> → GET /api/v1/<read path>, and
- * POST /bff/api/sync/mutations → POST /api/v1/sync/mutations.
+ * GET /bff/api/<read path> → GET /api/v1/<read path>,
+ * POST /bff/api/sync/mutations → POST /api/v1/sync/mutations, and
+ * POST /bff/api/attachments?… → POST /api/v1/attachments?… (an upload).
  */
 export async function handleApi(req: Request, cfg: BffConfig): Promise<Response> {
   const url = new URL(req.url);
   const route = url.pathname.startsWith(API_PREFIX) ? apiRoute(url.pathname.slice(API_PREFIX.length)) : null;
   if (!route) return jsonResponse({ error: "not_found" }, 404);
   if (req.method !== route.method) return jsonResponse({ error: "method_not_allowed" }, 405, [], { allow: route.method });
-  return route.method === "POST" ? postMutations(req, cfg, route.path) : getRead(req, cfg, route.path + url.search);
+  switch (route.kind) {
+    case "read":
+      return getRead(req, cfg, route.path + url.search);
+    case "mutations":
+      return postMutations(req, cfg, route.path);
+    case "upload":
+      return postUpload(req, cfg, route.path, url.searchParams);
+  }
 }
 
 /**
@@ -336,10 +364,17 @@ async function postMutations(req: Request, cfg: BffConfig, target: string): Prom
   if (!body) return tooLarge();
 
   headers.set("content-type", "application/json");
-  const { res, replaced } = await callUpstream(req, cfg, target, { method: "POST", headers, body });
+  return writeResult(await callUpstream(req, cfg, target, { method: "POST", headers, body }));
+}
+
+const tooLarge = () => jsonResponse({ error: "body_too_large", max: MUTATIONS_MAX_BYTES }, 413);
+
+/**
+ * A write's answer (§5.3, §5.6): the status and the JSON body are what the
+ * page acts on. Content-Type is the only header kept, and only as JSON.
+ */
+function writeResult({ res, replaced }: Awaited<ReturnType<typeof callUpstream>>): Response {
   if (replaced) return replaced;
-  // §5.3: the status and the JSON body are what the page acts on. Content-Type
-  // is the only header kept, and only as JSON.
   const out = new Headers();
   const type = res.headers.get("content-type");
   if (type !== null) out.set("content-type", type);
@@ -347,7 +382,62 @@ async function postMutations(req: Request, cfg: BffConfig, target: string): Prom
   return new Response(res.body, { status: res.status, headers: out });
 }
 
-const tooLarge = () => jsonResponse({ error: "body_too_large", max: MUTATIONS_MAX_BYTES }, 413);
+/**
+ * The upload path (§5.6). Every check runs before the body is touched: CSRF,
+ * the three parameters, the declared length, then the session. The body is
+ * then streamed upstream, never buffered: a 25 MiB file held in memory per
+ * upload would crowd a Worker's 128 MB.
+ *
+ * Content-Length is required, so the size is known before anything is sent.
+ * The BFF doesn't count the streamed bytes against it. What bounds a body
+ * that sends more than it declared is the server: readBytes stops at the
+ * same 25 MiB (PER_FILE_MAX_BYTES) and answers 413, whatever arrives.
+ * Workers is also expected to hold an incoming body to its declared length,
+ * but that is not verified here and nothing relies on it. Counting in the
+ * BFF would mean a TransformStream, which on Workers turns a fixed-length
+ * body into a chunked one.
+ *
+ * The query is rebuilt from the three checked values, so nothing else the
+ * page put there reaches the server.
+ */
+async function postUpload(req: Request, cfg: BffConfig, target: string, params: URLSearchParams): Promise<Response> {
+  if (!csrfOk(req, cfg)) return jsonResponse({ error: "forbidden" }, 403);
+  const query = uploadQuery(params);
+  if (!query) return badRequest();
+  const length = req.headers.get("content-length");
+  if (length === null) return jsonResponse({ error: "length_required" }, 411);
+  if (!/^\d{1,16}$/.test(length)) return badRequest();
+  if (Number(length) > UPLOAD_MAX_BYTES) return jsonResponse({ error: "too_large", max: UPLOAD_MAX_BYTES }, 413);
+  const headers = await authorize(req, cfg);
+  if (headers instanceof Response) return headers;
+
+  headers.set("content-type", req.headers.get("content-type") || "application/octet-stream");
+  headers.set("content-length", length);
+  // duplex: Node's fetch (the tests, and the Node host to come) requires it
+  // for a stream body; Workers accepts it and ignores it. RequestInit in the
+  // Workers types doesn't name it, hence the cast.
+  const init = { method: "POST", headers, body: req.body, duplex: "half" } as RequestInit;
+  return writeResult(await callUpstream(req, cfg, `${target}?${query}`, init));
+}
+
+const badRequest = () => jsonResponse({ error: "bad_request" }, 400);
+
+/**
+ * The upstream query: exactly task_id, sid and name, each once, re-encoded;
+ * or null when the page's query is anything else. name counts code points,
+ * as the server does.
+ */
+function uploadQuery(params: URLSearchParams): string | null {
+  const keys = [...params.keys()];
+  if (keys.length !== UPLOAD_PARAMS.length || !UPLOAD_PARAMS.every((k) => keys.includes(k))) return null;
+  const taskId = params.get("task_id")!;
+  const sid = params.get("sid")!;
+  const name = params.get("name")!;
+  if (!UPLOAD_SID.test(taskId) || !UPLOAD_SID.test(sid)) return null;
+  const chars = [...name].length;
+  if (chars < 1 || chars > 255) return null;
+  return new URLSearchParams({ task_id: taskId, sid, name }).toString();
+}
 
 /** The stream's bytes, or null as soon as they pass `max`, cancelling the rest. */
 async function readCapped(stream: ReadableStream<Uint8Array> | null, max: number): Promise<Uint8Array<ArrayBuffer> | null> {

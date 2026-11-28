@@ -31,6 +31,8 @@ export interface Loader {
    * began before the answer may predate the server's write.
    */
   pullAfter(): Promise<void>;
+  /** Runs `fn` after each pull that succeeds: load, reload or pullAfter, whoever started it. Returns a function that stops it. */
+  onPulled(fn: () => void): () => void;
   /** What /sync/info said, once loaded. */
   info(): ServerInfo | null;
   /** Today in the server's zone, as YYYY-MM-DD. */
@@ -40,6 +42,26 @@ export interface Loader {
 /** Whether My Day can be edited: on unless /sync/info says capabilities.my_day is false. */
 export function myDayOn(info: ServerInfo | null): boolean {
   return info?.capabilities["my_day"] !== false;
+}
+
+/** Whether the server takes due-today tasks in My Day: capabilities.my_day_due_today is true (SYNC-API 5.2). */
+export function myDayDueToday(info: ServerInfo | null): boolean {
+  return info?.capabilities["my_day_due_today"] === true;
+}
+
+/** Whether lists can be moved and grouped: capabilities.list_appearance_write is true (SYNC-API 5.2). */
+export function canArrangeLists(info: ServerInfo | null): boolean {
+  return info?.capabilities["list_appearance_write"] === true;
+}
+
+/** Whether files can be uploaded: capabilities.attachment_upload is true (SYNC-API 5.6). */
+export function canUploadAttachments(info: ServerInfo | null): boolean {
+  return info?.capabilities["attachment_upload"] === true;
+}
+
+/** Whether steps can be reordered: on unless capabilities.step_order is false. */
+export function canReorderSteps(info: ServerInfo | null): boolean {
+  return info?.capabilities["step_order"] !== false;
 }
 
 /** The date `now` falls on in `timeZone`, as YYYY-MM-DD. */
@@ -86,6 +108,16 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
   let cursor: string | null = null;
   let reloading: Promise<void> | null = null;
   let warnedZone = false;
+  const pulledHooks = new Set<() => void>();
+  const pulled = () => {
+    for (const fn of [...pulledHooks]) {
+      try {
+        fn();
+      } catch (e) {
+        console.warn("onPulled listener failed", e);
+      }
+    }
+  };
 
   async function readInfo(): Promise<ServerInfo> {
     const res = await bffFetch("sync/info");
@@ -108,6 +140,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
     reloading ??= pullAll(fetchPage, store, cursor)
       .then((r) => {
         cursor = r.cursor;
+        pulled();
       })
       .finally(() => {
         reloading = null;
@@ -119,6 +152,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
     async load() {
       info = await readInfo();
       cursor = (await pullAll(fetchPage, store, null)).cursor;
+      pulled();
     },
 
     reload,
@@ -129,6 +163,11 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
       // `reloading` is cleared before `prior` settles, so this starts a new
       // pull, or joins one another caller started after `prior` ended.
       return prior.then(reload, reload);
+    },
+
+    onPulled(fn) {
+      pulledHooks.add(fn);
+      return () => void pulledHooks.delete(fn);
     },
 
     info: () => info,

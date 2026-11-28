@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { FeedChange, FeedList, FeedTask } from "../sync/feed.ts";
+import type { FeedChange, FeedList, FeedListGroup, FeedTask } from "../sync/feed.ts";
 import type { Mutation } from "../sync/mutation.ts";
 import type { Outbox } from "../sync/outbox.ts";
 import { MirrorStore } from "../sync/store.ts";
@@ -49,6 +49,10 @@ function fakeOutbox() {
   return { outbox, sent };
 }
 
+const group = (id: string, over: Partial<FeedListGroup> = {}): FeedChange => ({
+  kind: "list_group", id, seq: ++seq, deleted: false, data: { name: id, sort_key: null, ...over },
+});
+
 function setup(...extra: FeedChange[]) {
   const store = new MirrorStore();
   store.applyPage([
@@ -63,7 +67,10 @@ function setup(...extra: FeedChange[]) {
   const { outbox, sent } = fakeOutbox();
   let n = 0;
   const refusedNotes: [string, string][] = [];
-  const edits = createEdits(outbox, store, loader, () => `new-${++n}`, (sid, text) => refusedNotes.push([sid, text]));
+  const edits = createEdits(outbox, store, loader, {
+    newSid: () => `new-${++n}`,
+    onNoteRefused: (sid, text) => refusedNotes.push([sid, text]),
+  });
   return { store, sent, edits, refusedNotes };
 }
 
@@ -146,7 +153,7 @@ describe("addTask", () => {
   it("throws, sending nothing, when a smart list needs the default list and there is none", () => {
     const store = new MirrorStore();
     const { outbox, sent } = fakeOutbox();
-    const edits = createEdits(outbox, store, loader, () => "x");
+    const edits = createEdits(outbox, store, loader, { newSid: () => "x" });
     expect(() => edits.addTask("Call", smart("all"))).toThrow(/default list/);
     expect(sent).toEqual([]);
   });
@@ -240,6 +247,45 @@ describe("task edits", () => {
     ]);
   });
 
+  it("setRepeat on a task with a due date sends the recurrence from that date", () => {
+    const { edits, sent } = setup(task("t2", { due: "2026-11-25" }));
+    edits.setRepeat("t2", { every: 1, unit: "day" });
+    expect(sent).toEqual([
+      {
+        op: "task.update", sid: "t2",
+        fields: {
+          recurrence: {
+            pattern: { interval: 1, firstDayOfWeek: "sunday", type: "daily" },
+            range: { type: "noEnd", startDate: "2026-11-25" },
+          },
+        },
+      },
+    ]);
+  });
+
+  it("setRepeat on a task with no due date also sends the owner's today", () => {
+    const { edits, sent } = setup();
+    edits.setRepeat("t1", { every: 1, unit: "month" });
+    expect(sent).toEqual([
+      {
+        op: "task.update", sid: "t1",
+        fields: {
+          due: OWNER_TODAY,
+          recurrence: {
+            pattern: { interval: 1, firstDayOfWeek: "sunday", type: "absoluteMonthly", dayOfMonth: 26 },
+            range: { type: "noEnd", startDate: OWNER_TODAY },
+          },
+        },
+      },
+    ]);
+  });
+
+  it("setRepeat null sends recurrence null", () => {
+    const { edits, sent } = setup();
+    edits.setRepeat("t1", null);
+    expect(sent).toEqual([{ op: "task.update", sid: "t1", fields: { recurrence: null } }]);
+  });
+
   it("setMyDay sends myday.add or myday.remove, with no fields", () => {
     const { edits, sent } = setup();
     edits.setMyDay("t1", true);
@@ -248,6 +294,30 @@ describe("task edits", () => {
       { op: "myday.add", sid: "t1" },
       { op: "myday.remove", sid: "t1" },
     ]);
+  });
+
+  describe("setMyDay(off) and postponed_day", () => {
+    const todayLoader = { today: () => OWNER_TODAY };
+    function removal(due: string | null, status: FeedTask["status"], dueToday: boolean) {
+      const store = new MirrorStore();
+      store.applyPage([list("L1"), task("t", { due, status, completed_at: status === "completed" ? OWNER_TODAY : null })]);
+      const { outbox, sent } = fakeOutbox();
+      createEdits(outbox, store, todayLoader, { myDayDueToday: () => dueToday }).setMyDay("t", false);
+      return sent;
+    }
+    it("sends postponed_day: today for an open task due today when the server takes it", () => {
+      expect(removal(OWNER_TODAY, "notStarted", true)).toEqual([
+        { op: "myday.remove", sid: "t", fields: { postponed_day: OWNER_TODAY } },
+      ]);
+    });
+    it("sends nothing extra without the capability", () => {
+      expect(removal(OWNER_TODAY, "notStarted", false)).toEqual([{ op: "myday.remove", sid: "t" }]);
+    });
+    it("sends nothing extra for a task not due today, undated, or completed", () => {
+      expect(removal("2026-11-27", "notStarted", true)).toEqual([{ op: "myday.remove", sid: "t" }]);
+      expect(removal(null, "notStarted", true)).toEqual([{ op: "myday.remove", sid: "t" }]);
+      expect(removal(OWNER_TODAY, "completed", true)).toEqual([{ op: "myday.remove", sid: "t" }]);
+    });
   });
 
   it("move sends task.move with the list id", () => {
@@ -299,5 +369,284 @@ describe("step edits", () => {
     const { edits, sent } = setup();
     edits.removeStep("s1");
     expect(sent).toEqual([{ op: "step.delete", sid: "s1" }]);
+  });
+
+  it("removeAttachment sends attachment.delete with only the file's sid", () => {
+    const { edits, sent } = setup();
+    edits.removeAttachment("f1");
+    expect(sent).toEqual([{ op: "attachment.delete", sid: "f1" }]);
+  });
+});
+
+// Later keys sit nearer the top.
+const K3 = "2026-01-03T00:00:00.0000000Z";
+const K2 = "2026-01-02T00:00:00.0000000Z";
+const K1 = "2026-01-01T00:00:00.0000000Z";
+const step = (id: string, order: string | null) => ({
+  id, title: id, checked: false, checked_at: null, created_at: null, order,
+});
+
+// Sidebar: DEF, then A (K3), group G (K2) holding X (K3) and Y (K1), then B (K1), and a reference list R.
+function arranged(canArrange = true) {
+  const store = new MirrorStore();
+  store.applyPage([
+    list("DEF", { name: "Tasks", wellknown: "defaultList" }),
+    list("A", { name: "A", sort_key: K3 }),
+    group("G", { name: "G", sort_key: K2 }),
+    list("X", { name: "X", group_id: "G", sort_key: K3 }),
+    list("Y", { name: "Y", group_id: "G", sort_key: K1 }),
+    list("B", { name: "B", sort_key: K1 }),
+    list("R", { name: "R", sync: "reference", sort_key: K1 }),
+    task("ta", { list_id: "A", order: K3, my_day: { committed_day: "d", committed_order: K1, postponed_day: null } }),
+    task("tb", { list_id: "A", order: K2, my_day: { committed_day: "d", committed_order: K2, postponed_day: null } }),
+    task("tc", { list_id: "A", order: K1, my_day: { committed_day: "d", committed_order: K3, postponed_day: null } }),
+    task("tp", { list_id: "A", steps: [step("p1", K3), step("p2", K2), step("p3", K1)] }),
+  ]);
+  const { outbox, sent } = fakeOutbox();
+  let n = 0;
+  const edits = createEdits(outbox, store, loader, { newSid: () => `new-${++n}`, canArrangeLists: () => canArrange });
+  return { store, sent, edits };
+}
+
+describe("createList", () => {
+  it("sends list.create with the trimmed name", () => {
+    const { edits, sent } = arranged();
+    expect(edits.createList("  Home  ")).toBe("new-1");
+    expect(sent).toEqual([{ op: "list.create", sid: "new-1", fields: { name: "Home" } }]);
+  });
+  it("ignores a blank name", () => {
+    const { edits, sent } = arranged();
+    expect(edits.createList("  ")).toBeNull();
+    expect(sent).toEqual([]);
+  });
+  it("in a group adds the group, then the top of it", () => {
+    const { edits, sent } = arranged();
+    edits.createList("Home", "G");
+    expect(sent).toEqual([
+      { op: "list.create", sid: "new-1", fields: { name: "Home" } },
+      { op: "list.update", sid: "new-1", fields: { group_id: "G" } },
+      { op: "list.reorder", sid: "new-1", position: { top: true } },
+    ]);
+  });
+  it("makes only the list when lists can't be arranged", () => {
+    const { edits, sent } = arranged(false);
+    edits.createList("Home", "G");
+    expect(sent).toEqual([{ op: "list.create", sid: "new-1", fields: { name: "Home" } }]);
+  });
+});
+
+describe("renameList and deleteList", () => {
+  it("renames with the trimmed name", () => {
+    const { edits, sent } = arranged();
+    edits.renameList("A", " Alpha ");
+    expect(sent).toEqual([{ op: "list.update", sid: "A", fields: { name: "Alpha" } }]);
+  });
+  it("refuses the default list, a blank name and an unchanged name", () => {
+    const { edits, sent } = arranged();
+    edits.renameList("DEF", "Other");
+    edits.renameList("A", "  ");
+    edits.renameList("A", "A");
+    expect(sent).toEqual([]);
+  });
+  it("deletes a list, but not the default list", () => {
+    const { edits, sent } = arranged();
+    edits.deleteList("DEF");
+    edits.deleteList("A");
+    expect(sent).toEqual([{ op: "list.delete", sid: "A" }]);
+  });
+  it("work without the arrange capability", () => {
+    const { edits, sent } = arranged(false);
+    edits.renameList("A", "Alpha");
+    edits.deleteList("B");
+    expect(sent.map((m) => m.op)).toEqual(["list.update", "list.delete"]);
+  });
+});
+
+describe("groups", () => {
+  it("createGroup sends the name and the top", () => {
+    const { edits, sent } = arranged();
+    expect(edits.createGroup(" Work ")).toBe("new-1");
+    expect(sent).toEqual([{ op: "list_group.create", sid: "new-1", fields: { name: "Work" }, position: { top: true } }]);
+  });
+  it("createGroup ignores a blank name", () => {
+    const { edits, sent } = arranged();
+    expect(edits.createGroup(" ")).toBeNull();
+    expect(sent).toEqual([]);
+  });
+  it("renameGroup sends the trimmed name; blank and unchanged send nothing", () => {
+    const { edits, sent } = arranged();
+    edits.renameGroup("G", " Team ");
+    edits.renameGroup("G", " ");
+    edits.renameGroup("G", "G");
+    expect(sent).toEqual([{ op: "list_group.update", sid: "G", fields: { name: "Team" } }]);
+  });
+  it("deleteGroup sends list_group.delete", () => {
+    const { edits, sent } = arranged();
+    edits.deleteGroup("G");
+    expect(sent).toEqual([{ op: "list_group.delete", sid: "G" }]);
+  });
+  it("every group action is a no-op without the arrange capability", () => {
+    const { edits, sent } = arranged(false);
+    expect(edits.createGroup("Work")).toBeNull();
+    edits.renameGroup("G", "Team");
+    edits.deleteGroup("G");
+    edits.placeGroup("G", 0, ["A", "B"]);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("placeList", () => {
+  it("drops at the top of a container", () => {
+    const { edits, sent } = arranged();
+    edits.placeList("B", { groupId: null, index: 0, shown: ["A", "G"] });
+    expect(sent).toEqual([{ op: "list.reorder", sid: "B", position: { top: true } }]);
+  });
+  it("drops after the entry above it", () => {
+    const { edits, sent } = arranged();
+    edits.placeList("B", { groupId: null, index: 1, shown: ["A", "G"] });
+    expect(sent).toEqual([{ op: "list.reorder", sid: "B", position: { after: "A" } }]);
+  });
+  it("drops at the end after the last entry", () => {
+    const { edits, sent } = arranged();
+    edits.placeList("A", { groupId: null, index: 2, shown: ["G", "B"] });
+    expect(sent).toEqual([{ op: "list.reorder", sid: "A", position: { after: "B" } }]);
+  });
+  it("moves a list into a group: the group first, then the reorder", () => {
+    const { edits, sent } = arranged();
+    edits.placeList("B", { groupId: "G", index: 1, shown: ["X", "Y"] });
+    expect(sent).toEqual([
+      { op: "list.update", sid: "B", fields: { group_id: "G" } },
+      { op: "list.reorder", sid: "B", position: { after: "X" } },
+    ]);
+  });
+  it("moves a list out of a group: group_id null, then the reorder", () => {
+    const { edits, sent } = arranged();
+    edits.placeList("X", { groupId: null, index: 0, shown: ["A", "G", "B"] });
+    expect(sent).toEqual([
+      { op: "list.update", sid: "X", fields: { group_id: null } },
+      { op: "list.reorder", sid: "X", position: { top: true } },
+    ]);
+  });
+  it("sends the reorder after a group change even when the index matches the old one", () => {
+    const { edits, sent } = arranged();
+    edits.placeList("A", { groupId: "G", index: 0, shown: ["X", "Y"] });
+    expect(sent.map((m) => m.op)).toEqual(["list.update", "list.reorder"]);
+  });
+  it("sends nothing for a drop that leaves it in place", () => {
+    const { edits, sent } = arranged();
+    edits.placeList("A", { groupId: null, index: 0, shown: ["G", "B"] });
+    edits.placeList("X", { groupId: "G", index: 0, shown: ["Y"] });
+    edits.placeList("Y", { groupId: "G", index: 1, shown: ["X"] });
+    expect(sent).toEqual([]);
+  });
+  it("refuses the default list and a reference list", () => {
+    const { edits, sent } = arranged();
+    edits.placeList("DEF", { groupId: null, index: 1, shown: ["A", "G", "B"] });
+    edits.placeList("R", { groupId: null, index: 0, shown: ["A", "G", "B"] });
+    expect(sent).toEqual([]);
+  });
+  it("does nothing without the arrange capability", () => {
+    const { edits, sent } = arranged(false);
+    edits.placeList("B", { groupId: null, index: 0, shown: ["A", "G"] });
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("placeGroup", () => {
+  it("drops at the top and after a neighbour", () => {
+    const { edits, sent } = arranged();
+    edits.placeGroup("G", 0, ["A", "B"]);
+    edits.placeGroup("G", 2, ["A", "B"]);
+    expect(sent).toEqual([
+      { op: "list_group.reorder", sid: "G", position: { top: true } },
+      { op: "list_group.reorder", sid: "G", position: { after: "B" } },
+    ]);
+  });
+  it("sends nothing for a drop where it already is", () => {
+    const { edits, sent } = arranged();
+    edits.placeGroup("G", 1, ["A", "B"]);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("reorderTask", () => {
+  it("sends task.reorder at the top or after the task above", () => {
+    const { edits, sent } = arranged();
+    edits.reorderTask("tc", 0, ["ta", "tb"], false);
+    edits.reorderTask("tc", 1, ["ta", "tb"], false);
+    expect(sent).toEqual([
+      { op: "task.reorder", sid: "tc", position: { top: true } },
+      { op: "task.reorder", sid: "tc", position: { after: "ta" } },
+    ]);
+  });
+  it("sends nothing for a drop where it already is", () => {
+    const { edits, sent } = arranged();
+    edits.reorderTask("tc", 2, ["ta", "tb"], false);
+    edits.reorderTask("ta", 0, ["tb", "tc"], false);
+    edits.reorderTask("tb", 1, ["ta", "tc"], false);
+    expect(sent).toEqual([]);
+  });
+  it("in My Day sends myday.reorder, judged by the My Day order", () => {
+    const { edits, sent } = arranged();
+    // My Day order: tc (K3), tb (K2), ta (K1).
+    edits.reorderTask("ta", 0, ["tc", "tb"], true);
+    edits.reorderTask("ta", 2, ["tc", "tb"], true);
+    expect(sent).toEqual([{ op: "myday.reorder", sid: "ta", position: { top: true } }]);
+  });
+});
+
+describe("reorderStep", () => {
+  it("sends step.reorder at the top or after the step above", () => {
+    const { edits, sent } = arranged();
+    edits.reorderStep("p3", 0, ["p1", "p2"]);
+    edits.reorderStep("p3", 1, ["p1", "p2"]);
+    expect(sent).toEqual([
+      { op: "step.reorder", sid: "p3", position: { top: true } },
+      { op: "step.reorder", sid: "p3", position: { after: "p1" } },
+    ]);
+  });
+  it("sends nothing for a drop where it already is", () => {
+    const { edits, sent } = arranged();
+    edits.reorderStep("p3", 2, ["p1", "p2"]);
+    edits.reorderStep("p1", 0, ["p2", "p3"]);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("fallbacks", () => {
+  it("reorderTask sends when the task has no order key", () => {
+    const { edits, sent, store } = arranged();
+    store.applyPage([task("tn", { list_id: "A", order: null })]);
+    edits.reorderTask("tn", 0, ["ta", "tb", "tc"], false);
+    expect(sent).toEqual([{ op: "task.reorder", sid: "tn", position: { top: true } }]);
+  });
+  it("reorderTask sends when a neighbour's key ties with the task's", () => {
+    const { edits, sent, store } = arranged();
+    store.applyPage([task("td", { list_id: "A", order: K2 })]);
+    edits.reorderTask("td", 2, ["ta", "tb", "tc"], false);
+    expect(sent).toEqual([{ op: "task.reorder", sid: "td", position: { after: "tb" } }]);
+  });
+  it("reorderStep sends for a step that isn't in the store", () => {
+    const { edits, sent } = arranged();
+    edits.reorderStep("gone", 0, ["p1"]);
+    expect(sent).toEqual([{ op: "step.reorder", sid: "gone", position: { top: true } }]);
+  });
+  it("an index past the end drops after the last entry", () => {
+    const { edits, sent } = arranged();
+    edits.reorderTask("ta", 9, ["tb", "tc"], false);
+    edits.placeList("A", { groupId: null, index: 9, shown: ["G", "B"] });
+    edits.placeGroup("G", 9, ["A", "B"]);
+    edits.reorderStep("p1", 9, ["p2", "p3"]);
+    expect(sent).toEqual([
+      { op: "task.reorder", sid: "ta", position: { after: "tc" } },
+      { op: "list.reorder", sid: "A", position: { after: "B" } },
+      { op: "list_group.reorder", sid: "G", position: { after: "B" } },
+      { op: "step.reorder", sid: "p1", position: { after: "p3" } },
+    ]);
+  });
+  it("a negative index drops at the top", () => {
+    const { edits, sent } = arranged();
+    edits.reorderTask("tc", -1, ["ta", "tb"], false);
+    expect(sent).toEqual([{ op: "task.reorder", sid: "tc", position: { top: true } }]);
   });
 });

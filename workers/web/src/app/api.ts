@@ -1,5 +1,5 @@
 // Fetches from the BFF's proxy (/bff/api/*, workers/web/src/bff/api.ts): GETs,
-// and the one write, POST sync/mutations.
+// and the two writes, POST sync/mutations and POST attachments (an upload).
 //
 // The proxy never refreshes; near expiry it answers 401
 // session_refresh_needed. This wrapper then refreshes (shared with every other
@@ -12,23 +12,22 @@
 import type { SessionClient } from "./session.ts";
 
 /**
- * GET /bff/api/<path>, or POST with a JSON `body`; `path` is the sync API path
- * after /api/v1/, with its query. A POST carries X-Potem: 1, which the BFF
- * requires on every state-changing route; the browser adds Origin itself.
+ * GET /bff/api/<path>, or POST with a `body`, JSON unless `contentType` says
+ * otherwise; `path` is the sync API path after /api/v1/, with its query. A
+ * POST carries X-Potem: 1, which the BFF requires on every state-changing
+ * route; the browser adds Origin itself.
  */
 export type BffFetch = (
   path: string,
-  init?: { signal?: AbortSignal; method?: "POST"; body?: string },
+  init?: { signal?: AbortSignal; method?: "POST"; body?: string | Blob; contentType?: string },
 ) => Promise<Response>;
-
-const POST_HEADERS = { "x-potem": "1", "content-type": "application/json" };
 
 function requestInit(init: Parameters<BffFetch>[1]): RequestInit | undefined {
   const out: RequestInit = {};
   if (init?.signal) out.signal = init.signal;
   if (init?.method === "POST") {
     out.method = "POST";
-    out.headers = POST_HEADERS;
+    out.headers = { "x-potem": "1", "content-type": init.contentType ?? "application/json" };
     if (init.body !== undefined) out.body = init.body;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -72,8 +71,37 @@ export function createBffFetch(fetchFn: typeof fetch, session: SessionClient): B
   };
 }
 
+/**
+ * POST /bff/api/attachments (SYNC-API §5.6): the file's bytes, typed as the
+ * file is (or application/octet-stream), with the task, sid and name in the
+ * query. The browser sets Content-Length from the Blob, which the BFF
+ * requires. A retry after a session refresh resends the same Blob, which a
+ * fetch can read again. `signal` aborts it (the uploader's sign-out). Resolves with the server's answer unchanged; the
+ * uploader (uploads.ts) reads it.
+ */
+export function sendUpload(
+  bff: BffFetch,
+  req: { taskId: string; sid: string; file: Blob; name: string; signal?: AbortSignal },
+): Promise<Response> {
+  const query = new URLSearchParams({ task_id: req.taskId, sid: req.sid, name: req.name });
+  return bff(`attachments?${query}`, {
+    method: "POST",
+    body: req.file,
+    contentType: req.file.type || "application/octet-stream",
+    ...(req.signal ? { signal: req.signal } : {}),
+  });
+}
+
 /** How long any one request to the BFF may take, answer and body included. */
 export const REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * How long one upload may take. A 25 MiB file needs more than 30 s on a slow
+ * link, and an upload holds no lock, so it gets its own, longer limit: 10
+ * minutes is 25 MiB at about 350 kbit/s. An upload that times out is retried
+ * with the same sid, which the server answers without attaching twice.
+ */
+export const UPLOAD_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * `fetchFn` with every request aborted after `ms` (a TimeoutError), on top of

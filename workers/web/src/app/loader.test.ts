@@ -3,7 +3,7 @@ import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError, createBffFetch } from "./api.ts";
 import { createSessionClient } from "./session.ts";
-import { changesFetchPage, createLoader, myDayOn, todayIn, watchFocus, watchVisiblePoll } from "./loader.ts";
+import { canUploadAttachments, changesFetchPage, createLoader, myDayDueToday, myDayOn, todayIn, watchFocus, watchVisiblePoll } from "./loader.ts";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -198,6 +198,28 @@ describe("createLoader", () => {
     expect(paths).toEqual([]);
   });
 
+  it("onPulled runs after each pull that succeeds, and not after one that fails", async () => {
+    let fail = false;
+    const { fn } = stub((path) => {
+      if (path === "sync/info") return json({ server_id: "s", timezone: "America/New_York", capabilities: {} });
+      return fail ? json({ error: "x" }, 502) : json(page([], "1"));
+    });
+    const loader = createLoader(fn, new MirrorStore(), LIVE);
+    const seen: string[] = [];
+    const stop = loader.onPulled(() => seen.push("pulled"));
+    await loader.load();
+    await loader.reload();
+    await loader.pullAfter();
+    expect(seen).toEqual(["pulled", "pulled", "pulled"]);
+    fail = true;
+    await expect(loader.reload()).rejects.toThrow();
+    expect(seen).toHaveLength(3);
+    fail = false;
+    stop();
+    await loader.reload();
+    expect(seen).toHaveLength(3);
+  });
+
   it("concurrent reloads share one pull", async () => {
     const { fn, paths } = server();
     const loader = createLoader(fn, new MirrorStore(), LIVE);
@@ -205,6 +227,24 @@ describe("createLoader", () => {
     paths.length = 0;
     await Promise.all([loader.reload(), loader.reload()]);
     expect(paths).toHaveLength(1);
+  });
+});
+
+describe("canUploadAttachments", () => {
+  it("is on only when capabilities.attachment_upload is true", () => {
+    expect(canUploadAttachments({ timezone: "UTC", capabilities: { attachment_upload: true } })).toBe(true);
+    expect(canUploadAttachments({ timezone: "UTC", capabilities: { attachment_upload: "yes" } })).toBe(false);
+    expect(canUploadAttachments({ timezone: "UTC", capabilities: {} })).toBe(false);
+    expect(canUploadAttachments(null)).toBe(false);
+  });
+});
+
+describe("myDayDueToday", () => {
+  it("is on only when capabilities.my_day_due_today is true", () => {
+    expect(myDayDueToday({ timezone: "UTC", capabilities: { my_day_due_today: true } })).toBe(true);
+    expect(myDayDueToday({ timezone: "UTC", capabilities: { my_day_due_today: false } })).toBe(false);
+    expect(myDayDueToday({ timezone: "UTC", capabilities: {} })).toBe(false);
+    expect(myDayDueToday(null)).toBe(false);
   });
 });
 

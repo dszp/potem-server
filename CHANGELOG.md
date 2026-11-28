@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The web client manages lists, groups, files and repeats** (milestone 3b). The sidebar's row
+  menus (⋯ or right-click) create, rename and delete lists and groups. Drag and drop reorders
+  tasks in list views and My Day, steps, lists and groups, with a keyboard handle; arranging
+  lists and groups needs `capabilities.list_appearance_write`. Files can be uploaded (one at a
+  time, up to 25 MiB, retried with the same sid; a file added to a task still being created
+  waits until the server has the task) and deleted after a confirmation; unsent uploads count in the leave-page warning and at sign-out. A repeat editor offers the Apple
+  app's five presets and Custom. An Appearance select beside Sign out picks Light, Dark or
+  System, stored in the browser under `potem.theme` and applied before the first paint.
+  Pending reorders and list and group edits show at once, at the place the server will put
+  them. New dev dependencies, pinned: `@dnd-kit/core` 6.3.1, `@dnd-kit/sortable` 10.0.0,
+  `@dnd-kit/utilities` 3.2.2.
+
+### Security
+- **A second BFF write route, `POST /bff/api/attachments?task_id&sid&name`**, for uploads. It
+  needs `X-Potem: 1` and an `Origin` equal to `WEB_ORIGIN`, exactly those three parameters
+  (`task_id` and `sid` matching `^[0-9A-Za-z-]{1,64}$`, `name` 1–255 characters), and a
+  `Content-Length` of at most 26,214,400, checked before the body is read (411 when missing,
+  400 when malformed, 413 when over). The body is streamed, not buffered. Only
+  `Authorization`, `cf-access-token`, `Content-Type` and `Content-Length` go upstream, and the
+  answer comes back as the mutations route's does: `Set-Cookie` dropped, an upstream 401 or
+  redirect replaced. Every other non-`GET` stays 405.
+
 ## [0.20.0] – 2026-11-28
 
 ### Added
