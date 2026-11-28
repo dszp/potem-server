@@ -1,7 +1,8 @@
 import { serve } from "@hono/node-server";
 import { log } from "@potem/core/log";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { dailyBlobSweep } from "./blob-sweep";
 import { fsBlobStore } from "./fs-blobs";
 import { openDatabase } from "./sqlite-db";
 import { prepareNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
@@ -28,6 +29,7 @@ const dbPath = process.env.MSTODO_DB ?? "/data/mstodo.sqlite";
 // now so a bad path stops the start; the umask above keeps its files 0600.
 const blobDir = process.env.BLOB_DIR || join(dirname(dbPath), "blobs");
 mkdirSync(blobDir, { recursive: true, mode: 0o700 });
+chmodSync(blobDir, 0o700); // an existing directory is tightened too
 const port = Number(process.env.PORT ?? 8787);
 // Loopback by default, so a bare-metal start is not reachable from the network
 // until HOST says so. The container image sets HOST=0.0.0.0, and Compose still
@@ -80,7 +82,13 @@ try {
 const { env, core, state, push } = built;
 
 sweepKv(db);
-const scheduler = startScheduler(core, state, { maintenance: () => sweepKv(db) });
+const sweepBlobsDaily = dailyBlobSweep({ blobs: env.BLOBS, index: env.ownerIndex(), state });
+const scheduler = startScheduler(core, state, {
+  maintenance: () => {
+    sweepKv(db);
+    return sweepBlobsDaily();
+  },
+});
 const handler = createHandler(env, { publicOrigin });
 const server = serve({ fetch: handler.fetch, port, hostname });
 // Push sockets at /api/v1/sync/socket (docs/SYNC-API.md section 7.3).

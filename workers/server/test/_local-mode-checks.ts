@@ -18,7 +18,8 @@ import { memoryBlobs } from "../test-node/_memory-blobs";
 
 type Make = (key: string, vars: Record<string, string>) => Promise<{ core: IndexCore; env: AppEnv }>;
 
-// Sync ids in the form the app sends: 32 lowercase hex characters.
+// Sync ids: 32 lowercase hex characters (the form the index mints). The apps
+// send 36-character dashed UUIDs; the attachment checks use that form.
 const sid = (n: number) => n.toString(16).padStart(32, "0");
 
 function noNetwork(): { calls: string[]; restore: () => void } {
@@ -245,7 +246,8 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
     const app = { ...env, ownerIndex: () => core as unknown as IndexBackend } as AppEnv;
     const net = noNetwork();
     try {
-      const [L, T, A] = [40, 41, 42].map(sid);
+      const [L, T] = [40, 41].map(sid);
+      const A = "3f2b8c1e-9d4a-4e7b-8a61-0c5d2e9f7a13";
       await core.applyLocal({ op: "list.create", sid: L, name: "Files" });
       await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Hold files" }, order: new Date().toISOString(), now_ms: Date.now() });
       const bytes = new TextEncoder().encode("local attachment bytes \u00e9");
@@ -273,16 +275,21 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
         `up ${r.status} ${JSON.stringify(body)} down ${down.status} same ${same} attachments ${JSON.stringify(task?.attachments)} again ${again.status} clash ${clash.status} fetch ${net.calls.length}`;
 
       // A blob store that fails leaves no row behind.
-      const B = sid(43);
+      const B = "7a1c4d52-0b3e-4f68-9c21-5e8d6a0b3f47";
       const real = blobs.store.put;
       blobs.store.put = async () => { throw new Error("disk full"); };
       const failed = await up(B);
-      blobs.store.put = real;
       const failedBody = (await failed.json()) as { error?: string };
-      out["a failed blob put removes the attachment row"] =
-        (failed.status === 502 && failedBody.error === "blob_store_failed" &&
-          live<FeedTask>(core, "task", T)?.attachments.length === 1) ||
-        `status ${failed.status} ${JSON.stringify(failedBody)} attachments ${JSON.stringify(live<FeedTask>(core, "task", T)?.attachments)}`;
+      const nothingYet = live<FeedTask>(core, "task", T)?.attachments.length === 1 && !blobs.objects.has(`attachments/${B}`);
+      // The store recovers; the same sid retried must succeed.
+      blobs.store.put = real;
+      const retried = await up(B);
+      const retriedBody = (await retried.json()) as { status?: string };
+      out["a failed blob put leaves nothing, and the same sid retries"] =
+        (failed.status === 502 && failedBody.error === "blob_store_failed" && nothingYet &&
+          retried.status === 200 && retriedBody.status === "applied" &&
+          live<FeedTask>(core, "task", T)?.attachments.length === 2 && blobs.objects.has(`attachments/${B}`)) ||
+        `status ${failed.status} ${JSON.stringify(failedBody)} nothingYet ${nothingYet} retry ${retried.status} ${JSON.stringify(retriedBody)}`;
 
       // The daily sweep keeps the bytes of a row that exists (they are the only
       // copy) and deletes bytes with no row. memoryBlobs dates every object

@@ -72,7 +72,10 @@ describe("fsBlobStore", () => {
       `attachments/${id(1)}\0`,
       `Attachments/${id(1)}`,
       `attachments/${id(1).toUpperCase().replace(/[0]/g, "A")}`,
-      `attachments/${id(1)}0`,
+      `other/${id(1)}`,
+      `attachments/${"a".repeat(65)}`,
+      `attachments/`,
+      `attachments/${id(1)} `,
       "attachments",
       "",
     ];
@@ -89,6 +92,16 @@ describe("fsBlobStore", () => {
     expect(await s.get(`attachments/${id(1)}`)).not.toBeNull();
     // Nothing was created outside dir.
     expect(readdirSync(join(dir, ".."))).toEqual(["blobs"]);
+  });
+
+  it("stores a dashed UUID sid, the form the apps send", async () => {
+    const s = fsBlobStore(dir);
+    const uuid = "3f2b8c1e-9d4a-4e7b-8a61-0c5d2e9f7a13";
+    await s.put(`attachments/${uuid}`, new TextEncoder().encode("app bytes"), { httpMetadata: { contentType: "text/plain" } });
+    expect(await text(await s.get(`attachments/${uuid}`))).toBe("app bytes");
+    expect((await s.list({ prefix: "attachments/" })).objects.map((o) => o.key)).toEqual([`attachments/${uuid}`]);
+    await s.delete(`attachments/${uuid}`);
+    expect(await s.get(`attachments/${uuid}`)).toBeNull();
   });
 
   it("httpMetadata survives a reopen", async () => {

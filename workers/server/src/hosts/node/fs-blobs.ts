@@ -9,13 +9,15 @@ import type { BlobStore } from "@potem/core/ports";
 // and a key's httpMetadata sits in a <name>.json sidecar beside it.
 //
 // Keys are built from sids and content hashes by server code, but every key is
-// checked as if it came from a request: exactly "<prefix>/<32 hex>", so a key
-// can't carry a "..", a separator or a NUL, and no path leaves `dir`. Files are
+// checked as if it came from a request: exactly "<attachments|theme-images>/<id>"
+// with an id of 1 to 64 of [0-9a-z-] (a 32-hex index sid or a theme image hash,
+// or the 36-character dashed UUID the apps send), so a key can't carry a dot, a
+// separator or a NUL, and no path leaves `dir`. Files are
 // 0600 and directories 0700 whatever the process umask; a put writes a
 // temporary file and renames it into place, so a reader never sees half a file.
-const KEY = /^([a-z-]+)\/([0-9a-f]{32})$/;
-const PREFIX = /^[a-z-]+\/$/;
-const ID = /^[0-9a-f]{32}$/;
+const KEY = /^(attachments|theme-images)\/([0-9a-z-]{1,64})$/;
+const PREFIX = /^(attachments|theme-images)\/$/;
+const ID = /^[0-9a-z-]{1,64}$/;
 const DEFAULT_LIMIT = 1000;
 
 function parseKey(key: string): { folder: string; id: string } {

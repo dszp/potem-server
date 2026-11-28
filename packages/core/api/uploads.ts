@@ -79,9 +79,19 @@ export async function uploadAttachment(req: Request, env: AppEnv, props: Partial
   }
 
   if (local) {
-    // No Graph attachFile: the row is keyed by the app's sid, then the bytes
-    // are stored. A failed store removes the row (addAttachment).
-    const added = await addAttachment({ env, index }, { task_id: task.graph_id, sid, name, bytes, content_type: contentType });
+    // No Graph attachFile: the bytes are stored, then the row is keyed by the
+    // app's sid. The sid check, the put and the row share the write lease, so
+    // another writer can't take the sid between them.
+    let added;
+    try {
+      added = await new WriteLease(index).hold(() =>
+        addAttachment({ env, index }, { task_id: task.graph_id!, sid, name, bytes, content_type: contentType }),
+      );
+    } catch (e) {
+      await index.mutationAbandon(mutationId);
+      if (e instanceof WriteBusyError) return json({ error: "write_busy", retry: true }, 503);
+      throw e;
+    }
     if (!added.ok) {
       if (added.reason === "sid_in_use") {
         await index.mutationFinish(mutationId, { status: "rejected", error: "sid_in_use" }, []);

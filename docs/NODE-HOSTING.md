@@ -62,7 +62,7 @@ These variables are optional:
 | --- | --- | --- |
 | `TIMEZONE` | `UTC` | The IANA time zone for dates given without a zone, such as `America/New_York`. |
 | `MSTODO_DB` | `/data/mstodo.sqlite` | Path of the SQLite database file. |
-| `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In local mode these files are the only copy of an attachment, so back it up with the database. |
+| `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In local mode these files are the only copy of an attachment, so back it up with the database. Graph mode now caches attachments here too. The directory is tightened to `0700` at startup. A daily sweep removes files no attachment or theme image refers to. |
 | `PORT` | `8787` | The HTTP port the server listens on. |
 | `HOST` | `127.0.0.1` | The address the server binds. The container image sets `0.0.0.0` so the published port reaches it; Compose still publishes the port on `127.0.0.1` only. |
 
