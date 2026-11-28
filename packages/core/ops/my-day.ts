@@ -70,20 +70,26 @@ export function addToMyDay(
 
 // Clears CommittedDay. The list's manual order (OrderDateTime) is independent
 // of My Day and stays; PostponedDay is mirrored from the echo (the app sets it
-// to today on removal).
+// to today on removal). With `postponed_day`, PostponedDay is set to it too:
+// what To Do does to take a task that is only due today out of My Day, since
+// clearing CommittedDay alone leaves it in the "due today" clause.
 export function removeFromMyDay(
   ctx: OpsContext,
-  input: { list_id: string; task_id: string },
+  input: { list_id: string; task_id: string; postponed_day?: string },
 ): Promise<ToolResult<{ list_id: string; task_id: string; task: SubstrateTask }>> {
-  const { list_id, task_id } = input;
+  const { list_id, task_id, postponed_day } = input;
   return ctx.writes.run(async () => {
     const sub = await ctx.substrate();
-    const task = await sub.patchTask(list_id, task_id, { CommittedDay: null });
+    const task = await sub.patchTask(
+      list_id,
+      task_id,
+      postponed_day === undefined ? { CommittedDay: null } : { CommittedDay: null, PostponedDay: postponed_day },
+    );
     await bestEffort("index_update_my_day_failed", { task_id }, () =>
       ctx.index.updateMyDayFields(task_id, {
         committed_day: null,
         committed_order: null,
-        postponed_day: task.PostponedDay ? task.PostponedDay.slice(0, 10) : null,
+        postponed_day: task.PostponedDay ? task.PostponedDay.slice(0, 10) : (postponed_day ?? null),
       }),
     );
     return ok({ list_id, task_id, task });

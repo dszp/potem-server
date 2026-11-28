@@ -2447,6 +2447,7 @@ export class IndexCore implements TokenProvider {
     account: { email: string };
     capabilities: {
       my_day: boolean;
+      my_day_due_today: boolean;
       step_order: boolean;
       sub_resources: boolean;
       list_appearance: boolean;
@@ -2472,6 +2473,10 @@ export class IndexCore implements TokenProvider {
       account: { email: this.#env.OWNER_EMAIL ?? "" },
       capabilities: {
         my_day: myDay,
+        // myday.reorder takes open tasks due today that aren't in My Day, and
+        // myday.remove takes postponed_day (section 5.2). A flag of its own so
+        // an app sends postponed_day only to a server that accepts the field.
+        my_day_due_today: myDay,
         // Step order is read from Substrate by the sub-resource scan.
         step_order: myDay && checklistCacheEnabled(this.#env),
         // The feed carries every task's steps, links and attachments only when

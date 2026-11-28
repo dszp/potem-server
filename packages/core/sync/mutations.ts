@@ -87,7 +87,8 @@ export const ALLOWED_FIELDS: Record<MutationOp, readonly string[]> = {
   "task.move": ["list_id"],
   "task.reorder": [],
   "myday.add": [],
-  "myday.remove": [],
+  // PostponedDay to set with the removal (section 5.2), a bare date.
+  "myday.remove": ["postponed_day"],
   "myday.reorder": [],
   "step.create": ["task_id", "title", "checked"],
   "step.delete": [],
@@ -403,7 +404,11 @@ async function applyOne(
   // Each field the app set now holds its edit, so its clock is the edit's
   // time, even below the stamp the write-through gave it. Graph moves status
   // and completion together, so setting either sets both.
-  const stamped = new Set(Object.keys(fields).filter((field) => !(isCreate(m.op) && PARENT_REFS.has(field))));
+  // My Day fields aren't merged per field (myday.* aren't updates), so
+  // myday.remove's postponed_day gets no clock.
+  const stamped = new Set(
+    Object.keys(fields).filter((field) => !(isCreate(m.op) && PARENT_REFS.has(field)) && !m.op.startsWith("myday.")),
+  );
   if (kind === "task" && (stamped.has("status") || stamped.has("completed_at"))) {
     stamped.add("status");
     stamped.add("completed_at");

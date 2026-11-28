@@ -888,8 +888,8 @@ Content-Type: application/json
 | `task.move` | `list_id`, optional `position` | Substrate re-parent, with `move_task`'s fallback |
 | `task.reorder` | `position` | Substrate `OrderDateTime`, via `reorder.ts` |
 | `myday.add` | optional `position` | Substrate `CommittedDay`, then `CommittedOrder` when `position` isn't `top` |
-| `myday.remove` | — | Substrate `CommittedDay` |
-| `myday.reorder` | `position` | Substrate `CommittedOrder`, via `my-day-order.ts`. The task and the `position` neighbour must be in today's My Day: committed to today, or open and due today (the "show tasks due today" clause in section 4.10's `my_day` row), and not postponed to today. A due-today task gets only `committed_order` and keeps `committed_day: null`. Otherwise the mutation is rejected with `task_not_on_my_day` or `reference_not_on_my_day` |
+| `myday.remove` | optional `postponed_day` (`YYYY-MM-DD`) | Substrate `CommittedDay` cleared. With `postponed_day`, `PostponedDay` set to it too, which is how To Do takes a task that is only due today out of My Day. Needs `capabilities.my_day_due_today`; an older server rejects the field. It gets no field clock |
+| `myday.reorder` | `position` | Substrate `CommittedOrder`, via `my-day-order.ts`. The task and the `position` neighbour must be in today's My Day: committed to today, or open and due today (the "show tasks due today" clause in section 4.10's `my_day` row), and not postponed to today. Needs `capabilities.my_day_due_today`. A due-today task gets only `committed_order` and keeps `committed_day: null`. Otherwise the mutation is rejected with `task_not_on_my_day` or `reference_not_on_my_day` |
 | `step.create` | `task_id`, `title`, `checked` | Graph `POST checklistItems` |
 | `step.update` | any subset of: `title`, `checked` | Graph `PATCH` with only those fields |
 | `step.delete` | — | Graph `DELETE` |
@@ -1659,7 +1659,8 @@ to build now:
     "cursor": "k3v9.18452",
     "account": { "name": "David (work)", "email_hint": "d…@…" },
     "version": "0.18.0",
-    "capabilities": { "my_day": true, "step_order": true, "sub_resources": true,
+    "capabilities": { "my_day": true, "my_day_due_today": true,
+                      "step_order": true, "sub_resources": true,
                       "list_appearance": true, "list_appearance_write": true,
                       "attachment_download": true, "attachment_upload": true,
                       "attachment_cache": true, "theme_images": true,
@@ -1679,7 +1680,8 @@ to build now:
   "today" (section 4.10). The anonymous `/sync/info` probe carries neither.
   `capabilities` tells the app what this server supports: a deployment without the
   Exchange Online scope has no My Day, no step order and no list appearance
-  (`list_appearance`: sidebar groups, order and theme in the feed, section 10.4;
+  (`my_day_due_today`: `myday.reorder` takes open tasks due today and `myday.remove`
+  takes `postponed_day`, section 5.2; `list_appearance`: sidebar groups, order and theme in the feed, section 10.4;
   `list_appearance_write`: changing them, section 5.2), and a deployment whose
   Microsoft account can't receive Graph change notifications has slower push. The
   app hides or degrades features per account instead of assuming every server is the

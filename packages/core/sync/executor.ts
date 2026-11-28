@@ -358,7 +358,9 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
     case "myday.remove": {
       const list_id = await listOfTask(ctx, graphId);
       if (!list_id) return rejected("unknown_task");
-      const r = await removeFromMyDay(ctx, { list_id, task_id: graphId });
+      const pd = fields.postponed_day;
+      if (pd !== undefined && !(typeof pd === "string" && BARE_DATE.test(pd))) invalid("postponed_day");
+      const r = await removeFromMyDay(ctx, { list_id, task_id: graphId, ...(pd !== undefined ? { postponed_day: pd as string } : {}) });
       return r.ok ? applied(graphId) : rejected(r.reason);
     }
     case "myday.reorder": {
