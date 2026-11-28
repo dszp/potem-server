@@ -11,6 +11,10 @@ import type { AppEnv, IndexBackend } from "@potem/core/ports";
 import { syncExecutor } from "@potem/core/sync/executor";
 import { applyBatch, type MutationResult } from "@potem/core/sync/mutations";
 import { storeOf } from "./_mutation-checks";
+import { sweepBlobs } from "@potem/core/blobs";
+import { attachmentBySid } from "@potem/core/api/attachments";
+import { uploadAttachment } from "@potem/core/api/uploads";
+import { memoryBlobs } from "../test-node/_memory-blobs";
 
 type Make = (key: string, vars: Record<string, string>) => Promise<{ core: IndexCore; env: AppEnv }>;
 
@@ -233,13 +237,114 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
     }
   }
 
+  // ---- attachments in the blob store ------------------------------------------
+  {
+    const { core, env } = await make("attachments", { SYNC_SOURCE: "local" });
+    const blobs = memoryBlobs();
+    env.BLOBS = blobs.store;
+    const app = { ...env, ownerIndex: () => core as unknown as IndexBackend } as AppEnv;
+    const net = noNetwork();
+    try {
+      const [L, T, A] = [40, 41, 42].map(sid);
+      await core.applyLocal({ op: "list.create", sid: L, name: "Files" });
+      await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Hold files" }, order: new Date().toISOString(), now_ms: Date.now() });
+      const bytes = new TextEncoder().encode("local attachment bytes \u00e9");
+      const up = (s: string, body: Uint8Array = bytes, task = T) =>
+        uploadAttachment(
+          new Request(`https://example.com/api/v1/attachments?task_id=${task}&sid=${s}&name=notes.txt`, {
+            method: "POST", body, headers: { "content-type": "text/plain", "content-length": String(body.byteLength) },
+          }),
+          app, undefined,
+        );
+      const r = await up(A);
+      const body = (await r.json()) as { status?: string; sid?: string };
+      const down = await attachmentBySid(A, app);
+      const got = new Uint8Array(await down.arrayBuffer());
+      const task = live<FeedTask>(core, "task", T);
+      const same = got.byteLength === bytes.byteLength && got.every((b, i) => b === bytes[i]);
+      const again = await up(A);
+      const clash = await up(A, bytes, sid(99));
+      out["upload then download returns the same bytes"] =
+        (r.status === 200 && body.status === "applied" && down.status === 200 && same &&
+          down.headers.get("content-type") === "text/plain" &&
+          task?.attachments.length === 1 && task.attachments[0].id === A &&
+          blobs.objects.has(`attachments/${A}`) && again.status === 200 && clash.status === 404 &&
+          net.calls.length === 0) ||
+        `up ${r.status} ${JSON.stringify(body)} down ${down.status} same ${same} attachments ${JSON.stringify(task?.attachments)} again ${again.status} clash ${clash.status} fetch ${net.calls.length}`;
+
+      // A blob store that fails leaves no row behind.
+      const B = sid(43);
+      const real = blobs.store.put;
+      blobs.store.put = async () => { throw new Error("disk full"); };
+      const failed = await up(B);
+      blobs.store.put = real;
+      const failedBody = (await failed.json()) as { error?: string };
+      out["a failed blob put removes the attachment row"] =
+        (failed.status === 502 && failedBody.error === "blob_store_failed" &&
+          live<FeedTask>(core, "task", T)?.attachments.length === 1) ||
+        `status ${failed.status} ${JSON.stringify(failedBody)} attachments ${JSON.stringify(live<FeedTask>(core, "task", T)?.attachments)}`;
+
+      // The daily sweep keeps the bytes of a row that exists (they are the only
+      // copy) and deletes bytes with no row. memoryBlobs dates every object
+      // 1970, so both are past the sweep's grace period.
+      const orphan = `attachments/${sid(77)}`;
+      await blobs.store.put(orphan, new Uint8Array([9]));
+      const swept = await sweepBlobs(blobs.store, core as unknown as IndexBackend);
+      out["the blob sweep keeps a local attachment's bytes"] =
+        (swept === 1 && blobs.objects.has(`attachments/${A}`) && !blobs.objects.has(orphan)) ||
+        `swept ${swept} kept ${blobs.objects.has(`attachments/${A}`)} orphan kept ${blobs.objects.has(orphan)}`;
+
+      // A row whose bytes are gone answers 404 attachment_bytes_missing.
+      blobs.objects.delete(`attachments/${A}`);
+      const missing = await attachmentBySid(A, app);
+      const missingBody = (await missing.json()) as { error?: string };
+      out["a missing blob answers attachment_bytes_missing"] =
+        (missing.status === 404 && missingBody.error === "attachment_bytes_missing") || `${missing.status} ${JSON.stringify(missingBody)}`;
+    } finally {
+      net.restore();
+    }
+  }
+
+  {
+    const { core, env } = await make("no-blobs", { SYNC_SOURCE: "local" });
+    env.BLOBS = undefined;
+    const app = { ...env, ownerIndex: () => core as unknown as IndexBackend } as AppEnv;
+    const net = noNetwork();
+    try {
+      const [L, T, A] = [50, 51, 52].map(sid);
+      await core.applyLocal({ op: "list.create", sid: L, name: "Files" });
+      await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "No store" }, order: new Date().toISOString(), now_ms: Date.now() });
+      await core.applyLocal({ op: "attachment.create", sid: A, task: T, name: "n.txt", size: 1, content_type: "text/plain" });
+      const bytes = new Uint8Array([1, 2, 3]);
+      const up = await uploadAttachment(
+        new Request(`https://example.com/api/v1/attachments?task_id=${T}&sid=${sid(53)}&name=a.txt`, {
+          method: "POST", body: bytes, headers: { "content-type": "text/plain", "content-length": "3" },
+        }),
+        app, undefined,
+      );
+      const upBody = (await up.json()) as { error?: string };
+      const down = await attachmentBySid(A, app);
+      const downBody = (await down.json()) as { error?: string };
+      const c = (await core.syncInfo()).capabilities;
+      out["without BLOBS attachments are unavailable"] =
+        (up.status === 501 && upBody.error === "attachments_unavailable" &&
+          down.status === 501 && downBody.error === "attachments_unavailable" &&
+          !c.attachment_upload && !c.attachment_download && !c.attachment_cache && !c.theme_images &&
+          live<FeedTask>(core, "task", T)?.attachments.length === 1 && net.calls.length === 0) ||
+        `up ${up.status} ${JSON.stringify(upBody)} down ${down.status} ${JSON.stringify(downBody)} caps ${JSON.stringify(c)}`;
+    } finally {
+      net.restore();
+    }
+  }
+
   // ---- capabilities -----------------------------------------------------------
   {
     const { core } = await make("capabilities", { SYNC_SOURCE: "local" });
     const c = (await core.syncInfo()).capabilities;
     out["capabilities in local mode"] =
       (c.source === "local" && c.my_day && c.my_day_due_today && c.step_order && c.sub_resources &&
-        c.list_appearance && c.list_appearance_write) || JSON.stringify(c);
+        c.list_appearance && c.list_appearance_write &&
+        c.attachment_upload && c.attachment_download && c.attachment_cache && c.theme_images) || JSON.stringify(c);
   }
 
   return out;

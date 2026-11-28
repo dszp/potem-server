@@ -19,6 +19,7 @@ import {
   sha256Hex,
 } from "../upload/graph-upload";
 import { sanitizeName } from "../upload/handler";
+import { addAttachment } from "../ops/local/attachments";
 import { resolveContentType, sniffMime } from "../upload/sniff";
 import { graphFailure } from "./attachments";
 import { readBytes, TOO_LARGE } from "./mutations";
@@ -39,12 +40,16 @@ export async function uploadAttachment(req: Request, env: AppEnv, props: Partial
   if (!rawName.trim()) return bad("name");
   const name = sanitizeName(rawName);
 
+  const index = ownerIndex(env);
+  // Local mode: the blob store holds the only copy of the file.
+  const local = (await index.syncSource()).stored === "local";
+  if (local && !env.BLOBS) return json({ error: "attachments_unavailable" }, 501);
+
   const bytes = await readBytes(req, PER_FILE_MAX_BYTES);
   if (bytes === TOO_LARGE) return json({ error: "too_large", max: PER_FILE_MAX_BYTES }, 413);
   if (bytes === null || bytes.byteLength === 0) return bad("body");
   const contentType = resolveContentType(name, bytes, req.headers.get("content-type"));
 
-  const index = ownerIndex(env);
   const resolved = await index.resolveSids([
     { kind: "task", sid: taskSid },
     { kind: "attachment", sid },
@@ -71,6 +76,24 @@ export async function uploadAttachment(req: Request, env: AppEnv, props: Partial
   if (self?.graph_id) {
     await index.mutationAbandon(mutationId);
     return json({ error: "sid_in_use" }, 409);
+  }
+
+  if (local) {
+    // No Graph attachFile: the row is keyed by the app's sid, then the bytes
+    // are stored. A failed store removes the row (addAttachment).
+    const added = await addAttachment({ env, index }, { task_id: task.graph_id, sid, name, bytes, content_type: contentType });
+    if (!added.ok) {
+      if (added.reason === "sid_in_use") {
+        await index.mutationFinish(mutationId, { status: "rejected", error: "sid_in_use" }, []);
+        return json({ error: "sid_in_use" }, 409);
+      }
+      await index.mutationAbandon(mutationId);
+      if (added.reason === "task_not_found") return json({ error: "unknown_task" }, 404);
+      if (added.reason === "blob_store_failed") return json({ error: "blob_store_failed", retry: true }, 502);
+      return json({ error: added.reason }, 500);
+    }
+    await index.mutationFinish(mutationId, { status: "applied", sid }, []);
+    return json({ status: "applied", sid, cursor: await index.syncCursor() });
   }
 
   const graph = new GraphClient({

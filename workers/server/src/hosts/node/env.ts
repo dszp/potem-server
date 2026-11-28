@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { AppEnv, IndexBackend } from "@potem/core/ports";
+import type { AppEnv, BlobStore, IndexBackend } from "@potem/core/ports";
 import { IndexCore, announcing } from "@potem/core/index/index-core";
 import { SocketHub } from "./ws-push";
 import { sqlDb, transactor } from "./sqlite-db";
@@ -75,8 +75,10 @@ export function parsePublicOrigin(raw: string | undefined, key = "SERVICE_BASE_U
 }
 
 // vars: process.env on a real start. Throws MissingConfigError (names only,
-// never values) when a required secret is absent or empty.
-export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | undefined>) {
+// never values) when a required secret is absent or empty. blobs: the blob
+// store (main.ts passes the filesystem one); without it attachment bytes and
+// theme images have nowhere to live.
+export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | undefined>, blobs?: BlobStore) {
   const missing = REQUIRED_VARS.filter((k) => !vars[k]);
   if (missing.length) throw new MissingConfigError(missing);
   const state = stateStore(db);
@@ -91,6 +93,7 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
     OWNER_EMAIL: vars.OWNER_EMAIL!,
     TODO_CACHE: sqliteKv(db, "TODO_CACHE"),
     OAUTH_KV: sqliteKv(db, "OAUTH_KV"),
+    ...(blobs ? { BLOBS: blobs } : {}),
     ownerIndex: () => backend,
   };
   // Push sockets (docs/SYNC-API.md section 7.3). The core is wrapped so every
@@ -106,8 +109,8 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
 // can write tokens or rows: a sign-in that lands first would make an empty
 // SYNC_SOURCE=local index look populated and store "graph". The Durable Object
 // constructor does the same inside blockConcurrencyWhile.
-export async function prepareNodeEnv(db: DatabaseSync, vars: Record<string, string | undefined>) {
-  const built = buildNodeEnv(db, vars);
+export async function prepareNodeEnv(db: DatabaseSync, vars: Record<string, string | undefined>, blobs?: BlobStore) {
+  const built = buildNodeEnv(db, vars, blobs);
   await built.core.syncSource();
   return built;
 }

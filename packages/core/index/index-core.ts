@@ -2607,8 +2607,10 @@ export class IndexCore implements TokenProvider {
         // that rejects them.
         list_appearance_write: appearance,
         // GET /api/v1/attachments/{sid} streams an attachment's bytes.
-        attachment_download: true,
-        attachment_upload: true,
+        // In local mode the blob store holds the only copy of every file, so
+        // without one there is nothing to upload to or download from.
+        attachment_download: !local || !!this.#env.BLOBS,
+        attachment_upload: !local || !!this.#env.BLOBS,
         // The blob store (section 4.9) is a binding every host entry point
         // shares, so the index sees the same one the routes use.
         attachment_cache: !!this.#env.BLOBS,

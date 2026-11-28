@@ -57,6 +57,7 @@ import type { SubstrateTask } from "../graph/substrate-client";
 import { listAttachments } from "../graph/todo-resources";
 import { base64FromBytes, bytesFromBase64 } from "../upload/graph-upload";
 import { readAttachment } from "../attachment-cache";
+import { removeAttachment as removeLocalAttachment } from "../ops/local/attachments";
 import { checklistCacheEnabled } from "../checklist/gate";
 import { getGraphInnerErrorCode, opsContext, type OpsContext } from "../ops/context";
 import { err, ok, type ToolErr, type ToolResult } from "../ops/result";
@@ -94,6 +95,28 @@ const MY_DAY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // Another write held the write lease past the wait (packages/core/ops/write-lease.ts).
 function writeBusyResponse(): McpResponse {
   return errResponse("write_busy", { hint: "Another change to To Do is in progress. Retry in a few seconds." });
+}
+
+// get_attachment's answer. For an image, a native MCP `image` content block so
+// the client renders it inline, with contentBytes stripped from the JSON
+// metadata block so the base64 doesn't ship through context twice.
+function attachmentResponse(list_id: string, task_id: string, attachment: z.infer<typeof AttachmentSchema>): McpResponse {
+  const isImage =
+    attachment["@odata.type"] === "#microsoft.graph.taskFileAttachment" &&
+    typeof attachment.contentType === "string" &&
+    attachment.contentType.toLowerCase().startsWith("image/") &&
+    typeof attachment.contentBytes === "string" &&
+    attachment.contentBytes.length > 0;
+  if (isImage) {
+    const { contentBytes, ...metadata } = attachment as typeof attachment & { contentBytes?: string };
+    return {
+      content: [
+        { type: "text", text: JSON.stringify({ ok: true, list_id, task_id, attachment: metadata }) },
+        { type: "image", data: contentBytes as string, mimeType: attachment.contentType as string },
+      ],
+    };
+  }
+  return { content: [{ type: "text", text: JSON.stringify({ ok: true, list_id, task_id, attachment }) }] };
 }
 
 function reauthResponse(): McpResponse {
@@ -1598,6 +1621,23 @@ class ToDoTools implements TokenProvider {
               hint: "Task not found in the index; pass `list` explicitly.",
             });
           }
+          if (await this.#localAttachments()) {
+            if (!this.ctx.env.BLOBS) return errResponse("attachments_unavailable");
+            // Local mode: the blob store holds the only copy.
+            const index = this.#index();
+            const ref = await index.attachmentBlobRef(attachment_id);
+            if (!ref || ref.task_id !== task_id) return errResponse("attachment_not_found", { list_id, task_id, attachment_id });
+            const read = await readAttachment(this.ctx.env, index, { list_id, task_id, attachment_id }, null);
+            if (!read) return errResponse("attachment_bytes_missing", { list_id, task_id, attachment_id });
+            return attachmentResponse(list_id, task_id, {
+              "@odata.type": "#microsoft.graph.taskFileAttachment",
+              id: attachment_id,
+              name: ref.name ?? undefined,
+              contentType: ref.content_type ?? null,
+              size: read.bytes.byteLength,
+              contentBytes: base64FromBytes(read.bytes),
+            } as z.infer<typeof AttachmentSchema>);
+          }
           const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}/attachments/${encodeURIComponent(attachment_id)}`;
           try {
             // The blob store's copy when there is one (built into Graph's
@@ -1624,42 +1664,7 @@ class ToDoTools implements TokenProvider {
                 contentBytes: base64FromBytes(read!.bytes),
               } as z.infer<typeof AttachmentSchema>;
             }
-            // For an image, return a native MCP `image` content block so the
-            // client renders it inline — no base64-decode round-trip. The bytes
-            // are carried in the image block, so strip contentBytes from the JSON
-            // metadata block to avoid shipping the base64 through context twice.
-            const isImage =
-              attachment["@odata.type"] === "#microsoft.graph.taskFileAttachment" &&
-              typeof attachment.contentType === "string" &&
-              attachment.contentType.toLowerCase().startsWith("image/") &&
-              typeof attachment.contentBytes === "string" &&
-              attachment.contentBytes.length > 0;
-            if (isImage) {
-              const { contentBytes, ...metadata } = attachment as typeof attachment & {
-                contentBytes?: string;
-              };
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: JSON.stringify({ ok: true, list_id, task_id, attachment: metadata }),
-                  },
-                  {
-                    type: "image",
-                    data: contentBytes as string,
-                    mimeType: attachment.contentType as string,
-                  },
-                ],
-              };
-            }
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({ ok: true, list_id, task_id, attachment }),
-                },
-              ],
-            };
+            return attachmentResponse(list_id, task_id, attachment);
           } catch (e) {
             if (e instanceof GraphError) {
               const innerCode = getGraphInnerErrorCode(e.detail);
@@ -1735,6 +1740,9 @@ class ToDoTools implements TokenProvider {
             });
           }
 
+          const local = await this.#localAttachments();
+          if (local && !this.ctx.env.BLOBS) return errResponse("attachments_unavailable");
+
           const scope: UploadCapabilityScope = { list_id, task_id };
           if (content_type) scope.content_type = content_type;
           if (filename) {
@@ -1755,7 +1763,10 @@ class ToDoTools implements TokenProvider {
           // this list (an explicit `list`, or a task too new to be mirrored) is
           // checked live, so the person isn't sent to a page whose upload fails
           // after they've picked files.
-          if (meta?.list_id !== list_id) {
+          if (meta?.list_id !== list_id && local) {
+            // Local mode: the index is the only record of the task.
+            return errResponse("task_not_found", { list_id, task_id });
+          } else if (meta?.list_id !== list_id) {
             // No $select: Graph answers `$select` on a To Do task with 400
             // RequestBroker--ParseUri (observed 2026-11-25), even for a real id.
             const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}`;
@@ -1852,10 +1863,27 @@ class ToDoTools implements TokenProvider {
             });
           }
 
+          // Local mode: the metadata is the index's, and the bytes are in the
+          // blob store.
+          const localRef = (await this.#localAttachments())
+            ? (this.ctx.env.BLOBS ? await this.#index().attachmentBlobRef(attachment_id) : "unavailable")
+            : undefined;
+          if (localRef === "unavailable") return errResponse("attachments_unavailable");
+          if (localRef !== undefined && (!localRef || localRef.task_id !== task_id)) {
+            return errResponse("attachment_not_found", { list_id, task_id, attachment_id });
+          }
           // Read metadata from the attachments COLLECTION (omits contentBytes), so
           // minting never pulls the whole file into Worker memory — the bytes are
           // fetched lazily at /download time.
-          const attachments = await listAttachments(graph, list_id, task_id);
+          const attachments = localRef
+            ? [{
+                "@odata.type": "#microsoft.graph.taskFileAttachment",
+                id: attachment_id,
+                name: localRef.name ?? undefined,
+                contentType: localRef.content_type ?? null,
+                size: localRef.size ?? undefined,
+              }]
+            : await listAttachments(graph, list_id, task_id);
           const att = attachments.find((a) => a.id === attachment_id);
           if (!att) {
             return errResponse("attachment_not_found", { list_id, task_id, attachment_id });
@@ -1922,6 +1950,15 @@ class ToDoTools implements TokenProvider {
               task_id,
               hint: "Task not found in the index; pass `list` explicitly.",
             });
+          }
+          if (await this.#localAttachments()) {
+            if (!this.ctx.env.BLOBS) return errResponse("attachments_unavailable");
+            const index = this.#index();
+            const ref = await index.attachmentBlobRef(attachment_id);
+            if (!ref || ref.task_id !== task_id) return errResponse("attachment_not_found", { list_id, task_id, attachment_id });
+            const r = await removeLocalAttachment({ env: this.ctx.env, index }, attachment_id);
+            if (!r.ok) return errResponse(r.reason, { list_id, task_id, attachment_id });
+            return { content: [{ type: "text", text: JSON.stringify({ ok: true, list_id, task_id, attachment_id }) }] };
           }
           const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}/attachments/${encodeURIComponent(attachment_id)}`;
           try {
@@ -3673,6 +3710,12 @@ class ToDoTools implements TokenProvider {
       log.warn("lists_config_index_read_failed", { error: String(e) });
       return loadListsConfig(this.ctx.env);
     }
+  }
+
+  // Local mode keeps attachments in the blob store alone; the four attachment
+  // tools that would reach Graph answer from the index and the store instead.
+  async #localAttachments(): Promise<boolean> {
+    return (await this.#index().syncSource()).stored === "local";
   }
 
   // Singleton TodoIndex DO stub — the cross-list index + sole token refresher.

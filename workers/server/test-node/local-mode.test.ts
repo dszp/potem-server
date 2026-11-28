@@ -11,6 +11,8 @@ import type { AppEnv } from "@potem/core/ports";
 import { SCOPES, storeTokens } from "@potem/core/auth/microsoft";
 import { createMcpServer } from "@potem/core/mcp/server";
 import { registerTools } from "@potem/core/mcp/register-tools";
+import { handleDownload } from "@potem/core/upload/download-handler";
+import { handleUpload } from "@potem/core/upload/handler";
 import { runLocalModeChecks } from "../test/_local-mode-checks";
 import { memoryBlobs } from "./_memory-blobs";
 
@@ -83,5 +85,71 @@ describe("local mode MCP (node)", () => {
     expect(updated).toMatchObject({ isError: false, result: { ok: true, task: { id: taskId, title: "Buy stamps and envelopes", status: "completed" } } });
     expect(core.syncTask(taskId)?.data).toMatchObject({ title: "Buy stamps and envelopes", status: "completed" });
     expect(fetched).toEqual([]);
+  });
+
+  it("local mode: MCP attachment tools use the index and the blob store", async () => {
+    const blobs = memoryBlobs();
+    const { env, core } = await prepareNodeEnv(openDatabase(":memory:"), {
+      TIMEZONE: "UTC", MS_TENANT_ID: "t", MS_CLIENT_ID: "c", MS_CLIENT_SECRET: "test-secret",
+      OWNER_EMAIL: "test-owner@example.com", SYNC_SOURCE: "local", SERVICE_BASE_URL: "https://todo.example.com",
+    }, blobs.store);
+    await storeTokens(env, { access_token: "a", refresh_token: "r", expires_at: Date.now() + 3_600_000, scope: SCOPES, obtained_at: Date.now() });
+    const [L, T, A] = ["1", "2", "3"].map((n) => n.padStart(32, "0"));
+    await core.applyLocal({ op: "list.create", sid: L, name: "Errands" });
+    await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Hold file" }, order: new Date().toISOString(), now_ms: Date.now() });
+    // The /upload link a minted token opens: no Microsoft call, the blob store gets the file.
+    const fetched: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      fetched.push(String(input));
+      throw new Error("local mode must not call fetch");
+    }));
+    const server = createMcpServer();
+    registerTools(server, { env });
+    const client = new Client({ name: "t", version: "0" });
+    const [x, y] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(x), client.connect(y)]);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ type: string; text: string }>; isError?: boolean };
+      return { isError: res.isError ?? false, result: JSON.parse(res.content[0].text) as Record<string, any> };
+    };
+
+    const link = await call("create_upload_link", { list: "Errands", task_id: T, filename: "plan.txt" });
+    expect(link.result).toMatchObject({ ok: true, task_id: T });
+    const token = new URL(link.result.upload_url).searchParams.get("t")!;
+    const form = new FormData();
+    form.set("file", new File(["the plan"], "plan.txt", { type: "text/plain" }));
+    const posted = await handleUpload(new Request(`https://todo.example.com/upload?t=${encodeURIComponent(token)}`, { method: "POST", body: form }), env);
+    const postedBody = (await posted!.json()) as { ok: boolean; files: Array<{ attachment_id: string; status: string }> };
+    expect(postedBody).toMatchObject({ ok: true, files: [{ status: "attached" }] });
+    const attId = postedBody.files[0].attachment_id;
+    expect(blobs.objects.has(`attachments/${attId}`)).toBe(true);
+
+    const got = await call("get_attachment", { list: "Errands", task_id: T, attachment_id: attId });
+    expect(got.result).toMatchObject({ ok: true, attachment: { id: attId, name: "plan.txt", size: 8 } });
+    expect(Buffer.from(got.result.attachment.contentBytes, "base64").toString()).toBe("the plan");
+
+    const mint = await call("mint_download_link", { list: "Errands", task_id: T, attachment_id: attId });
+    expect(mint.result).toMatchObject({ ok: true, filename: "plan.txt", size: 8 });
+    const dl = await handleDownload(new Request(mint.result.download_url), env);
+    expect(dl!.status).toBe(200);
+    expect(await dl!.text()).toBe("the plan");
+
+    expect((await call("get_attachment", { list: "Errands", task_id: T, attachment_id: A })).result).toMatchObject({ ok: false, reason: "attachment_not_found" });
+    const removed = await call("remove_attachment", { list: "Errands", task_id: T, attachment_id: attId });
+    expect(removed.result).toMatchObject({ ok: true, attachment_id: attId });
+    expect(blobs.objects.has(`attachments/${attId}`)).toBe(false);
+    expect(core.syncTask(T)?.data.attachments).toEqual([]);
+    expect(fetched).toEqual([]);
+
+    // Without a blob store the four tools say so.
+    (env as { BLOBS?: unknown }).BLOBS = undefined;
+    for (const [name, args] of [
+      ["create_upload_link", { list: "Errands", task_id: T }],
+      ["get_attachment", { list: "Errands", task_id: T, attachment_id: A }],
+      ["remove_attachment", { list: "Errands", task_id: T, attachment_id: A }],
+      ["mint_download_link", { list: "Errands", task_id: T, attachment_id: A }],
+    ] as const) {
+      expect([name, (await call(name, { ...args })).result.reason]).toEqual([name, "attachments_unavailable"]);
+    }
   });
 });

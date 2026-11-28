@@ -1,5 +1,8 @@
 import { serve } from "@hono/node-server";
 import { log } from "@potem/core/log";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fsBlobStore } from "./fs-blobs";
 import { openDatabase } from "./sqlite-db";
 import { prepareNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
 import { createHandler, startScheduler } from "./http";
@@ -20,6 +23,11 @@ import { installProcessHandlers, withTimeout } from "./lifecycle";
 process.umask(0o077);
 
 const dbPath = process.env.MSTODO_DB ?? "/data/mstodo.sqlite";
+// Attachment bytes and theme images (docs/SYNC-API.md section 4.9): one
+// directory beside the database unless BLOB_DIR names another, created 0700
+// now so a bad path stops the start; the umask above keeps its files 0600.
+const blobDir = process.env.BLOB_DIR || join(dirname(dbPath), "blobs");
+mkdirSync(blobDir, { recursive: true, mode: 0o700 });
 const port = Number(process.env.PORT ?? 8787);
 // Loopback by default, so a bare-metal start is not reachable from the network
 // until HOST says so. The container image sets HOST=0.0.0.0, and Compose still
@@ -63,7 +71,7 @@ try {
 installProcessHandlers(lock);
 let built: Awaited<ReturnType<typeof prepareNodeEnv>>;
 try {
-  built = await prepareNodeEnv(db, process.env);
+  built = await prepareNodeEnv(db, process.env, fsBlobStore(blobDir));
 } catch (e) {
   lock.release();
   db.close();
