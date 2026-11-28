@@ -78,7 +78,7 @@ type KeyValueStorage = Pick<Storage, "getItem" | "setItem">;
 export interface EditingDeps {
   bff: BffFetch;
   store: MirrorStore;
-  loader: Pick<Loader, "pullAfter" | "today"> & Partial<Pick<Loader, "info">>;
+  loader: Pick<Loader, "pullAfter" | "today" | "info">;
   session: Pick<SessionClient, "onSignedOut">;
   /** localStorage, or null when the browser has none. */
   storage: KeyValueStorage | null;
@@ -232,10 +232,11 @@ export function createEditing(deps: EditingDeps): Editing {
 
   return {
     outbox,
-    edits: createEdits(guarded, store, loader, random, (sid, text) =>
-      notices.add({ op: "task.update", sid, error: "note_changed", ...recover(text) }),
-      () => canArrangeLists(loader.info?.() ?? null),
-    ),
+    edits: createEdits(guarded, store, loader, {
+      newSid: random,
+      onNoteRefused: (sid, text) => notices.add({ op: "task.update", sid, error: "note_changed", ...recover(text) }),
+      canArrangeLists: () => canArrangeLists(loader.info()),
+    }),
     notices,
     refreshContext,
     discarded: () => discarded,

@@ -67,7 +67,10 @@ function setup(...extra: FeedChange[]) {
   const { outbox, sent } = fakeOutbox();
   let n = 0;
   const refusedNotes: [string, string][] = [];
-  const edits = createEdits(outbox, store, loader, () => `new-${++n}`, (sid, text) => refusedNotes.push([sid, text]));
+  const edits = createEdits(outbox, store, loader, {
+    newSid: () => `new-${++n}`,
+    onNoteRefused: (sid, text) => refusedNotes.push([sid, text]),
+  });
   return { store, sent, edits, refusedNotes };
 }
 
@@ -150,7 +153,7 @@ describe("addTask", () => {
   it("throws, sending nothing, when a smart list needs the default list and there is none", () => {
     const store = new MirrorStore();
     const { outbox, sent } = fakeOutbox();
-    const edits = createEdits(outbox, store, loader, () => "x");
+    const edits = createEdits(outbox, store, loader, { newSid: () => "x" });
     expect(() => edits.addTask("Call", smart("all"))).toThrow(/default list/);
     expect(sent).toEqual([]);
   });
@@ -332,7 +335,7 @@ function arranged(canArrange = true) {
   ]);
   const { outbox, sent } = fakeOutbox();
   let n = 0;
-  const edits = createEdits(outbox, store, loader, () => `new-${++n}`, undefined, () => canArrange);
+  const edits = createEdits(outbox, store, loader, { newSid: () => `new-${++n}`, canArrangeLists: () => canArrange });
   return { store, sent, edits };
 }
 
@@ -538,5 +541,43 @@ describe("reorderStep", () => {
     edits.reorderStep("p3", 2, ["p1", "p2"]);
     edits.reorderStep("p1", 0, ["p2", "p3"]);
     expect(sent).toEqual([]);
+  });
+});
+
+describe("fallbacks", () => {
+  it("reorderTask sends when the task has no order key", () => {
+    const { edits, sent, store } = arranged();
+    store.applyPage([task("tn", { list_id: "A", order: null })]);
+    edits.reorderTask("tn", 0, ["ta", "tb", "tc"], false);
+    expect(sent).toEqual([{ op: "task.reorder", sid: "tn", position: { top: true } }]);
+  });
+  it("reorderTask sends when a neighbour's key ties with the task's", () => {
+    const { edits, sent, store } = arranged();
+    store.applyPage([task("td", { list_id: "A", order: K2 })]);
+    edits.reorderTask("td", 2, ["ta", "tb", "tc"], false);
+    expect(sent).toEqual([{ op: "task.reorder", sid: "td", position: { after: "tb" } }]);
+  });
+  it("reorderStep sends for a step that isn't in the store", () => {
+    const { edits, sent } = arranged();
+    edits.reorderStep("gone", 0, ["p1"]);
+    expect(sent).toEqual([{ op: "step.reorder", sid: "gone", position: { top: true } }]);
+  });
+  it("an index past the end drops after the last entry", () => {
+    const { edits, sent } = arranged();
+    edits.reorderTask("ta", 9, ["tb", "tc"], false);
+    edits.placeList("A", { groupId: null, index: 9, shown: ["G", "B"] });
+    edits.placeGroup("G", 9, ["A", "B"]);
+    edits.reorderStep("p1", 9, ["p2", "p3"]);
+    expect(sent).toEqual([
+      { op: "task.reorder", sid: "ta", position: { after: "tc" } },
+      { op: "list.reorder", sid: "A", position: { after: "B" } },
+      { op: "list_group.reorder", sid: "G", position: { after: "B" } },
+      { op: "step.reorder", sid: "p1", position: { after: "p3" } },
+    ]);
+  });
+  it("a negative index drops at the top", () => {
+    const { edits, sent } = arranged();
+    edits.reorderTask("tc", -1, ["ta", "tb"], false);
+    expect(sent).toEqual([{ op: "task.reorder", sid: "tc", position: { top: true } }]);
   });
 });

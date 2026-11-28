@@ -84,17 +84,24 @@ export function defaultListId(store: Pick<MirrorStore, "lists">): string | null 
 // a type this client doesn't know is left alone for the same reason.
 const editableBody = (body: { type: string } | null | undefined) => body == null || body.type === "text";
 
+export interface EditsOptions {
+  newSid?: () => string;
+  onNoteRefused?: (sid: string, text: string) => void;
+  canArrangeLists?: () => boolean;
+}
+
 export function createEdits(
   outbox: Enqueue,
   store: Store,
   loader: Pick<Loader, "today">,
-  // New task and step sids are made on the device (SYNC-API §2).
-  newSid: () => string = () => crypto.randomUUID(),
-  // A note setNotes wouldn't send; the page shows it so the words can be copied.
-  onNoteRefused: (sid: string, text: string) => void = () => {},
-  // Whether the server accepts list moves and groups (capabilities.list_appearance_write).
-  canArrangeLists: () => boolean = () => false,
+  options: EditsOptions = {},
 ): Edits {
+  // New task and step sids are made on the device (SYNC-API §2).
+  const newSid = options.newSid ?? (() => crypto.randomUUID());
+  // A note setNotes wouldn't send; the page shows it so the words can be copied.
+  const onNoteRefused = options.onNoteRefused ?? (() => {});
+  // Whether the server accepts list moves and groups (capabilities.list_appearance_write).
+  const canArrangeLists = options.canArrangeLists ?? (() => false);
   const send = (m: Omit<Mutation, "id" | "at">) => void outbox.enqueue(m);
   const update = (sid: string, fields: Record<string, unknown>) => send({ op: "task.update", sid, fields });
   const stepUpdate = (sid: string, fields: Record<string, unknown>) => send({ op: "step.update", sid, fields });

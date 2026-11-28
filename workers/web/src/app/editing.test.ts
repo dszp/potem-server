@@ -74,7 +74,7 @@ function setup(opts: { answer?: (body: Posted["body"]) => Response | Promise<Res
     return answer(body);
   };
   let today = "2026-11-26";
-  const loader = { today: vi.fn(() => today), pullAfter: vi.fn(async () => {}) };
+  const loader = { today: vi.fn(() => today), pullAfter: vi.fn(async () => {}), info: () => null };
   const session = fakeSession();
   const storage = opts.storage === undefined ? memoryStorage() : opts.storage;
   let n = 0;
@@ -251,7 +251,7 @@ describe("createEditing: overlay", () => {
     const editing = createEditing({
       bff: async () => json({}),
       store,
-      loader: { today: () => "2026-11-26", pullAfter: async () => {} },
+      loader: { today: () => "2026-11-26", pullAfter: async () => {}, info: () => null },
       session: fakeSession(),
       storage: null,
       random: () => "u",
