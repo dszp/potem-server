@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { getTheme, setTheme, watchSystem, type ThemeRoot, type ThemeStorage } from "./theme.ts";
+import { getTheme, setTheme, type ThemeRoot, type ThemeStorage } from "./theme.ts";
 
 function fakeStorage(initial: Record<string, string> = {}): ThemeStorage & { data: Record<string, string> } {
   const data = { ...initial };
@@ -62,28 +62,6 @@ describe("theme", () => {
     expect(() => setTheme("dark", { storage: throwing, root })).not.toThrow();
     expect(root.dataset.theme).toBe("dark");
   });
-
-  it("watchSystem reports changes of prefers-color-scheme and stops on unsubscribe", () => {
-    let handler: ((e: { matches: boolean }) => void) | null = null;
-    const queries: string[] = [];
-    const matchMedia = (q: string) => {
-      queries.push(q);
-      return {
-        addEventListener: (_: "change", h: (e: { matches: boolean }) => void) => void (handler = h),
-        removeEventListener: (_: "change", h: (e: { matches: boolean }) => void) => {
-          if (handler === h) handler = null;
-        },
-      };
-    };
-    const seen: boolean[] = [];
-    const stop = watchSystem((dark) => seen.push(dark), matchMedia);
-    expect(queries).toEqual(["(prefers-color-scheme: dark)"]);
-    handler!({ matches: true });
-    handler!({ matches: false });
-    expect(seen).toEqual([true, false]);
-    stop();
-    expect(handler).toBeNull();
-  });
 });
 
 describe("public/theme.js boot script", () => {
@@ -128,12 +106,14 @@ describe("styles.css dark tokens", () => {
     const open = css.indexOf("{", start);
     return css.slice(open + 1, css.indexOf("}", open));
   };
-  const decls = (body: string) => body.split(/;\s*\n/).map((s) => s.trim()).filter((s) => s.startsWith("--") || s.startsWith("color-scheme")).sort();
+  const decls = (body: string) => body.replace(/\/\*[\s\S]*?\*\//g, "").split(/;\s*\n/).map((s) => s.trim()).filter((s) => s.startsWith("--") || s.startsWith("color-scheme")).sort();
 
   it("the attribute rule and the system-dark rule carry the same declarations", () => {
     const explicit = decls(block(':root[data-theme="dark"]'));
     const system = decls(block(':root:not([data-theme="light"])'));
     expect(explicit.length).toBeGreaterThan(20);
+    expect(system.length).toBe(explicit.length);
+    expect(explicit).toContain("--theme-dark_blue: #7d8ee0");
     expect(explicit).toEqual(system);
     expect(explicit).toContain("color-scheme: dark");
   });

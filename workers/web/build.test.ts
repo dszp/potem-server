@@ -58,7 +58,8 @@ it("loads /theme.js from the head, classic and before the stylesheet, and ships 
   const head = html.slice(0, html.indexOf("</head>"));
   expect(head).toContain('src="/theme.js"');
   const sheet = head.search(/<link[^>]*rel="stylesheet"/i);
-  if (sheet >= 0) expect(head.indexOf('src="/theme.js"')).toBeLessThan(sheet);
+  expect(sheet, "stylesheet link in head").toBeGreaterThan(-1);
+  expect(head.indexOf('src="/theme.js"')).toBeLessThan(sheet);
   expect(html).toContain('<meta name="color-scheme" content="light dark"');
 });
 

@@ -17,11 +17,6 @@ export interface ThemeStorage {
 export interface ThemeRoot {
   dataset: Record<string, string | undefined>;
 }
-export interface MediaQueryLike {
-  addEventListener(type: "change", handler: (e: { matches: boolean }) => void): void;
-  removeEventListener(type: "change", handler: (e: { matches: boolean }) => void): void;
-}
-
 export function getTheme(env: { storage: ThemeStorage | null }): Theme {
   try {
     const v = env.storage?.getItem(THEME_KEY);
@@ -41,12 +36,4 @@ export function setTheme(theme: Theme, env: { storage: ThemeStorage | null; root
   } catch {
     /* storage blocked: the choice lasts until reload */
   }
-}
-
-/** Calls back with whether the system now prefers dark. Returns the unsubscribe. */
-export function watchSystem(cb: (dark: boolean) => void, matchMedia: (query: string) => MediaQueryLike): () => void {
-  const mq = matchMedia("(prefers-color-scheme: dark)");
-  const handler = (e: { matches: boolean }) => cb(e.matches);
-  mq.addEventListener("change", handler);
-  return () => mq.removeEventListener("change", handler);
 }
