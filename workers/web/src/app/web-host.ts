@@ -10,7 +10,7 @@ import { serverIdOf } from "./loader.ts";
 import { DEADLINES_META, type Deadlines, parseDeadlines } from "./offline.ts";
 import { type OpenedAccount, SERVER_ID_PREF, openWebStorage } from "./open-storage.ts";
 import { isServerId } from "./server-id.ts";
-import { createSessionClient, watchSession } from "./session.ts";
+import { createSessionClient, logoutOutcome, watchSession } from "./session.ts";
 
 export interface WebHostEnv {
   win: Window & typeof globalThis;
@@ -98,11 +98,7 @@ export function createWebHost(env: WebHostEnv): Host {
       console.warn("sign-out request got no answer", e);
       return false;
     }
-    if (res.type !== "opaqueredirect" && res.status === 204) return true;
-    if (res.status === 401) {
-      const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
-      if (body?.error === "signed_out") return true;
-    }
+    if ((await logoutOutcome(res)) === "confirmed") return true;
     console.warn(`sign-out request not confirmed: ${res.type === "opaqueredirect" ? "redirect" : res.status}`);
     return false;
   };
@@ -262,8 +258,12 @@ export function createWebHost(env: WebHostEnv): Host {
       signOut,
       async discardSaved() {
         if (!client.signedOut) throw new Error("discardSaved: the session hasn't ended");
-        if (!(await postLogout())) setPending(true);
-        await destroyLocal();
+        // Pending until the server confirms, and the data goes at once: a slow
+        // logout request mustn't leave it on disk, nor a tab closed meanwhile
+        // forget that the server's session may still be open.
+        setPending(true);
+        const [confirmed] = await Promise.all([postLogout(), destroyLocal()]);
+        if (confirmed) setPending(false);
       },
       get signOutPending() {
         return signOutPending();

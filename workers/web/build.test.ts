@@ -138,6 +138,8 @@ it("links the manifest from the head", async () => {
   const outputs = (Array.isArray(out) ? out : [out]).flatMap((o) => ("output" in o ? o.output : []));
   const html = String((outputs.find((o) => o.fileName === "index.html") as { source: string | Uint8Array }).source);
   expect(html.slice(0, html.indexOf("</head>"))).toMatch(/<link rel="manifest" href="\/manifest\.webmanifest"/);
+  // Sent with cookies: behind Cloudflare Access a credential-less manifest fetch gets the sign-in redirect.
+  expect(html).toMatch(/<link rel="manifest"[^>]*crossorigin="use-credentials"/);
 });
 
 // The teal icons aren't in the list the worker caches (a teal deployment serves

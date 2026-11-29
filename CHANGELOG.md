@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Web client: a sign-out is complete only when the BFF confirms it (204, or 401 `signed_out`); a redirect or another
+  page's 200 now leaves it pending like a sign-out with no answer. Sign out after an expired session deletes this
+  device's data before waiting on the request. The manifest is fetched with credentials, so the app installs behind
+  Cloudflare Access.
+
 ## [0.21.2] – 2026-11-29
 
 ### Added

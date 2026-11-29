@@ -1,6 +1,7 @@
 import type { FeedChange } from "../sync/feed.ts";
 import type { Commit, StoredAccount, StoredMutation, SyncStorage } from "../sync/storage.ts";
 import { type DataKey, type Sealed, seal, unseal } from "./crypt.ts";
+import { DEADLINES_META } from "./offline.ts";
 import { isServerId } from "./server-id.ts";
 
 // The web app's SyncStorage: one IndexedDB database per server, every value
@@ -67,7 +68,7 @@ const KEY_CHECK = "key_check";
 const KEY_CHECK_VALUE = "potem-key-check";
 const RESERVED_META = new Set([CURSOR, COMPLETE, KEY_CHECK]);
 /** Meta a rekey drops with the rows: the cursor and complete flag describe them, and the deadlines were the earlier sign-in's (offline.ts DEADLINES_META). */
-const DROPPED_ON_REKEY = new Set([...RESERVED_META, "deadlines"]);
+const DROPPED_ON_REKEY = new Set([...RESERVED_META, DEADLINES_META]);
 
 interface OutboxRecord extends Sealed {
   seq: number;

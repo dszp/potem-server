@@ -40,7 +40,7 @@ function eventTarget(listeners: Fake["listeners"]) {
 function setup(
   opts: {
     localStorage?: () => Storage;
-    answer?: (url: string, init?: RequestInit) => Response;
+    answer?: (url: string, init?: RequestInit) => Response | Promise<Response>;
     indexedDB?: () => IDBFactory;
   } = {},
 ) {
@@ -312,7 +312,7 @@ describe("createWebHost: openStorage", () => {
     } as unknown as Storage;
   }
 
-  function storageSetup(over: { session?: () => Response; logout?: () => Response } = {}) {
+  function storageSetup(over: { session?: () => Response; logout?: () => Response | Promise<Response> } = {}) {
     const idb = new IDBFactory();
     const ls = memoryStorage();
     let session =
@@ -327,7 +327,8 @@ describe("createWebHost: openStorage", () => {
       answer: (url) => {
         if (url === "/bff/session") return session();
         if (url === "/bff/api/sync/info") return json({ server_id: "srv-w", timezone: "UTC", capabilities: {} });
-        if (url === "/auth/logout") return (over.logout ?? (() => json({})))();
+        // The BFF answers a sign-out 204 (src/bff/auth.ts handleLogout).
+        if (url === "/auth/logout") return (over.logout ?? (() => new Response(null, { status: 204 })))();
         return json({});
       },
     });
@@ -522,6 +523,18 @@ describe("createWebHost: openStorage", () => {
     expect(await names(idb)).toEqual([]);
     expect(ls.getItem("potem.server_id")).toBeNull();
     expect(fake.fetch.mock.calls.map((c) => `${(c[1] as RequestInit | undefined)?.method ?? "GET"} ${String(c[0])}`)).toContain("POST /auth/logout");
+  });
+
+  it("after an expiry, Sign out deletes the database without waiting for the logout request", async () => {
+    const { host, idb, ls, setSession } = storageSetup({ logout: () => new Promise<Response>(() => {}) });
+    await host.openStorage();
+    setSession(() => json({ signed_in: false }));
+    await host.session.ensureFresh();
+    void host.session.discardSaved();
+    await eventually(async () => (await names(idb)).length === 0);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+    // Still pending: the server hasn't confirmed, and a closed tab mustn't lose that.
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
   });
 
   it("after an expiry, Sign out deletes the database even when the server can't be reached", async () => {
