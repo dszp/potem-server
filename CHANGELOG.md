@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Web client: a session limit (`WEB_SESSION_MAX_HOURS` or `WEB_SESSION_IDLE_MINUTES`) longer than
+  about 24.8 days no longer makes the page's sign-out check run in a loop. Browsers run a timer
+  longer than 2^31-1 ms at once, so the check now waits at most that long and re-arms.
+
 ## [0.21.0] – 2026-11-28
 
 ### Added
