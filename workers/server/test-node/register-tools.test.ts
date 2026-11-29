@@ -32,6 +32,16 @@ describe("ToDoTools stored-source lookup", () => {
     expect(syncSource).toHaveBeenCalledTimes(1);
   });
 
+  it("shares one read between concurrent calls", async () => {
+    let resolve!: (v: unknown) => void;
+    const syncSource = vi.fn().mockReturnValue(new Promise((r) => (resolve = r)));
+    const tp = __tokenProviderForTest({ env: envWith(syncSource) });
+    const calls = Promise.allSettled([tp.getAccessToken(), tp.getAccessToken()]);
+    resolve(source("local"));
+    expect((await calls).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(syncSource).toHaveBeenCalledTimes(1);
+  });
+
   it("does not keep a failed read", async () => {
     const syncSource = vi.fn().mockRejectedValueOnce(new Error("index down")).mockResolvedValue(source("local"));
     const tp = __tokenProviderForTest({ env: envWith(syncSource) });

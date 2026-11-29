@@ -3868,6 +3868,9 @@ class ToDoTools implements TokenProvider {
   // one read serves this instance (on Cloudflare each read is a DO round trip,
   // and a session lives up to a day). Only a resolved read is kept: a failed
   // one is retried on the next call rather than failing every later call.
+  // One exception: an index with nothing stored (an invalid SYNC_SOURCE) reads
+  // as "graph" unstored, and a later deploy may store "local"; a deploy
+  // restarts the session, and until then it fails closed (no tokens).
   #storedSource: Promise<SyncSource> | null = null;
 
   #syncSource(): Promise<SyncSource> {
