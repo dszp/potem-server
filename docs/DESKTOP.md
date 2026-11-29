@@ -1,6 +1,6 @@
 # Potem for Windows, then Android: design
 
-Status: design only, nothing is built. Written 2026-11-28.
+Status: design approved by David on 2026-11-29; nothing is built. Written 2026-11-28.
 
 Potem for Windows is a Tauri 2 app: a Rust shell around the system WebView2, running the
 web client's React app (`workers/web/src/app`) and its TypeScript sync engine
@@ -494,6 +494,28 @@ Weigh it carefully before taking it up: it guards a copied file on a machine wit
 disk encryption, but not against malware running as the same user, which can read the
 key as easily as the file, and it adds a native dependency and a key that, if lost,
 makes the database unreadable.
+
+Windows has no native way to keep the database from other programs running as the
+same user, so storing the key somewhere else doesn't fix that. DPAPI decrypts for any
+process of that user. Credential Manager hands any of them the user's generic
+credentials. An MSIX package's data folder restricts what the packaged app can reach,
+not what other processes can read there. Personal Data Encryption ties files to Windows
+Hello, but it needs Windows 11 Enterprise or Education on an Entra-joined machine, and
+it protects files only while the user is signed out or locked. Malware running as the
+user can also read the refresh token in the `SecretStore`, which reaches the server's
+full copy of the data, so encrypting the local copy wouldn't change what it can get.
+
+**Possible later option: require Windows Hello to open.** Approved as a possible
+feature, not for any phase yet. With it on, the database key is derived from a Windows
+Hello credential (`KeyCredentialManager`): each launch shows a Hello prompt (face,
+fingerprint or PIN), and the key exists only after the owner passes it. It protects the
+file while the app is closed, including from programs running as the user. While the
+app is open the data is as readable as without it. It would be opt-in, because every
+launch costs a prompt and SQLCipher adds a native dependency. Check two points before
+building it: that a Hello credential made by an MSIX-packaged app can't be used by
+other programs, and how the app recovers when the Hello credential is reset (re-sync
+from the server for a server account; a local-only account has no other copy, so it
+would need an export or a recovery key first).
 
 **Rust commands or the SQL plugin.** `tauri-plugin-sql` would let the page run SQL
 directly. The shell uses its own `rusqlite` commands instead: the page can then only
