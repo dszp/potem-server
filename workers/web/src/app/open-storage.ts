@@ -104,11 +104,17 @@ function forgetPref(prefs: Prefs | null, serverId: string): void {
   }
 }
 
+/**
+ * Deletes the database. Rejects when another connection blocks it (a page
+ * that doesn't close on versionchange): the delete then finishes only once
+ * that connection closes, and waiting for it would stall every storage call.
+ */
 function deleteDatabase(idb: IDBFactory, name: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const r = idb.deleteDatabase(name);
     r.onsuccess = () => resolve();
     r.onerror = () => reject(r.error ?? new Error("storage: could not delete the database"));
+    r.onblocked = () => reject(new Error(`storage: deleting ${name} is blocked by another connection`));
   });
 }
 
@@ -175,6 +181,8 @@ function openAccount(
   // Set from finding another server's database until the page acknowledges it.
   let refused: Error | null = null;
   let switched = false;
+  // Set by destroy (explicit sign-out): a switch must not write a key or a server id back.
+  let destroyed = false;
 
   let resolveKeyCheck: (c: KeyCheck) => void = () => {};
   const keyCheck = new Promise<KeyCheck>((resolve) => (resolveKeyCheck = resolve));
@@ -267,10 +275,17 @@ function openAccount(
       await inner.erase().catch((e: unknown) => console.warn("could not erase the other server's database", e));
       db.close();
       forgetPref(env.prefs, from);
+      // A blocked delete is left to finish when the other connection closes.
       await deleteDatabase(env.idb, `potem-${from}`).catch((e: unknown) =>
         console.warn("could not delete the other server's database", e),
       );
+      if (destroyed) return false;
       const fresh = await openKeyed(env, to, next);
+      if (destroyed) {
+        fresh.db.close();
+        await deleteDatabase(env.idb, `potem-${to}`).catch(() => undefined);
+        return false;
+      }
       db = fresh.db;
       serverId = to;
       inner = db.storage(next.key);
@@ -313,6 +328,10 @@ function openAccount(
         await db.rekey(stored.key, next);
         inner = db.storage(next.key);
         return settle({ status: "rekeyed" });
+      } catch (e) {
+        // The old key and ciphertexts stay; keyCheck must not hang on it.
+        settle({ status: "failed" });
+        throw e;
       } finally {
         releaseAll();
         releasePulls();
@@ -322,13 +341,39 @@ function openAccount(
     return run;
   }
 
+  /** The session, then /sync/info, then check(); a failure to reach either counts as no answer. */
+  async function recheck(): Promise<KeyCheck> {
+    if (checked) return checked;
+    let answer: NetworkAnswer = { dataKey: null, serverId: null };
+    try {
+      const dataKey = await env.session.dataKey();
+      if (dataKey !== null) {
+        const id = await env.serverId();
+        answer = { dataKey, serverId: isServerId(id) ? id : null };
+      }
+    } catch {
+      // No network: the stored key stays.
+    }
+    try {
+      return await check(answer);
+    } catch (e) {
+      console.warn("storage key check failed", e);
+      return { status: "failed" };
+    }
+  }
+
   const account: OpenedAccount = {
     get serverId() {
       return serverId;
     },
     async destroy() {
+      destroyed = true;
       try {
         await storage.erase();
+      } catch (e) {
+        // A switch that stopped for this sign-out closed the database already;
+        // deleting it below is what removes the data.
+        console.warn("could not erase the local database before deleting it", e);
       } finally {
         // Read after the erase: a switch that ran before it changed the server.
         const id = serverId;
@@ -343,6 +388,7 @@ function openAccount(
     storage,
     account,
     keyCheck,
+    recheck,
     acknowledgeWrongServer() {
       if (!refused || !switched) return;
       refused = null;
@@ -362,21 +408,6 @@ async function loaded(parts: OpenedWebStorageParts, db: AccountDb, offline: bool
   }
 }
 
-/** The background check of an offline open: the session, then /sync/info, then verifyKey. */
-async function checkOnline(env: OpenWebStorageEnv, account: OpenedAccount): Promise<void> {
-  let answer: NetworkAnswer = { dataKey: null, serverId: null };
-  try {
-    const dataKey = await env.session.dataKey();
-    if (dataKey !== null) {
-      const id = await env.serverId();
-      answer = { dataKey, serverId: isServerId(id) ? id : null };
-    }
-  } catch {
-    // Any failure to reach them counts as no network: the stored key stays.
-  }
-  await verifyKey(account, answer).catch((e: unknown) => console.warn("storage key check failed", e));
-}
-
 export async function openWebStorage(env: OpenWebStorageEnv): Promise<OpenedWebStorage> {
   const remembered = readPref(env.prefs);
   // Probing a database that isn't there would create an empty one.
@@ -390,7 +421,7 @@ export async function openWebStorage(env: OpenWebStorageEnv): Promise<OpenedWebS
       const parts = openAccount(env, db, remembered, stored.key, null);
       // load() is queued before the check starts, so it reads what this key sealed.
       const result = loaded(parts, db, true);
-      void checkOnline(env, parts.account);
+      void parts.recheck();
       return result;
     }
     // A database without a key is empty or erased: nothing in it is readable.

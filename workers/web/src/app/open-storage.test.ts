@@ -333,6 +333,30 @@ describe("verifyKey", () => {
     expect((await inspect(idb, SAME, KEY_B)).fingerprintMatches).toBe(true);
   });
 
+  it("recheck() after an offline start settles keyCheck once the network answers", async () => {
+    let online = false;
+    const { idb, opened } = await offlineOpen(() =>
+      online ? Promise.resolve(KEY_B) : Promise.reject(new TypeError("Failed to fetch")),
+    );
+    expect(await opened.recheck()).toEqual({ status: "unchecked" });
+    let settled = false;
+    void opened.keyCheck.then(() => (settled = true));
+    await tick();
+    expect(settled).toBe(false);
+    online = true;
+    expect(await opened.recheck()).toEqual({ status: "rekeyed" });
+    expect(await opened.keyCheck).toEqual({ status: "rekeyed" });
+    expect((await inspect(idb, SAME, KEY_B)).fingerprintMatches).toBe(true);
+    // Settled: a later recheck returns the same result.
+    expect(await opened.recheck()).toEqual({ status: "rekeyed" });
+  });
+
+  it("a key check that rejects settles keyCheck with the failure instead of leaving it pending", async () => {
+    const { opened } = await offlineOpen(async () => "not-a-key");
+    expect(await opened.keyCheck).toEqual({ status: "failed" });
+    expect(await opened.recheck()).toEqual({ status: "failed" });
+  });
+
   it("no pull commit reaches an offline-opened database before its key is checked", async () => {
     const { idb, opened } = await offlineOpen();
     let landed = false;
@@ -383,6 +407,56 @@ describe("verifyKey", () => {
     expect(after.fingerprintMatches).toBe(true);
     expect(after.account?.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
     expect(after.account?.rows.map((r) => r.id).sort()).toEqual(["t1", "t2"]);
+  });
+});
+
+describe("server switch edge cases", () => {
+  it("a sign-out during a slow /sync/info leaves no new database and no remembered server", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A, { putMutations: [unsent("m1")] });
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    let answerServer!: (id: string) => void;
+    const opened = await openWebStorage(
+      makeEnv({
+        idb,
+        prefs,
+        session: { dataKey: async () => KEY_B },
+        serverId: () => new Promise((r) => (answerServer = r)),
+      }),
+    );
+    await tick();
+    await opened.account.destroy();
+    answerServer("b");
+    const result = await opened.keyCheck;
+    expect(result).toMatchObject({ status: "wrong_server", switched: false });
+    expect(await databaseNames(idb)).toEqual([]);
+    expect(prefs.getItem(SERVER_PREF)).toBeNull();
+  });
+
+  it("a delete blocked by another connection still completes the switch", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A, { putMutations: [unsent("m1")] });
+    // A connection that never closes on versionchange (an old page).
+    const stuck = await new Promise<IDBDatabase>((resolve, reject) => {
+      const r = idb.open("potem-a");
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+      const opened = await openWebStorage(
+        makeEnv({ idb, prefs, session: { dataKey: async () => KEY_B }, serverId: async () => "b" }),
+      );
+      expect(await opened.keyCheck).toMatchObject({ status: "wrong_server", switched: true });
+      expect(prefs.getItem(SERVER_PREF)).toBe("b");
+      opened.acknowledgeWrongServer();
+      await opened.storage.commit({ putMutations: [unsent("p1")] });
+      expect((await inspect(idb, "b", KEY_B)).account?.outbox.map((m) => m.mutation.id)).toEqual(["p1"]);
+    } finally {
+      stuck.close();
+      warn.mockRestore();
+    }
   });
 });
 

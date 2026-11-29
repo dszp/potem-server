@@ -124,6 +124,14 @@ export interface OpenedStorage {
    */
   keyCheck: Promise<KeyCheck>;
   /**
+   * Runs the check again (the session, then the server's id) and returns its
+   * result; once keyCheck has settled it returns that. An offline start's first
+   * check gets no answer, so the page must call this when the network comes
+   * back, and never await keyCheck without such a trigger. "unchecked" means
+   * still no answer.
+   */
+  recheck(): Promise<KeyCheck>;
+  /**
    * After a "wrong_server" check that switched, ends the refusal of writes.
    * Call it once the page has dropped everything it showed or queued from the
    * old server; a write issued before the call never lands. Does nothing otherwise.
@@ -133,7 +141,7 @@ export interface OpenedStorage {
 
 /** What the network said about the stored key and server. */
 export type KeyCheck =
-  /** No network answer: the stored key stays (only verifyKey returns it; keyCheck waits for an answer). */
+  /** No network answer: the stored key stays (recheck and verifyKey return it; keyCheck waits for an answer). */
   | { status: "unchecked" }
   /** The stored key is the session's (or was set from it at an online open). */
   | { status: "same" }
@@ -143,6 +151,14 @@ export type KeyCheck =
    * The database belonged to server `from`, the session to `to`. It was never
    * re-keyed: it was destroyed with its `unsent` edits and, when `switched`,
    * potem-<to> opened in its place. Writes are refused until
-   * acknowledgeWrongServer().
+   * acknowledgeWrongServer(). `switched: false` means no database could be
+   * opened (or the person signed out meanwhile): storage is unusable, and the
+   * page should show its load-failure screen or reload.
    */
-  | { status: "wrong_server"; from: string; to: string; unsent: number; switched: boolean };
+  | { status: "wrong_server"; from: string; to: string; unsent: number; switched: boolean }
+  /**
+   * The check failed (a data_key that won't import, a rekey that failed). The
+   * old key and ciphertexts are kept for the next start to try again; this
+   * page should show its load-failure screen or reload.
+   */
+  | { status: "failed" };

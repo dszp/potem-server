@@ -352,6 +352,7 @@ describe("createWebHost: openStorage", () => {
     expect(ls.getItem("potem.server_id")).toBe("srv-w");
     expect(await opened.keyCheck).toEqual({ status: "same" });
     expect(typeof opened.acknowledgeWrongServer).toBe("function");
+    expect(await opened.recheck()).toEqual({ status: "same" });
     const urls = fake.fetch.mock.calls.map((c) => String(c[0]));
     expect(urls.filter((u) => u === "/bff/session")).toHaveLength(1);
     expect(urls).toContain("/bff/api/sync/info");
