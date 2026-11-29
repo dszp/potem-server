@@ -626,3 +626,41 @@ describe("destroy (explicit sign-out)", () => {
     expect(prefs.getItem(SERVER_PREF)).toBe("other");
   });
 });
+
+describe("close (another tab takes over)", () => {
+  it("closes after the calls already made, keeps what they wrote, and refuses later calls", async () => {
+    const idb = new IDBFactory();
+    const opened = await openWebStorage(makeEnv({ idb }));
+    const write = opened.storage.commit({ putMutations: [unsent("m1")] });
+    const closed = opened.close();
+    await expect(write).resolves.toBeUndefined();
+    await closed;
+    await expect(opened.storage.load()).rejects.toThrow();
+    await expect(opened.storage.commit({ cursor: "c" })).rejects.toThrow();
+    const after = await inspect(idb, "srv-a", KEY_A);
+    expect(after.account?.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
+  });
+
+  it("a destroy after close leaves the database to the tab that has it now", async () => {
+    const idb = new IDBFactory();
+    const prefs = memoryPrefs();
+    const opened = await openWebStorage(makeEnv({ idb, prefs }));
+    await opened.storage.commit({ putMutations: [unsent("m1")] });
+    await opened.close();
+    await opened.account.destroy();
+    expect(prefs.getItem(SERVER_PREF)).toBe("srv-a");
+    expect(await databaseNames(idb)).toEqual(["potem-srv-a"]);
+    expect((await inspect(idb, "srv-a", KEY_A)).account?.outbox).toHaveLength(1);
+  });
+
+  it("a key check after close touches no database: no switch, no delete", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A);
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    const opened = await openWebStorage(makeEnv({ idb, prefs, session: { dataKey: never } }));
+    await opened.close();
+    expect((await verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" })).status).toBe("unchecked");
+    expect(await databaseNames(idb)).toEqual(["potem-a"]);
+    expect(prefs.getItem(SERVER_PREF)).toBe("a");
+  });
+});

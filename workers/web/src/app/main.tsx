@@ -1,27 +1,58 @@
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
+import { createActiveTab, stepAside } from "./active-tab.ts";
 import { App, AppContext, type AppDeps } from "./App.tsx";
 import { blockStrayFileDrops } from "./drag.ts";
 import { dirtyEditors } from "./edit-session.ts";
-import { createEditing, warnOnLeave, watchOnline } from "./editing.ts";
-import type { OpenedStorage } from "./host.ts";
+import { createEditing, flushWithin, warnOnLeave, watchOnline } from "./editing.ts";
+import type { Host, OpenedStorage } from "./host.ts";
 import { createLoader } from "./loader.ts";
 import { createConnectivity } from "./offline.ts";
 import { createStorageGate, leaveOldServer, readSavedStart, takeDroppedEditsText } from "./start.ts";
 import { getTheme, setTheme } from "./theme.ts";
 import { createWebHost } from "./web-host.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
+import { OpenElsewhere } from "./views/OpenElsewhere.tsx";
 
-// One mirror, host, storage, loader and outbox per page. Storage opens before
-// the loader and the outbox exist, so nothing writes before its key is set.
-// The saved rows fill the mirror and the saved edits the outbox before the
-// first render; the network comes after (start.ts).
-const store = new MirrorStore();
-const host = createWebHost({ win: window, store });
+// One tab at a time is the active one (active-tab.ts). This tab claims it
+// before anything else: a tab that loses opens no database, creates no host
+// and only shows "Potem is open in another tab." with Use here.
+//
+// The active tab has one mirror, host, storage, loader and outbox. Storage
+// opens before the loader and the outbox exist, so nothing writes before its
+// key is set. The saved rows fill the mirror and the saved edits the outbox
+// before the first render; the network comes after (start.ts).
+const root = createRoot(document.getElementById("root")!);
+const activeTab = createActiveTab({
+  // Missing on an insecure origin and in older browsers: every tab is then active, as before.
+  locks: window.navigator.locks ?? null,
+  channel: typeof BroadcastChannel === "function" ? new BroadcastChannel("potem-session") : null,
+});
+// Set before a reload the page starts itself, so the leave-page warning doesn't block it.
+let leavingOnPurpose = false;
+const reload = () => {
+  leavingOnPurpose = true;
+  window.location.reload();
+};
 
-async function openSaved(): Promise<OpenedStorage | null> {
+function showElsewhere(): void {
+  root.render(
+    <OpenElsewhere
+      onUseHere={async () => {
+        await activeTab.takeOver();
+        // Released before the reload, so the new page's claim finds the lock free
+        // whenever the browser drops this document's locks.
+        activeTab.release();
+        reload();
+      }}
+    />,
+  );
+}
+
+async function openSaved(host: Host): Promise<OpenedStorage | null> {
   try {
     return await host.openStorage();
   } catch (e) {
@@ -33,14 +64,18 @@ async function openSaved(): Promise<OpenedStorage | null> {
 }
 
 async function start(): Promise<void> {
-  const opened = await openSaved();
+  if (!(await activeTab.claim())) {
+    showElsewhere();
+    return;
+  }
+  const store = new MirrorStore();
+  const host = createWebHost({ win: window, store });
+  const opened = await openSaved(host);
   const syncStorage = opened?.storage ?? memoryStorage();
   // An offline open past the saved session deadlines hydrates no rows (readSavedStart).
   const { saved, outbox: savedOutbox, lapsed } = await readSavedStart(opened, Date.now());
   const connectivity = createConnectivity({ win: window });
   const loader = createLoader(host.transport.api, store, host.session, syncStorage, saved, (r) => connectivity.reportPull(r));
-  // Set before a reload the page starts itself, so the leave-page warning doesn't block it.
-  let leavingOnPurpose = false;
   // The gate's handlers run only once keyCheck has settled, a microtask after
   // this synchronous run at the earliest, so `editing` is set by then.
   const gate = createStorageGate({
@@ -51,10 +86,6 @@ async function start(): Promise<void> {
       // The reload starts over on the new server's database, which may hold
       // rows of its own from an earlier visit.
       if (!opened) return;
-      const reload = () => {
-        leavingOnPurpose = true;
-        window.location.reload();
-      };
       leaveOldServer({ outbox: editing.outbox, uploads: editing.uploads, store, opened, prefs: host.prefs, reload }, unsent);
     },
   });
@@ -95,7 +126,30 @@ async function start(): Promise<void> {
   };
   const deps: AppDeps = { host, store, loader, editing, appearance, gate, connectivity, droppedEdits: takeDroppedEditsText(host.prefs) };
 
-  createRoot(document.getElementById("root")!).render(
+  // Another tab's Use here: unsent edits get up to 3 s to go, as at sign-out;
+  // what is still unsent stays stored, for that tab's outbox to start from.
+  activeTab.onStepAside(() => {
+    void stepAside({
+      flush: () => flushWithin(editing.outbox),
+      stop() {
+        leavingOnPurpose = true;
+        // Stops sending and writing without touching storage: the stored edits are the next tab's.
+        editing.outbox.halt();
+        editing.uploads.drop();
+        // Unmounting the app stops live sync (socket and poll), the focus pull and the session watch.
+        flushSync(() => root.render(null));
+        // This tab holds no data from here on.
+        store.clear();
+        store.seal();
+      },
+      // The halted outbox's writes land first, so every unsent edit is on disk for the next tab.
+      close: () => editing.outbox.stored().then(() => opened?.close()),
+      release: () => activeTab.release(),
+      show: showElsewhere,
+    });
+  });
+
+  root.render(
     <ErrorBoundary onSignOut={() => host.session.signOut()} onReload={() => window.location.reload()}>
       <AppContext.Provider value={deps}>
         <App />

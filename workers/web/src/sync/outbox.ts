@@ -62,6 +62,12 @@ export interface Outbox {
    * were unsent. Fires no onRejected.
    */
   halt(): number;
+  /**
+   * Resolves once every storage write issued so far has finished (or failed),
+   * halted ones included: a page handing its database to another tab waits
+   * for it before closing, so no unsent edit is left unwritten. Never rejects.
+   */
+  stored(): Promise<void>;
   onRejected(fn: (m: Mutation, rejection: Rejection) => void): () => void;
   /** An applied edit some of whose fields the server skipped, because a newer edit had set them (§6). */
   onSuperseded(fn: (m: Mutation, fields: string[]) => void): () => void;
@@ -509,6 +515,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
       if (had > 0) changed();
       return n;
     },
+    stored: () => writes,
     onRejected(fn) {
       rejectWatchers.add(fn);
       return () => rejectWatchers.delete(fn);

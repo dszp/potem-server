@@ -52,6 +52,14 @@ export function createWebHost(env: WebHostEnv): Host {
     });
   };
 
+  // A sign-out in flight; close() waits for it, so a takeover can't keep a database the sign-out must delete.
+  let loggingOut: Promise<void> | null = null;
+  const signOut = (): Promise<void> => {
+    const p = client.logout();
+    loggingOut = p.catch(() => undefined);
+    return p;
+  };
+
   // One database per page: a second call gets the first one's answer.
   let opening: Promise<OpenedStorage> | null = null;
   async function openStorage(): Promise<OpenedStorage> {
@@ -85,13 +93,28 @@ export function createWebHost(env: WebHostEnv): Host {
     // sign-out listener, editing's included (registered after this one): its
     // erase is queued first, and destroy's erase, close and delete follow it.
     // An expiry keeps both, for the next sign-in to re-key.
+    // Set synchronously, so close() after a sign-out waits for the delete.
+    let destroying: Promise<void> | null = null;
     client.onSignedOut((reason) => {
       if (reason !== "signed_out") return;
-      queueMicrotask(() => {
-        opened.account.destroy().catch((e: unknown) => console.warn("could not delete the local database", e));
+      destroying = new Promise<void>((resolve) => {
+        queueMicrotask(() => {
+          opened.account
+            .destroy()
+            .catch((e: unknown) => console.warn("could not delete the local database", e))
+            .finally(resolve);
+        });
       });
     });
-    return opened;
+    return {
+      ...opened,
+      async close() {
+        await loggingOut;
+        // A finished sign-out deletes the database, which also closes it.
+        if (destroying) return destroying;
+        return opened.close();
+      },
+    };
   }
 
   return {
@@ -126,7 +149,7 @@ export function createWebHost(env: WebHostEnv): Host {
       // A lapse guessed from this device's clock: the other tabs have their own.
       expire: () => client.markSignedOut("expired", { broadcast: false }),
       signIn: (returnTo) => win.location.assign(`/auth/login?${new URLSearchParams({ return_to: returnTo })}`),
-      signOut: () => client.logout(),
+      signOut,
     },
     openSocket: () => new win.WebSocket(new URL("/bff/socket", win.location.href).href.replace(/^http/, "ws")),
     hiddenSocketCloseMs: HIDDEN_SOCKET_CLOSE_MS,

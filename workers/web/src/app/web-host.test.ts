@@ -382,6 +382,45 @@ describe("createWebHost: openStorage", () => {
     expect(ls.getItem("potem.server_id")).toBeNull();
   });
 
+  it("close() waits for a sign-out in flight, which then deletes the database", async () => {
+    let answerLogout = (_r: Response) => {};
+    const logout = new Promise<Response>((r) => (answerLogout = r));
+    const { host, idb, ls } = storageSetup({ logout: () => logout as unknown as Response });
+    const opened = await host.openStorage();
+    const signingOut = host.session.signOut();
+    let closed = false;
+    const closing = opened.close().then(() => (closed = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closed).toBe(false);
+    answerLogout(json({}));
+    await signingOut;
+    await closing;
+    // Deleted by the sign-out before close() resolved, not left for the next tab to open.
+    expect(await names(idb)).toEqual([]);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+  });
+
+  it("close() keeps the database and the server id for the next tab", async () => {
+    const { host, idb, ls } = storageSetup();
+    const opened = await host.openStorage();
+    await opened.close();
+    await expect(opened.storage.load()).rejects.toThrow();
+    expect(await names(idb)).toEqual(["potem-srv-w"]);
+    expect(ls.getItem("potem.server_id")).toBe("srv-w");
+  });
+
+  it("a sign-out another tab announces after close() leaves the database alone", async () => {
+    const { host, idb } = storageSetup();
+    const opened = await host.openStorage();
+    await opened.close();
+    const otherTab = new BroadcastChannel("potem-session");
+    otherTab.postMessage({ type: "signed_out", reason: "signed_out" });
+    await eventually(async () => host.session.signOutReason === "signed_out");
+    otherTab.close();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await names(idb)).toEqual(["potem-srv-w"]);
+  });
+
   it("an expired session keeps the database and the server id", async () => {
     const { host, idb, ls, setSession } = storageSetup();
     await host.openStorage();

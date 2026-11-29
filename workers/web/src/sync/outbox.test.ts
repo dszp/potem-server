@@ -713,6 +713,31 @@ describe("outbox halt", () => {
   });
 });
 
+describe("outbox stored()", () => {
+  it("resolves once every write issued before it, halted ones included, has reached storage", async () => {
+    const inner = memoryStorage();
+    const gates: Array<() => void> = [];
+    // Each commit waits until the test lets it go, as a slow database would.
+    const storage: Pick<SyncStorage, "commit"> = {
+      commit: (c) => new Promise<void>((resolve) => gates.push(() => void inner.commit(c).then(resolve))),
+    };
+    const h = harness(undefined, { storage });
+    h.outbox.enqueue(edit("t1"));
+    h.outbox.enqueue(edit("t2"));
+    h.outbox.halt();
+    let done = false;
+    const all = h.outbox.stored().then(() => (done = true));
+    await settle();
+    expect(done).toBe(false);
+    gates.shift()!();
+    await settle();
+    expect(done).toBe(false);
+    gates.shift()!();
+    await all;
+    expect((await inner.load()).outbox.map((m) => m.mutation.id)).toEqual(["m-1", "m-2"]);
+  });
+});
+
 describe("outbox storage", () => {
   it("enqueue writes the mutation as unsent with its id and at", async () => {
     const r = recording();

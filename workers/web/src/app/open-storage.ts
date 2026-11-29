@@ -183,6 +183,8 @@ function openAccount(
   let switched = false;
   // Set by destroy (explicit sign-out): a switch must not write a key or a server id back.
   let destroyed = false;
+  // Set by close (another tab takes over): the database is that tab's now.
+  let closed = false;
 
   let resolveKeyCheck: (c: KeyCheck) => void = () => {};
   const keyCheck = new Promise<KeyCheck>((resolve) => (resolveKeyCheck = resolve));
@@ -221,7 +223,9 @@ function openAccount(
   type Kind = "read" | "write" | "erase";
   let tail: Promise<unknown> = Promise.resolve();
   function enqueue<T>(kind: Kind, call: () => Promise<T>, issued = generation): Promise<T> {
+    const afterClose = closed;
     const p = tail.then(async () => {
+      if (afterClose) throw new Error("storage: closed; another tab has the database");
       while (allHold) await allHold;
       if (kind === "write") {
         if (refused) throw refused;
@@ -315,6 +319,8 @@ function openAccount(
   function check(answer: NetworkAnswer): Promise<KeyCheck> {
     const run = checking.then(async (): Promise<KeyCheck> => {
       if (checked) return checked;
+      // Closed: the database is another tab's, and only that tab may re-key, switch or delete it.
+      if (closed) return { status: "unchecked" };
       const { dataKey, serverId: answered } = answer;
       if (dataKey === null || answered === null) {
         releasePulls();
@@ -358,6 +364,7 @@ function openAccount(
   /** The session, then /sync/info, then check(); a failure to reach either counts as no answer. */
   async function recheck(): Promise<KeyCheck> {
     if (checked) return checked;
+    if (closed) return { status: "unchecked" };
     let answer: NetworkAnswer = { dataKey: null, serverId: null };
     let cause: "network" | "server" = "server";
     try {
@@ -384,6 +391,8 @@ function openAccount(
       return serverId;
     },
     async destroy() {
+      // After close the database is the active tab's; its own sign-out deletes it.
+      if (closed) return;
       destroyed = true;
       try {
         await storage.erase();
@@ -410,6 +419,15 @@ function openAccount(
       if (!refused || !switched) return;
       refused = null;
       generation += 1;
+    },
+    close() {
+      if (closed) return Promise.resolve();
+      // Queued behind every call already made; every later call rejects.
+      const done = enqueue("read", async () => db.close());
+      closed = true;
+      // Pull commits held for an offline key check join the lane behind the close, and reject.
+      releasePulls();
+      return done;
     },
   };
 }

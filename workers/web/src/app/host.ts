@@ -160,6 +160,14 @@ export interface OpenedStorage {
    * old server; a write issued before the call never lands. Does nothing otherwise.
    */
   acknowledgeWrongServer(): void;
+  /**
+   * Hands the database to another tab: closes it after every call already
+   * made, keeping what is stored (the unsent edits included) for that tab to
+   * open. Every later call rejects, and no later key check or sign-out touches
+   * the database. A sign-out already in flight finishes first, and when it
+   * signs out it deletes the database instead.
+   */
+  close(): Promise<void>;
 }
 
 /** What the network said about the stored key and server. */
