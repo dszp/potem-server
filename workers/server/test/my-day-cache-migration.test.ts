@@ -98,8 +98,8 @@ describe("write-through RPC methods", () => {
         )
         .one();
       expect(row.committed_day).toBe("2026-05-27");
-      expect(row.committed_order).toBe("2026-05-27T05:00:00Z");
-      expect(row.order_datetime).toBe("2026-05-27T03:00:00Z");
+      expect(row.committed_order).toBe("2026-05-27T05:00:00.0000000Z");
+      expect(row.order_datetime).toBe("2026-05-27T03:00:00.0000000Z");
       expect(row.postponed_day).toBeNull();
     });
   });
@@ -122,8 +122,8 @@ describe("write-through RPC methods", () => {
         )
         .one();
       expect(row.committed_day).toBe("2026-05-27");
-      expect(row.committed_order).toBe("2026-05-27T06:00:00Z");
-      expect(row.order_datetime).toBe("2026-05-27T03:00:00Z");
+      expect(row.committed_order).toBe("2026-05-27T06:00:00.0000000Z");
+      expect(row.order_datetime).toBe("2026-05-27T03:00:00.0000000Z");
     });
   });
 
@@ -152,7 +152,7 @@ describe("write-through RPC methods", () => {
       expect(row.committed_day).toBeNull();
       expect(row.committed_order).toBeNull();
       expect(row.postponed_day).toBeNull();
-      expect(row.order_datetime).toBe("2026-05-27T03:00:00Z");
+      expect(row.order_datetime).toBe("2026-05-27T03:00:00.0000000Z");
     });
   });
 

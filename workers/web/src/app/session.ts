@@ -261,6 +261,8 @@ type WatchedSession = Pick<
   | "signedOut"
 >;
 
+
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /**
  * Runs the session's clock while the page is open:
  *
@@ -344,7 +346,9 @@ export function watchSession(
       return;
     }
     const next = Math.min(limits.endsAt, session.lastActivity + limits.idleMs, refreshing ? Infinity : refreshAt);
-    timer = setTimeout(check, Math.max(0, next - now));
+    // A browser runs a timer longer than 2^31-1 ms (about 24.8 days) at once,
+    // which would spin this check; a capped wait just re-arms when it fires.
+    timer = setTimeout(check, Math.min(Math.max(0, next - now), MAX_TIMER_MS));
   }
 
   const onActivity = () => {

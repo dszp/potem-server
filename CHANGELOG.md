@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1] – 2026-11-28
+
+### Fixed
+- **Order values sort the same as text and as time.** The server stored and sent order values
+  in mixed forms: Substrate's seven fractional digits, To Do's whole-second `CommittedOrder`
+  and three-digit values from this server. Compared as text, `…:17.5Z` sorts before `…:17Z`,
+  which misplaced tasks in My Day, in the server's own My Day order and in the clients' text
+  sorts. Every order value (`order`, `committed_order`, a step's `order`, `sort_key`) is now
+  stored and sent as UTC with seven fractional digits (`2026-11-28T23:10:17.0000000Z`).
+  Migration 14 rewrites the stored values and logs each changed row, so devices get the new
+  form on their next pull. Values sent to Microsoft are unchanged.
+- Web client: a session limit (`WEB_SESSION_MAX_HOURS` or `WEB_SESSION_IDLE_MINUTES`) longer than
+  about 24.8 days no longer makes the page's sign-out check run in a loop. Browsers run a timer
+  longer than 2^31-1 ms at once, so the check now waits at most that long and re-arms.
+
 ## [0.21.0] – 2026-11-28
 
 ### Added
