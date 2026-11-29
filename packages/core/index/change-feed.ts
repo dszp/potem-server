@@ -128,7 +128,18 @@ export function buildTasks(sql: SqlDb, taskIds: string[], timeZone: string): Map
   for (let i = 0; i < taskIds.length; i += IN_CHUNK) {
     const chunk = taskIds.slice(i, i + IN_CHUNK);
     const ph = inPlaceholders(chunk.length);
-    tasks.push(...sql.exec(`SELECT ${TASK_FEED_COLUMNS} FROM tasks WHERE task_id IN (${ph})`, ...chunk).toArray());
+    // A task in an excluded list is never in the feed (section 1.2). A Graph
+    // mirror holds no such rows; a local index keeps them (the only copy) and
+    // they go out as deletions until the list is switched back on.
+    tasks.push(
+      ...sql
+        .exec(
+          `SELECT ${TASK_FEED_COLUMNS} FROM tasks WHERE task_id IN (${ph})
+              AND list_id NOT IN (SELECT list_id FROM lists WHERE sync = 'excluded')`,
+          ...chunk,
+        )
+        .toArray(),
+    );
     steps.push(...sql.exec(`SELECT * FROM checklist_items WHERE task_id IN (${ph}) ORDER BY created_at, item_id`, ...chunk).toArray());
     links.push(...sql.exec(`SELECT * FROM linked_resources WHERE task_id IN (${ph}) ORDER BY link_id`, ...chunk).toArray());
     atts.push(...sql.exec(`SELECT * FROM attachments WHERE task_id IN (${ph}) ORDER BY attachment_id`, ...chunk).toArray());

@@ -3335,7 +3335,7 @@ class ToDoTools implements TokenProvider {
                   cache_status: scan.status,
                   stale,
                   ...notMirroredFields(
-                    lists
+                    (await this.#localMode() ? [] : lists)
                       .filter((l) => l.sync === "excluded")
                       .map((l) => ({ list_id: l.list_id, display_name: l.display_name })),
                     MY_DAY_NOT_MIRRORED_NOTE,
@@ -3598,8 +3598,10 @@ class ToDoTools implements TokenProvider {
   // The excluded lists among `listIds`, by the setting stored in the index
   // (what is actually mirrored). Empty when no filter was given: an unfiltered
   // read never promised those lists.
+  // A local index keeps an excluded list's tasks (it is their only copy) and
+  // the tools read them, so nothing is reported missing there.
   async #notMirrored(listIds: string[] | undefined): Promise<NotMirrored> {
-    if (!listIds || listIds.length === 0) return [];
+    if (!listIds || listIds.length === 0 || (await this.#localMode())) return [];
     let roster: ListRow[] = [];
     try {
       roster = await this.#index().listLists();
