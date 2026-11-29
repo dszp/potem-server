@@ -40,7 +40,10 @@ export interface SyncStorage {
   /**
    * Deletes rows, cursor, mutations and meta (sign-out). Final: every later
    * commit or setMeta on this instance rejects and stores nothing, so a write
-   * still in flight at sign-out can't put the account's data back.
+   * still in flight at sign-out can't put the account's data back. It is also
+   * ordered after every write already issued: an implementation queues it
+   * behind open transactions or aborts them, so nothing an earlier commit
+   * wrote survives it.
    */
   erase(): Promise<void>;
   /** Small per-account values (client_id, server_id); null when unset. */
