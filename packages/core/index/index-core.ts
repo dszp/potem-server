@@ -419,8 +419,8 @@ export class IndexCore implements TokenProvider {
   // Both sync entry points call this first; a mismatch is logged and sync skipped.
   // A local index has nothing to sync, mismatch or not.
   async #syncRefused(): Promise<boolean> {
-    if (await this.#isLocal()) return true;
     const s = await this.syncSource();
+    if (s.stored === "local") return true;
     if (!s.mismatch) return false;
     log.warn("sync_source_mismatch", { stored: s.stored, configured: s.configured });
     return true;
@@ -3081,7 +3081,14 @@ export class IndexCore implements TokenProvider {
   // REVIEW (post-Phase 5): once more pieces land, revisit whether to kick an
   // immediate ensureSyncing() after token storage for a prompter re-baseline,
   // and whether multi-account keying changes this single-instance assumption.
+  //
+  // Refused in local mode: the index is the only copy of the owner's tasks, so
+  // a wipe would lose them for good. The auth callback refuses another account
+  // first (owner_mismatch); this guard holds for any other caller.
   async resetIdentity(): Promise<void> {
+    if (await this.#isLocal()) {
+      throw new Error("identity_reset_refused: in local mode the index holds the only copy of the tasks");
+    }
     this.#identityGeneration++; // H4: invalidate any in-flight token refresh (first)
     this.#refreshInFlight = {};
     this.#refreshChain = Promise.resolve();

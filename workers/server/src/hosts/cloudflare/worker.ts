@@ -6,7 +6,7 @@ import { buildOAuthFront } from "./oauth";
 import { handleUpload } from "@potem/core/upload/handler";
 import { handleDownload } from "@potem/core/upload/download-handler";
 import { handleWebhook } from "@potem/core/subscriptions/webhook-handler";
-import { VERSION } from "@potem/core/version";
+import { healthResponse } from "@potem/core/health";
 import { handleAppleAssociation } from "@potem/core/auth/apple-association";
 import { sweepBlobs } from "@potem/core/blobs";
 import { log } from "@potem/core/log";
@@ -20,18 +20,8 @@ export default {
     const url = new URL(req.url);
     const app = appEnv(env);
 
-    if (url.pathname === "/health") {
-      // A stored sync source that disagrees with SYNC_SOURCE means no sync is
-      // running; report it as down rather than healthy.
-      const source = await ownerIndex(app).syncSource();
-      const body = source.mismatch
-        ? { ok: false, service: "mstodo-mcp", version: VERSION, error: "sync_source_mismatch", stored: source.stored, configured: source.configured }
-        : { ok: true, service: "mstodo-mcp", version: VERSION, source: source.stored };
-      return new Response(JSON.stringify(body), {
-        status: source.mismatch ? 503 : 200,
-        headers: { "content-type": "application/json" },
-      });
-    }
+    // 503 on a sync source mismatch or an index (Durable Object) error.
+    if (url.pathname === "/health") return healthResponse(app);
 
     // The app's Associated Domains file (docs/SYNC-API.md section 8); null
     // unless APPLE_TEAM_ID and APPLE_BUNDLE_IDS are set.

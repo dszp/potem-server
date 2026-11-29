@@ -6,10 +6,9 @@ import { createMcpServer } from "@potem/core/mcp/server";
 import { handleUpload, json } from "@potem/core/upload/handler";
 import { handleDownload } from "@potem/core/upload/download-handler";
 import { handleWebhook } from "@potem/core/subscriptions/webhook-handler";
-import { VERSION } from "@potem/core/version";
+import { healthResponse } from "@potem/core/health";
 import { handleAppleAssociation } from "@potem/core/auth/apple-association";
 import { log } from "@potem/core/log";
-import { ownerIndex } from "@potem/core/owner-index";
 import { oauthFront, type McpHandler } from "../shared/oauth";
 import { parsePublicOrigin, type NodeEnv } from "./env";
 import { bodyCapFor, limitBody, tooLarge } from "./body-limit";
@@ -104,16 +103,7 @@ export function createHandler(env: NodeEnv, options: { publicOrigin: string }) {
   async function fetch(incoming: Request): Promise<Response> {
     const rewritten = toPublicOrigin(incoming, publicOrigin);
     const url = new URL(rewritten.url);
-    if (url.pathname === "/health") {
-      const source = await ownerIndex(env).syncSource();
-      if (source.mismatch) {
-        return Response.json(
-          { ok: false, service: "mstodo-mcp", version: VERSION, host: "node", error: "sync_source_mismatch", stored: source.stored, configured: source.configured },
-          { status: 503 },
-        );
-      }
-      return Response.json({ ok: true, service: "mstodo-mcp", version: VERSION, host: "node", source: source.stored });
-    }
+    if (url.pathname === "/health") return healthResponse(env, { host: "node" });
 
     // Core's upload handler buffers the whole form (up to ~61 MiB) before it
     // can read a token from the body, so a token-less POST would cost that

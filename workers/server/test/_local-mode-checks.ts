@@ -454,6 +454,19 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       }
     }
     out["token methods throw unavailable_in_local_mode"] = refused.length === 0 || refused.join("; ");
+
+    // resetIdentity wipes the index; in local mode that is the only copy.
+    const L = sid(70);
+    await core.applyLocal({ op: "list.create", sid: L, name: "Keep" });
+    let reset: string;
+    try {
+      await core.resetIdentity();
+      reset = "returned";
+    } catch (e) {
+      reset = String(e);
+    }
+    out["resetIdentity refuses in local mode and keeps the data"] =
+      (reset.includes("identity_reset_refused") && live<FeedList>(core, "list", L)?.name === "Keep") || reset;
   }
 
   return out;

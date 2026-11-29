@@ -63,6 +63,28 @@ describe("handleWebhook", () => {
     await settle(); // the deferred lifecycle path settles without throwing through
   });
 
+  // Graph retries a notification it doesn't see acked in time; an index that
+  // can't answer which source it runs must not turn into an error here.
+  it("acks with 202 when the index can't report its sync source", async () => {
+    const { ctx, settle } = ctxStub();
+    const processed: unknown[] = [];
+    const index = {
+      syncSource: () => Promise.reject(new Error("index down")),
+      onChangeNotification: async (changes: unknown[]) => (processed.push(...changes), { accepted: changes.length, rejected: 0 }),
+    };
+    const failing = { ...env, ownerIndex: () => index } as unknown as typeof env;
+    const req = new Request("https://x/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: [{ subscriptionId: "SUB1", clientState: "good" }] }),
+    });
+    const res = await handleWebhook(req, failing, ctx);
+    expect(res!.status).toBe(202);
+    await settle();
+    // Treated as Graph mode: the notification is still processed.
+    expect(processed).toHaveLength(1);
+  });
+
   it("returns 202 for an unparseable body (never makes Graph retry on our parse error)", async () => {
     const { ctx } = ctxStub();
     const req = new Request("https://x/webhook", {

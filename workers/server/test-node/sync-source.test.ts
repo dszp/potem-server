@@ -81,3 +81,13 @@ describe("sync source /health (node)", () => {
     });
   });
 });
+
+describe("/health when the index can't answer (node)", () => {
+  it("answers 503 index_unavailable instead of throwing", async () => {
+    const { env } = buildNodeEnv(openDatabase(":memory:"), vars);
+    const broken = { ...env, ownerIndex: () => ({ syncSource: () => Promise.reject(new Error("index down")) }) } as unknown as typeof env;
+    const res = await createHandler(broken, { publicOrigin: ORIGIN }).fetch(new Request("http://localhost/health"));
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ ok: false, service: "mstodo-mcp", host: "node", error: "index_unavailable" });
+  });
+});
