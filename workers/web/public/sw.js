@@ -17,8 +17,17 @@ const SHELL = "/index.html";
 /** The host redirects /index.html to /, and a redirect is never stored: the shell is fetched from / and kept under /index.html. */
 const fetchPath = (path) => (path === SHELL ? "/" : path);
 
+// The files from public/ the install caches beside the bundle (vite.config.ts
+// lists the same ones). They are served network first and from the cache only
+// when the network rejects, so an offline start still has the saved theme,
+// icons and manifest while an online one always sees the current copy.
+const PUBLIC_FILES = new Set(["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"]);
+
 /** Whether a response may be kept: a plain 200 that did not arrive by redirect. */
 const storable = (res) => res.status === 200 && !res.redirected && res.type !== "opaqueredirect";
+
+/** A hashed asset is never HTML: the host answers a missing one with the page, which must not be kept under the asset's URL. */
+const isHtml = (res) => /^text\/html\b/i.test(res.headers.get("content-type") || "");
 
 async function install() {
   const listRes = await fetch("/sw-assets.json", { cache: "reload" });
@@ -46,7 +55,7 @@ async function hashedAsset(request) {
   const hit = await cache.match(request);
   if (hit) return hit;
   const res = await fetch(request);
-  if (storable(res)) await cache.put(request, res.clone());
+  if (storable(res) && !isHtml(res)) await cache.put(request, res.clone());
   return res;
 }
 
@@ -57,6 +66,17 @@ async function navigation(request) {
     const cache = await caches.open(CACHE);
     const shell = await cache.match(SHELL);
     if (shell) return shell;
+    throw e;
+  }
+}
+
+async function networkFirst(request) {
+  try {
+    return await fetch(request);
+  } catch (e) {
+    const cache = await caches.open(CACHE);
+    const hit = await cache.match(request);
+    if (hit) return hit;
     throw e;
   }
 }
@@ -79,4 +99,5 @@ self.addEventListener("fetch", (event) => {
   if (under(url.pathname, "/bff") || under(url.pathname, "/auth")) return;
   if (request.mode === "navigate") return event.respondWith(navigation(request));
   if (url.pathname.startsWith("/assets/")) return event.respondWith(hashedAsset(request));
+  if (PUBLIC_FILES.has(url.pathname)) return event.respondWith(networkFirst(request));
 });

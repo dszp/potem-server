@@ -244,4 +244,78 @@ describe("sw.js fetch", () => {
     expect(files.has("/assets/moved.js")).toBe(false);
     expect(files.has("/assets/missing.js")).toBe(false);
   });
+
+  it("serves a hashed asset's HTML fallback without storing it as the asset", async () => {
+    const sw = load(builtNetwork({ "/assets/gone-1.js": () => new Response("<!doctype html>", { headers: { "content-type": "text/html; charset=utf-8" } }) }));
+    await sw.dispatch("install", {});
+    const res = await (await sw.fetchEvent("/assets/gone-1.js")).responded!;
+    expect(await res.text()).toBe("<!doctype html>");
+    expect(shellCache(sw.caches).files.has("/assets/gone-1.js")).toBe(false);
+  });
+
+  it("passes an opaque redirect through unstored, for an asset", async () => {
+    const opaque = () => Object.defineProperties(new Response(null), { type: { value: "opaqueredirect" }, status: { value: 0 } });
+    const sw = load(builtNetwork({ "/assets/o.js": opaque }));
+    await sw.dispatch("install", {});
+    const res = await (await sw.fetchEvent("/assets/o.js")).responded!;
+    expect(res.type).toBe("opaqueredirect");
+    expect(shellCache(sw.caches).files.has("/assets/o.js")).toBe(false);
+  });
+
+  it("passes an opaque redirect through unchanged, for a navigation", async () => {
+    const opaque = Object.defineProperties(new Response(null), { type: { value: "opaqueredirect" }, status: { value: 0 } });
+    const sw = load(builtNetwork({ "/some/page": () => opaque }));
+    await sw.dispatch("install", {});
+    const request = new Proxy(new Request(new URL("/some/page", ORIGIN)), { get: (t, p) => (p === "mode" ? "navigate" : (t as any)[p] instanceof Function ? (t as any)[p].bind(t) : (t as any)[p]) });
+    const { responded } = await sw.dispatch("fetch", { request });
+    expect(await responded!).toBe(opaque);
+    for (const s of sw.caches.stores.values()) expect(s.has("/some/page")).toBe(false);
+  });
 });
+
+describe("sw.js shell files", () => {
+  const SHELL_FILES = ["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"];
+
+  it("serves each from the cache when the network rejects, so an offline start keeps the saved theme", async () => {
+    let offline = false;
+    const net = builtNetwork();
+    const sw = load(async (r) => (offline ? Promise.reject(new TypeError("network")) : net(r)));
+    await sw.dispatch("install", {});
+    offline = true;
+    for (const f of ["/theme.js", "/icon-192.png", "/manifest.webmanifest"]) {
+      const { responded } = await sw.fetchEvent(f);
+      expect(responded, f).not.toBeNull();
+    }
+    // theme.js is in the fake list; the others are cached by the same install when listed.
+    const res = await (await sw.fetchEvent("/theme.js")).responded!;
+    expect(await res.text()).toBe("body of /theme.js");
+  });
+
+  it("prefers the network when it answers, passing the response through unchanged", async () => {
+    const sw = load(builtNetwork({ "/theme.js": () => new Response("fresh", { status: 200 }) }));
+    await sw.dispatch("install", {});
+    const res = await (await sw.fetchEvent("/theme.js")).responded!;
+    expect(await res.text()).toBe("fresh");
+  });
+
+  it("passes a network error status through rather than the cached copy", async () => {
+    const sw = load(builtNetwork());
+    await sw.dispatch("install", {});
+    const sw2 = load(builtNetwork({ "/theme.js": () => new Response("no", { status: 503 }) }));
+    await sw2.dispatch("install", {}).catch(() => {});
+    sw2.caches.stores.set("potem-shell-__ASSET_HASH__", sw.caches.stores.get("potem-shell-__ASSET_HASH__")!);
+    const res = await (await sw2.fetchEvent("/theme.js")).responded!;
+    expect(res.status).toBe(503);
+  });
+
+  it("names every shell file the build adds beside the bundle", () => {
+    for (const f of SHELL_FILES) expect(SOURCE, f).toContain(`"${f}"`);
+  });
+
+  it("rethrows when the network rejects and nothing is cached", async () => {
+    const sw = load(async () => Promise.reject(new TypeError("network")));
+    const { responded } = await sw.fetchEvent("/icon-512.png");
+    await expect(responded!).rejects.toBeInstanceOf(TypeError);
+  });
+});
+

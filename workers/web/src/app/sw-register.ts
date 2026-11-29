@@ -58,6 +58,12 @@ export function createUpdates(nav: Navigator, reload: () => void): UpdateWatch {
     },
     apply() {
       if (!waiting) return;
+      // A leave prompt the person cancelled left this page open under a worker
+      // that already took over: no controller change is coming, so reload now.
+      if (waiting.state === "activated" || nav.serviceWorker?.controller === waiting) {
+        reload();
+        return;
+      }
       applying = true;
       waiting.postMessage({ type: "skip_waiting" });
     },

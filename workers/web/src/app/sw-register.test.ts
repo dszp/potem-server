@@ -146,6 +146,33 @@ describe("createUpdates", () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
+  it("reloads at once on a second press when the new worker already controls the page", async () => {
+    const waiting = fakeWorker();
+    const t = fakeNav({ waiting });
+    const reload = vi.fn();
+    const updates = createUpdates(t.nav, reload);
+    await settle();
+    updates.apply();
+    waiting.state = "activated";
+    t.controllerChange();
+    expect(reload).toHaveBeenCalledTimes(1);
+    // The leave prompt was cancelled; no further controller change will come.
+    updates.apply();
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
+  it("reloads at once when the waiting worker is already the controller", async () => {
+    const waiting = fakeWorker();
+    const t = fakeNav({ waiting });
+    (t.nav.serviceWorker as any).controller = waiting;
+    const reload = vi.fn();
+    const updates = createUpdates(t.nav, reload);
+    await settle();
+    updates.apply();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(waiting.posted).toEqual([]);
+  });
+
   it("apply with nothing waiting does nothing", async () => {
     const t = fakeNav();
     const reload = vi.fn();

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "vite";
@@ -138,4 +138,33 @@ it("links the manifest from the head", async () => {
   const outputs = (Array.isArray(out) ? out : [out]).flatMap((o) => ("output" in o ? o.output : []));
   const html = String((outputs.find((o) => o.fileName === "index.html") as { source: string | Uint8Array }).source);
   expect(html.slice(0, html.indexOf("</head>"))).toMatch(/<link rel="manifest" href="\/manifest\.webmanifest"/);
+});
+
+// The teal icons aren't in the list the worker caches (a teal deployment serves
+// them under the blue names), but a change to them alone must still give the
+// worker new bytes, so the browser installs it and the old cache goes.
+it("changes the stamp when only the teal icons change", async () => {
+  const publicDir = new URL("./public", import.meta.url).pathname;
+  const stamp = async (edit: (dir: string) => void) => {
+    const work = mkdtempSync(join(tmpdir(), "potem-web-pub-"));
+    const outDir = mkdtempSync(join(tmpdir(), "potem-web-build-"));
+    try {
+      cpSync(publicDir, join(work, "public"), { recursive: true });
+      edit(join(work, "public"));
+      await build({
+        configFile: new URL("./vite.config.ts", import.meta.url).pathname,
+        logLevel: "silent",
+        publicDir: join(work, "public"),
+        build: { outDir, emptyOutDir: true },
+      });
+      return /ASSET_HASH = "([0-9a-f]+)"/.exec(readFileSync(join(outDir, "sw.js"), "utf8"))![1];
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  };
+  const same = await stamp(() => {});
+  expect(await stamp(() => {})).toBe(same);
+  const changed = await stamp((dir) => appendFileSync(join(dir, "icons/teal/icon-192.png"), "x"));
+  expect(changed).not.toBe(same);
 });
