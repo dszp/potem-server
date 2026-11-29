@@ -68,7 +68,7 @@ export async function syncMutations(
     .hold((writes) => {
       const ctx = opsContext({ env, graph, index, substrate, accessToken: tokens.getAccessToken, writes, source });
       const budgetMs = Math.max(BATCH_TIME_BUDGET_MS - (Date.now() - started), 0);
-      return applyBatch(index, syncExecutor(ctx), batch, principal, { budgetMs });
+      return applyBatch(index, syncExecutor(ctx), batch, principal, { budgetMs, client: props?.client });
     })
     .then(
       (out) => out,

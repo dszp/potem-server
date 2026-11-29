@@ -10,6 +10,7 @@ import { API_PATH, handleApiRequest, handlePublicApiRequest } from "@potem/core/
 import { refuseApiRequest } from "@potem/core/auth/grant";
 import type { AppEnv } from "@potem/core/ports";
 import type { Props } from "@potem/core/types";
+import { clientStamp, sameStamp } from "@potem/core/auth/client-stamp";
 import { authHandler, isAuthUiPath, type ProviderEnv } from "./auth-handler";
 import { accessRefusalResponse, checkAccess } from "@potem/core/auth/access";
 import {
@@ -72,8 +73,18 @@ export interface McpHandler<E> {
 export function authorizationServerOptions<E>(opts: {
   origin: string;
   toAppEnv: (env: E) => AppEnv;
+  // The client's registered client_name, for the token's client stamp. A
+  // failed lookup stamps the id alone.
+  lookupClientName?: (env: E, clientId: string) => Promise<string | null>;
 }): OAuthAuthorizationServerOptions<E> {
-  const { origin, toAppEnv } = opts;
+  const { origin, toAppEnv, lookupClientName } = opts;
+  // Props with the client stamp (types.ts Props.client) for this token, or
+  // null when the grant already carries the same stamp.
+  const stamped = async (env: E, clientId: string, grantId: string, props: Record<string, unknown>) => {
+    const name = await lookupClientName?.(env, clientId).catch(() => null);
+    const client = await clientStamp(clientId, grantId, name);
+    return sameStamp(props.client as Props["client"], client) ? null : { ...props, client };
+  };
   const mcpResource = `${origin}${MCP_PATH}`;
   return {
     issuer: origin,
@@ -86,7 +97,7 @@ export function authorizationServerOptions<E>(opts: {
     accessTokenTTL: ACCESS_TOKEN_TTL_SEC,
     refreshTokenTTL: REFRESH_TOKEN_TTL_SEC,
     refreshTokenIdleTTL: REFRESH_TOKEN_IDLE_TTL_SEC,
-    tokenExchangeCallback: async ({ grantType, props, env }) => {
+    tokenExchangeCallback: async ({ grantType, props, env, clientId, grantId }) => {
       // A grant from /app/signin carries the handle of a stored Cloudflare
       // Access token (app-signin.ts). At code redemption it moves out of the
       // grant into this request's slot, and the front adds the token to the
@@ -95,7 +106,11 @@ export function authorizationServerOptions<E>(opts: {
         const { [HANDOFF_PROP]: handle, ...rest } = props as Record<string, unknown>;
         const slot = (env as { [HANDOFF_SLOT]?: HandoffSlot })[HANDOFF_SLOT];
         if (slot) slot.handle = handle as string;
-        return { newProps: rest };
+        return { newProps: (await stamped(env, clientId, grantId, rest)) ?? rest };
+      }
+      if (grantType === "authorization_code" && props) {
+        const next = await stamped(env, clientId, grantId, props as Record<string, unknown>);
+        return next ? { newProps: next } : undefined;
       }
       if (grantType !== "refresh_token") return;
       const refusal = await grantRefusal(toAppEnv(env), props as Partial<Props>);
@@ -104,6 +119,11 @@ export function authorizationServerOptions<E>(opts: {
         // client start a fresh authorization instead of retrying.
         log.warn("mcp_refresh_refused", { reason: refusal });
         throw new OAuthError("invalid_grant", { description: refusalDescription(refusal) });
+      }
+      // A grant from before the stamp gains it here, at its next refresh.
+      if (props) {
+        const next = await stamped(env, clientId, grantId, props as Record<string, unknown>);
+        if (next) return { newProps: next };
       }
     },
     // Named fields only. The library's `internal.detail` may carry a caught
@@ -141,7 +161,13 @@ export function oauthFront<E>(opts: {
   socketHandler?: (req: Request, env: E, grant: { exp: number }) => Promise<Response>;
 }) {
   const { origin, mcpHandler, toAppEnv, socketHandler } = opts;
-  const authorizationServer = new OAuthAuthorizationServer<E>(authorizationServerOptions({ origin, toAppEnv }));
+  const authorizationServer: OAuthAuthorizationServer<E> = new OAuthAuthorizationServer<E>(
+    authorizationServerOptions({
+      origin,
+      toAppEnv,
+      lookupClientName: async (env, id) => (await authorizationServer.getOAuthApi(env).lookupClient(id))?.clientName ?? null,
+    }),
+  );
   const validateToken = (env: E) => async (resource: string, token: string) => {
     const valid = await authorizationServer.validateToken<Props>(resource, token, env);
     // The resource server answers a refused token with a bare 401 and, unlike

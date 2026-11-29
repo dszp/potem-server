@@ -54,4 +54,20 @@ describe("mutation log", () => {
     ]);
     for (const secret of ["Secret plans", "Other secret", "owner@example.com"]) expect([secret, text.includes(secret)]).toEqual([secret, false]);
   });
+
+  it("names the app install and sign-in from the token's client stamp", async () => {
+    const db = openDatabase(":memory:");
+    const state = stateStore(db);
+    const c = new IndexCore({ sql: sqlDb(db), transact: transactor(db), state, alarms: state, env: { TIMEZONE: "UTC" } as never });
+    c.bootstrap();
+    const lines: Array<Record<string, unknown>> = [];
+    vi.spyOn(console, "info").mockImplementation((s: string) => void lines.push(JSON.parse(s)));
+    const exec: Executor = async () => ({ ok: true, graphId: "G-A" });
+    const at = new Date().toISOString();
+    const client = { id: "client-iphone", name: "Potem", session: "0123456789abcdef" };
+    await applyBatch(storeOf(c), exec, { mutations: [{ id: "m1", at, op: "list.create", sid: A, fields: { name: "n" } }] }, "p", { client });
+    expect(lines.filter((l) => l.event === "mutation")).toEqual([
+      { level: "info", event: "mutation", op: "list.create", mutation_id: "m1", sid: A, status: "applied", client_id: "client-iphone", client_name: "Potem", session: "0123456789abcdef" },
+    ]);
+  });
 });

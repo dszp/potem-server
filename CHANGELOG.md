@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client sent can be read back from the Workers logs. It logs no field values and not the
   caller's identity, and a mutation that fails validation logs only values shaped like an op
   or an id.
+- **Tokens name the app install and sign-in that hold them.** Each token issue and refresh
+  stamps the grant with its OAuth client's id (one per app install, since every browser and
+  device registers its own client), its registered `client_name` when that is short printable
+  text, and `session`, a hash of the grant id that stays the same across refreshes. The
+  `mutation` log line carries them as `client_id`, `client_name` and `session`. A grant from an
+  earlier version gains the stamp at its next refresh.
 
 ### Changed
 - Web client: the app reaches the BFF, the session and the page's platform APIs only through a
