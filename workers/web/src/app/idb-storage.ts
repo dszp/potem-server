@@ -191,8 +191,18 @@ function accountStorage(db: IDBDatabase, env: AccountDbEnv, key: CryptoKey, shar
         return { cursor: cursorValue, complete: completeValue, rows, outbox };
       }),
 
-    commit: (c) =>
-      run(async () => {
+    commit: (input) => {
+      // Copied at call time, as memoryStorage does: the body runs later in the
+      // queue, and a caller may change its objects before then. A JSON round
+      // trip keeps a bad id bad (7 stays 7, a missing one stays missing), so
+      // validation of the copy still refuses it.
+      let c: Commit;
+      try {
+        c = JSON.parse(JSON.stringify(input)) as Commit;
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return run(async () => {
         refuseAfterErase();
         validate(c);
         const rowsIn = c.rows ?? [];
@@ -268,7 +278,8 @@ function accountStorage(db: IDBDatabase, env: AccountDbEnv, key: CryptoKey, shar
             });
           }
         });
-      }),
+      });
+    },
 
     // Queued behind every call made before it, so nothing an earlier commit
     // writes survives; marks the AccountDb erased, so every instance's later

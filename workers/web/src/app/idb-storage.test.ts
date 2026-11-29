@@ -51,18 +51,7 @@ async function setUp(opts: { idb?: IDBFactory; subtle?: SubtleCrypto } = {}) {
   return { idb, db, k, storage: db.storage(k.key) };
 }
 
-/** A SyncStorage that waits for `opening` before each call: the contract's `make` is synchronous. */
-function whenOpen(opening: Promise<SyncStorage>): SyncStorage {
-  return {
-    load: async () => (await opening).load(),
-    commit: async (c) => (await opening).commit(c),
-    erase: async () => (await opening).erase(),
-    meta: async (k) => (await opening).meta(k),
-    setMeta: async (k, v) => (await opening).setMeta(k, v),
-  };
-}
-
-describeStorageContract("idbStorage", () => whenOpen(setUp().then((s) => s.storage)));
+describeStorageContract("idbStorage", async () => (await setUp()).storage);
 
 function task(id: string, title: string, seq = 1): FeedChange {
   return { kind: "task", id, seq, deleted: false, data: { title } } as unknown as FeedChange;
