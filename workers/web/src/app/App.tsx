@@ -21,7 +21,8 @@ import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx"
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
-import { type Host, SignedOutError } from "./host.ts";
+import type { Host } from "./host.ts";
+import { type StartState, type StorageGate, createStart } from "./start.ts";
 
 export interface AppDeps {
   host: Host;
@@ -29,6 +30,8 @@ export interface AppDeps {
   loader: Loader;
   editing: Editing;
   appearance: Appearance;
+  /** The check that the saved data is this server's; the first pull waits for it. */
+  gate: StorageGate;
 }
 
 export const AppContext = createContext<AppDeps | null>(null);
@@ -39,31 +42,38 @@ function useApp(): AppDeps {
   return deps;
 }
 
-type Status = "loading" | "signed_out" | "error" | "ready";
+type State = StartState | { status: "signed_out" };
 
 export function App() {
-  const { host, loader } = useApp();
+  const { host, loader, gate } = useApp();
   const { session } = host;
-  const [status, setStatus] = useState<Status>(session.signedOut ? "signed_out" : "loading");
+  // Saved rows show at once; start.ts reaches the network after the first render.
+  const [state, setState] = useState<State>(() =>
+    session.signedOut ? { status: "signed_out" } : loader.hydrated() ? { status: "ready", offline: false } : { status: "loading" },
+  );
+  const status = state.status;
+  const offline = state.status === "ready" && state.offline;
 
-  useEffect(() => session.onSignedOut(() => setStatus("signed_out")), [session]);
+  useEffect(() => session.onSignedOut(() => setState({ status: "signed_out" })), [session]);
 
-  const start = useCallback(async () => {
-    setStatus("loading");
-    try {
-      if (!(await session.ensureFresh())) return; // onSignedOut has set the status
-      await loader.load();
-      if (!session.signedOut) setStatus("ready");
-    } catch (e) {
-      if (e instanceof SignedOutError || session.signedOut) return;
-      console.error("loading failed", e);
-      setStatus("error");
-    }
-  }, [session, loader]);
+  const starter = useMemo(() => createStart({ session, loader, gate }, setState), [session, loader, gate]);
+  const start = useCallback(() => void starter.run(), [starter]);
 
   useEffect(() => {
-    void start();
+    start();
   }, [start]);
+
+  // Showing saved data offline: try again when the browser says the network
+  // is back, or when the window gains focus.
+  useEffect(() => {
+    if (!offline) return;
+    window.addEventListener("online", start);
+    window.addEventListener("focus", start);
+    return () => {
+      window.removeEventListener("online", start);
+      window.removeEventListener("focus", start);
+    };
+  }, [offline, start]);
 
   useEffect(() => {
     if (status !== "ready") return;
@@ -96,9 +106,15 @@ export function App() {
     case "signed_out":
       return <SignedOut />;
     case "error":
-      return <LoadFailed onRetry={() => void start()} onSignOut={() => session.signOut()} />;
+      // Storage that can't be used on this page is tried again by a page load.
+      return (
+        <LoadFailed
+          onRetry={state.reload ? () => window.location.reload() : start}
+          onSignOut={() => session.signOut()}
+        />
+      );
     case "ready":
-      return <Ready />;
+      return <Ready offline={offline} />;
   }
 }
 
@@ -161,9 +177,10 @@ function useRoute(): Route {
 /**
  * The three panes: sidebar, task list, task detail. Below 900 px one shows at
  * a time (styles.css): the detail when a task is open, else the sidebar or the
- * list, with a back control on each.
+ * list, with a back control on each. `offline`: the page shows saved data
+ * because the server didn't answer its start.
  */
-function Ready() {
+function Ready({ offline }: { offline: boolean }) {
   const { host, store, loader, editing, appearance } = useApp();
   const { session, transport } = host;
   const route = useRoute();
@@ -318,7 +335,7 @@ function Ready() {
           onClose={() => setPreview(null)}
         />
       )}
-      <EditStatus outbox={editing.outbox} notices={editing.notices} />
+      <EditStatus outbox={editing.outbox} notices={editing.notices} savedOffline={offline} />
     </div>
   );
 }

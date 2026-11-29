@@ -319,8 +319,11 @@ export function noticeText(op: Op, error: string, fields: readonly string[] = []
 /**
  * The line beside the notices while edits are unsent: Saving…, or, with the
  * browser offline, that they wait for the connection. Null when nothing waits.
+ * `savedOffline`: the page shows saved data because the server didn't answer
+ * its start; edits made meanwhile are stored, so it says that, edits or not.
  */
-export function editStatusText(unsent: boolean, online: boolean): string | null {
+export function editStatusText(unsent: boolean, online: boolean, savedOffline = false): string | null {
+  if (savedOffline) return "Offline. Edits are saved and will be sent when you reconnect.";
   if (!unsent) return null;
   return online ? "Saving…" : "Offline — changes will be sent when you reconnect.";
 }

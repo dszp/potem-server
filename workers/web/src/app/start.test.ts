@@ -1,0 +1,292 @@
+import { describe, expect, it, vi } from "vitest";
+import type { FeedChange, FeedPage } from "../sync/feed.ts";
+import { memoryStorage } from "../sync/storage.ts";
+import { MirrorStore } from "../sync/store.ts";
+import { type ApiFetch, type KeyCheck, SignedOutError } from "./host.ts";
+import { createLoader } from "./loader.ts";
+import { type StartState, type Verdict, createStart, createStorageGate } from "./start.ts";
+
+const settle = () => new Promise<void>((r) => setTimeout(r, 0));
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** An OpenedStorage's check: keyCheck settles when settle() is called; recheck() answers what the network says. */
+function fakeOpened(network: () => KeyCheck = () => ({ status: "unchecked" })) {
+  let settled: KeyCheck | null = null;
+  let resolve!: (c: KeyCheck) => void;
+  const keyCheck = new Promise<KeyCheck>((r) => (resolve = r));
+  const settleWith = (c: KeyCheck) => {
+    if (settled) return;
+    settled = c;
+    resolve(c);
+  };
+  const recheck = vi.fn(async (): Promise<KeyCheck> => {
+    if (settled) return settled;
+    const c = network();
+    if (c.status !== "unchecked") settleWith(c);
+    return c;
+  });
+  return { keyCheck, recheck, settle: settleWith };
+}
+
+function gateFor(opened: ReturnType<typeof fakeOpened> | null) {
+  const online = new EventTarget();
+  const onRekeyed = vi.fn();
+  const onServerChanged = vi.fn();
+  const gate = createStorageGate({ opened, online, onRekeyed, onServerChanged });
+  let readied = false;
+  return {
+    gate,
+    online,
+    onRekeyed,
+    onServerChanged,
+    /** Starts waiting on ready(); returns whether it has resolved so far. */
+    watchReady() {
+      void gate.ready().then(() => (readied = true));
+      return () => readied;
+    },
+  };
+}
+
+describe("createStorageGate", () => {
+  it("without storage, check() is ok and ready() resolves", async () => {
+    const g = gateFor(null);
+    expect(await g.gate.check()).toBe("ok");
+    await g.gate.ready();
+  });
+
+  it("an online open's settled check is ok at once", async () => {
+    const opened = fakeOpened();
+    opened.settle({ status: "same" });
+    const g = gateFor(opened);
+    const isReady = g.watchReady();
+    expect(await g.gate.check()).toBe("ok");
+    await settle();
+    expect(isReady()).toBe(true);
+  });
+
+  it("an offline open stays unready while the network doesn't answer, and check() says unreachable", async () => {
+    const opened = fakeOpened();
+    const g = gateFor(opened);
+    const isReady = g.watchReady();
+    expect(await g.gate.check()).toBe("unreachable");
+    expect(opened.recheck).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(isReady()).toBe(false);
+  });
+
+  it("rechecks when the browser comes back online, and is ready once the check passes", async () => {
+    let network: KeyCheck = { status: "unchecked" };
+    const opened = fakeOpened(() => network);
+    const g = gateFor(opened);
+    const isReady = g.watchReady();
+    network = { status: "same" };
+    g.online.dispatchEvent(new Event("online"));
+    expect(opened.recheck).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(isReady()).toBe(true);
+  });
+
+  it("a re-key drops the saved rows once, and is ok", async () => {
+    const opened = fakeOpened(() => ({ status: "rekeyed" }));
+    const g = gateFor(opened);
+    expect(await g.gate.check()).toBe("ok");
+    expect(await g.gate.check()).toBe("ok");
+    await g.gate.ready();
+    expect(g.onRekeyed).toHaveBeenCalledTimes(1);
+    expect(g.onServerChanged).not.toHaveBeenCalled();
+  });
+
+  it("another server's database that was replaced hands over to onServerChanged once and never readies", async () => {
+    const opened = fakeOpened(() => ({ status: "wrong_server", from: "a", to: "b", unsent: 2, switched: true }));
+    const g = gateFor(opened);
+    const isReady = g.watchReady();
+    expect(await g.gate.check()).toBe("switching");
+    expect(await g.gate.check()).toBe("switching");
+    await settle();
+    expect(g.onServerChanged).toHaveBeenCalledTimes(1);
+    expect(isReady()).toBe(false);
+  });
+
+  it.each<[string, KeyCheck]>([
+    ["a failed check", { status: "failed" }],
+    ["a server switch that couldn't open the new database", { status: "wrong_server", from: "a", to: "b", unsent: 0, switched: false }],
+  ])("%s is failed and never readies", async (_, result) => {
+    const opened = fakeOpened(() => result);
+    const g = gateFor(opened);
+    const isReady = g.watchReady();
+    expect(await g.gate.check()).toBe("failed");
+    await settle();
+    expect(isReady()).toBe(false);
+    expect(g.onServerChanged).not.toHaveBeenCalled();
+  });
+});
+
+/** A start harness: the session, loader and gate are stubs the test steers. */
+function starter(opts: { hydrated: boolean; verdict?: Verdict; load?: () => Promise<void>; ensureFresh?: () => Promise<boolean> }) {
+  const states: StartState[] = [];
+  const session = { signedOut: false, ensureFresh: vi.fn(opts.ensureFresh ?? (async () => true)) };
+  let hydrated = opts.hydrated;
+  const loader = { hydrated: () => hydrated, load: vi.fn(opts.load ?? (async () => {})) };
+  const gate = { check: vi.fn(async () => opts.verdict ?? "ok") };
+  const start = createStart({ session, loader, gate }, (s) => states.push(s));
+  return { start, states, session, loader, gate, setHydrated: (h: boolean) => (hydrated = h) };
+}
+
+describe("createStart", () => {
+  it("hydrated: ready before the network answers, then ready when the load lands", async () => {
+    const load = deferred<void>();
+    const s = starter({ hydrated: true, load: () => load.promise });
+    const run = s.start.run();
+    expect(s.states).toEqual([{ status: "ready", offline: false }]);
+    await settle();
+    expect(s.loader.load).toHaveBeenCalledTimes(1);
+    load.resolve();
+    await run;
+    expect(s.states.at(-1)).toEqual({ status: "ready", offline: false });
+  });
+
+  it("a network failure while hydrated stays ready, offline", async () => {
+    const s = starter({ hydrated: true, load: async () => Promise.reject(new TypeError("offline")) });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await s.start.run();
+    expect(s.states).toEqual([
+      { status: "ready", offline: false },
+      { status: "ready", offline: true },
+    ]);
+  });
+
+  it("an unreachable session while hydrated stays ready, offline, without loading", async () => {
+    const s = starter({ hydrated: true, ensureFresh: async () => Promise.reject(new TypeError("offline")) });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await s.start.run();
+    expect(s.states.at(-1)).toEqual({ status: "ready", offline: true });
+    expect(s.loader.load).not.toHaveBeenCalled();
+  });
+
+  it("a key check without a network answer while hydrated stays ready, offline, without loading", async () => {
+    const s = starter({ hydrated: true, verdict: "unreachable" });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await s.start.run();
+    expect(s.states.at(-1)).toEqual({ status: "ready", offline: true });
+    expect(s.loader.load).not.toHaveBeenCalled();
+  });
+
+  it("a retry while offline doesn't hide the offline state before it answers", async () => {
+    const s = starter({ hydrated: true, verdict: "unreachable" });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await s.start.run();
+    s.states.length = 0;
+    await s.start.run();
+    expect(s.states).toEqual([{ status: "ready", offline: true }]);
+  });
+
+  it("not hydrated: loading, then the error page when the load fails, as before", async () => {
+    const s = starter({ hydrated: false, load: async () => Promise.reject(new TypeError("offline")) });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await s.start.run();
+    expect(s.states).toEqual([{ status: "loading" }, { status: "error", reload: false }]);
+  });
+
+  it("not hydrated: loading, then ready", async () => {
+    const s = starter({ hydrated: false });
+    await s.start.run();
+    expect(s.states).toEqual([{ status: "loading" }, { status: "ready", offline: false }]);
+  });
+
+  it("unusable storage shows the error page, which reloads to retry, even when hydrated", async () => {
+    const s = starter({ hydrated: true, verdict: "failed" });
+    await s.start.run();
+    expect(s.states.at(-1)).toEqual({ status: "error", reload: true });
+    expect(s.loader.load).not.toHaveBeenCalled();
+  });
+
+  it("a server switch loads nothing and changes nothing: the page reloads", async () => {
+    const s = starter({ hydrated: true, verdict: "switching" });
+    await s.start.run();
+    expect(s.states).toEqual([{ status: "ready", offline: false }]);
+    expect(s.loader.load).not.toHaveBeenCalled();
+  });
+
+  it("a re-key during the check that emptied the mirror shows the error page if the load then fails", async () => {
+    const s = starter({ hydrated: true, load: async () => Promise.reject(new TypeError("offline")) });
+    s.gate.check.mockImplementation(async () => {
+      s.setHydrated(false);
+      return "ok";
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await s.start.run();
+    expect(s.states.at(-1)).toEqual({ status: "error", reload: false });
+  });
+
+  it("a sign-out stops it quietly", async () => {
+    const s = starter({ hydrated: true, load: async () => Promise.reject(new SignedOutError()) });
+    await s.start.run();
+    expect(s.states).toEqual([{ status: "ready", offline: false }]);
+  });
+
+  it("concurrent runs share one", async () => {
+    const load = deferred<void>();
+    const s = starter({ hydrated: true, load: () => load.promise });
+    const a = s.start.run();
+    const b = s.start.run();
+    await settle();
+    load.resolve();
+    await Promise.all([a, b]);
+    expect(s.loader.load).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a start from saved data, end to end", () => {
+  const list = (id: string): FeedChange => ({ kind: "list", id, seq: 1, deleted: false, data: { name: id } as never });
+  const page = (changes: FeedChange[], cursor: string): FeedPage => ({ cursor, has_more: false, changes, backfill: { remaining: 0 } });
+  const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+
+  function server() {
+    const paths: string[] = [];
+    const api: ApiFetch = async (path) => {
+      paths.push(path);
+      if (path === "sync/info") return json({ server_id: "s", timezone: "UTC", capabilities: {} });
+      return json(page([list("new")], "8"));
+    };
+    return { api, paths };
+  }
+
+  it("an online start whose check matched pulls from the saved cursor", async () => {
+    const { api, paths } = server();
+    const store = new MirrorStore();
+    store.applyPage([list("saved")]);
+    const loader = createLoader(api, store, { signedOut: false }, memoryStorage(), { cursor: "7", complete: true });
+    const opened = fakeOpened();
+    opened.settle({ status: "same" });
+    const gate = createStorageGate({ opened, online: new EventTarget(), onRekeyed: () => loader.discardSaved(), onServerChanged: () => {} });
+    const states: StartState[] = [];
+    await createStart({ session: { signedOut: false, ensureFresh: async () => true }, loader, gate }, (s) => states.push(s)).run();
+    expect(paths).toEqual(["sync/info", "sync/changes?scope=active&limit=1000&cursor=7"]);
+    expect(store.lists().map((l) => l.id).sort()).toEqual(["new", "saved"]);
+    expect(states).toEqual([
+      { status: "ready", offline: false },
+      { status: "ready", offline: false },
+    ]);
+  });
+
+  it("an offline start whose check comes back re-keyed empties the mirror and pulls in full", async () => {
+    const { api, paths } = server();
+    const store = new MirrorStore();
+    store.applyPage([list("saved")]);
+    const loader = createLoader(api, store, { signedOut: false }, memoryStorage(), { cursor: "7", complete: true });
+    const opened = fakeOpened(() => ({ status: "rekeyed" }));
+    const gate = createStorageGate({ opened, online: new EventTarget(), onRekeyed: () => loader.discardSaved(), onServerChanged: () => {} });
+    await createStart({ session: { signedOut: false, ensureFresh: async () => true }, loader, gate }, () => {}).run();
+    expect(paths).toEqual(["sync/info", "sync/changes?scope=active&limit=1000"]);
+    expect(store.lists().map((l) => l.id)).toEqual(["new"]);
+  });
+});

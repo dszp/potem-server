@@ -24,6 +24,12 @@ export interface OutboxDeps {
   initial?: readonly StoredMutation[];
   /** A failed write; the outbox goes on as if it had succeeded. */
   onStorageError?(err: unknown): void;
+  /**
+   * Awaited at the start of each send run, before anything is sent: the page
+   * holds sending here until it knows which server the edits belong to.
+   * Edits still go to storage while it waits. Omitted, a run starts at once.
+   */
+  ready?(): Promise<void>;
 }
 
 export interface Rejection {
@@ -148,6 +154,9 @@ function utf8Bytes(s: string): number {
 //   mutations queue with their ids, the applied ones wait in pending() for a
 //   pull. A window is set for them, as for an edit.
 //   That window sends restored edits without any user action.
+// - `ready`, when given, is awaited at the start of every run, before the
+//   writes wait and the first batch. flush() during that wait joins the run.
+//   A halt or a sign-out meanwhile still stops it: nothing is sent.
 export function createOutbox(deps: OutboxDeps): Outbox {
   const initial = deps.initial ?? [];
   let queue: readonly Mutation[] = initial.filter((s) => s.state === "unsent").map((s) => s.mutation);
@@ -357,6 +366,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
   };
 
   const loop = async () => {
+    if (deps.ready) await deps.ready();
     while (!stopped && queue.length > 0) {
       // Send only what storage already holds. An edit enqueued during the wait
       // chains another write, so wait again until the chain stops growing.

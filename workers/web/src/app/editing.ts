@@ -7,7 +7,7 @@
 
 import type { Mutation, Op, SendResult } from "../sync/mutation.ts";
 import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
-import type { SyncStorage } from "../sync/storage.ts";
+import type { StoredMutation, SyncStorage } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
 import { type Loader, canArrangeLists, myDayDueToday } from "./loader.ts";
@@ -131,6 +131,14 @@ export interface EditingDeps {
   schedule?: (fn: () => void, ms: number) => Cancel;
   /** Sends one upload: the host's transport.uploadAttachment. */
   upload: Transport["uploadAttachment"];
+  /** The outbox saved by an earlier page, in order: unsent edits queue with their ids, applied ones wait for a pull. */
+  initial?: readonly StoredMutation[];
+  /**
+   * Resolves once edits and uploads may go to the server: the page's check
+   * that the saved data belongs to the server the session reaches. Edits are
+   * stored while it waits. Omitted, they go at once.
+   */
+  ready?: () => Promise<void>;
 }
 
 // The stored id, or a new one saved for next time. Storage can throw (blocked
@@ -253,6 +261,8 @@ export function createEditing(deps: EditingDeps): Editing {
     onStorageError: (e) => {
       if (!erased) console.warn("outbox storage write failed", e);
     },
+    initial: deps.initial,
+    ready: deps.ready,
   });
 
   // The store's PendingContext. The default list is kept through a resync's
@@ -275,8 +285,10 @@ export function createEditing(deps: EditingDeps): Editing {
   // notice, so the uploader needs no onDone here. An upload waits until the
   // base (the server's state) has its task, and is rechecked whenever the
   // store's tasks change: the pull that brings a new task notifies "tasks".
+  const ready = deps.ready;
   const uploads = createUploader({
-    send: deps.upload,
+    // Waits as the outbox does: a file for a saved task must not reach another server.
+    send: ready ? (req) => ready().then(() => deps.upload(req)) : deps.upload,
     pullAfter: () => loader.pullAfter(),
     sleep: (ms) => new Promise<void>((resolve) => void schedule(resolve, ms)),
     ready: (taskId) => store.baseTask(taskId) !== undefined,

@@ -23,11 +23,20 @@ const subscribeOnline = (fn: () => void) => {
  * and a notice for each edit the server refused or partly skipped. Screen
  * readers hear the notices (role="status"), not "Saving…".
  */
-export function EditStatus({ outbox, notices }: { outbox: Pick<Outbox, "unsent" | "subscribe">; notices: Notices }) {
+export function EditStatus({
+  outbox,
+  notices,
+  savedOffline = false,
+}: {
+  outbox: Pick<Outbox, "unsent" | "subscribe">;
+  notices: Notices;
+  /** The page shows saved data because the server didn't answer its start (start.ts). */
+  savedOffline?: boolean;
+}) {
   const unsent = useSyncExternalStore(outbox.subscribe, () => outbox.unsent().length > 0);
   const online = useSyncExternalStore(subscribeOnline, () => navigator.onLine);
   const items = useSyncExternalStore(notices.subscribe, notices.list);
-  const status = editStatusText(unsent, online);
+  const status = editStatusText(unsent, online, savedOffline);
   return (
     <div className="edit-status">
       <div className="notices" role="status" aria-live="polite">

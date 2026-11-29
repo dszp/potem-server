@@ -969,3 +969,33 @@ describe("outbox storage", () => {
     expect(await stored(r.inner)).toEqual([]);
   });
 });
+
+describe("ready", () => {
+  it("a send run waits for ready(): nothing is sent until it resolves, and the edit is stored at once", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const ready = vi.fn(() => gate);
+    const r = recording();
+    const h = harness(undefined, { ready, storage: r.storage });
+    h.outbox.enqueue({ op: "task.update", sid: "t1", fields: { title: "a" } });
+    await h.clock.tick(300);
+    expect(ready).toHaveBeenCalled();
+    expect(h.sent).toEqual([]);
+    expect(await stored(r.inner)).toEqual([["m-1", "unsent"]]);
+    open();
+    await settle();
+    expect(h.sent).toEqual([["m-1"]]);
+  });
+
+  it("a halt while waiting for ready() sends nothing once it resolves", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const h = harness(undefined, { ready: () => gate });
+    h.outbox.enqueue({ op: "task.update", sid: "t1", fields: { title: "a" } });
+    await h.clock.tick(300);
+    h.outbox.halt();
+    open();
+    await settle();
+    expect(h.sent).toEqual([]);
+  });
+});

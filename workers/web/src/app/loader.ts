@@ -22,16 +22,33 @@ export interface ServerInfo {
   capabilities: Record<string, unknown>;
 }
 
+/** Where the saved data left off (StoredAccount's cursor and complete flag). */
+export interface SavedSync {
+  cursor: string | null;
+  /** false while a full sync was still paging: its cursor can't resume it. */
+  complete: boolean;
+}
+
 export interface Loader {
-  /** /sync/info, then a full pull. Throws when either fails. */
+  /**
+   * /sync/info, then a pull: from the saved cursor the first time, when the
+   * saved sync was complete, else in full. Throws when either fails; a failed
+   * load keeps the saved cursor for the next one.
+   */
   load(): Promise<void>;
+  /** Whether the page applied saved rows to the mirror before creating the loader: it can show them before the network answers. */
+  hydrated(): boolean;
+  /** The saved rows are gone from storage (a re-key dropped them): empties the mirror, and the next load pulls in full. */
+  discardSaved(): void;
   /** An incremental pull from the kept cursor; nothing before the first load. Concurrent calls share one pull. */
   reload(): Promise<void>;
   /**
    * An incremental pull that starts after this call: it waits out a pull
    * already in flight (whether it succeeds or not), then pulls again. The
    * outbox uses it once the server has answered a batch, since a pull that
-   * began before the answer may predate the server's write.
+   * began before the answer may predate the server's write. Before the first
+   * load has pulled, it waits for a load in flight and then pulls, or, with
+   * none, rejects: a page showing saved data can send edits before it loads.
    */
   pullAfter(): Promise<void>;
   /** Runs `fn` after each pull that succeeds: load, reload or pullAfter, whoever started it. Returns a function that stops it. */
@@ -111,11 +128,26 @@ function isZone(timeZone: string): boolean {
   }
 }
 
-export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Session, "signedOut">, storage: SyncStorage): Loader {
+/**
+ * `saved` is where the stored data left off; the page has already applied the
+ * stored rows to `store` (hydrated() is whether there were any).
+ */
+export function createLoader(
+  api: ApiFetch,
+  store: MirrorStore,
+  session: Pick<Session, "signedOut">,
+  storage: SyncStorage,
+  saved?: SavedSync,
+): Loader {
   const fetchPage = changesFetchPage(api, session);
   let info: ServerInfo | null = null;
   let cursor: string | null = null;
+  // The cursor the first load resumes from; null once used or discarded.
+  let resume = saved?.complete ? saved.cursor : null;
+  let hydrated = saved !== undefined && (store.baseLists().length > 0 || store.baseTasks().length > 0);
   let reloading: Promise<void> | null = null;
+  // The load in flight, until it ends.
+  let loading: Promise<void> | null = null;
   let warnedZone = false;
   const pulledHooks = new Set<() => void>();
   const pulled = () => {
@@ -168,15 +200,38 @@ export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Se
   }
 
   return {
-    async load() {
-      info = await readInfo();
-      cursor = (await pull(null)).cursor;
-      pulled();
+    load() {
+      const run = (async () => {
+        info = await readInfo();
+        cursor = (await pull(resume)).cursor;
+        resume = null;
+        pulled();
+      })();
+      const tracked: Promise<void> = run.finally(() => {
+        if (loading === tracked) loading = null;
+      });
+      // Awaited only by pullAfter, which reports the failure itself.
+      tracked.catch(() => undefined);
+      loading = tracked;
+      return run;
+    },
+
+    hydrated: () => hydrated,
+
+    discardSaved() {
+      resume = null;
+      hydrated = false;
+      store.clear();
     },
 
     reload,
 
     pullAfter() {
+      if (cursor === null) {
+        // No pull has brought the server's state yet: wait for the first one.
+        if (loading === null) return Promise.reject(new Error("pullAfter: nothing has loaded yet"));
+        return loading.then(() => (cursor === null ? Promise.reject(new Error("pullAfter: the load didn't pull")) : reload()));
+      }
       const prior = reloading;
       if (prior === null) return reload();
       // `reloading` is cleared before `prior` settles, so this starts a new

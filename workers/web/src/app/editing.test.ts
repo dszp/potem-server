@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { FeedChange, FeedList, FeedTask } from "../sync/feed.ts";
 import type { Mutation, SendResult } from "../sync/mutation.ts";
-import { type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
+import { type StoredMutation, type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, watchOnline } from "./editing.ts";
 import { type ApiFetch, type SignOutReason, SignedOutError } from "./host.ts";
@@ -72,6 +72,8 @@ function setup(
     syncStorage?: SyncStorage;
     pull?: (store: MirrorStore) => void;
     upload?: (taskId: string) => Promise<Response>;
+    initial?: readonly StoredMutation[];
+    ready?: () => Promise<void>;
   } = {},
 ) {
   const store = new MirrorStore();
@@ -113,6 +115,8 @@ function setup(
     now: () => new Date("2026-11-27T12:00:00.000Z"),
     schedule: () => () => {}, // timers never fire; tests flush
     upload: (req) => (opts.upload ? opts.upload(req.taskId) : new Promise<Response>(() => {})), // default: never answers
+    initial: opts.initial,
+    ready: opts.ready,
   });
   return { store, posted, loader, session, storage, editing, pulledElsewhere, setToday: (d: string) => (today = d) };
 }
@@ -161,6 +165,55 @@ describe("createEditing: sync storage", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("createEditing: a start from saved data", () => {
+  const restored: Mutation = { id: "saved-1", at: "2026-11-26T09:00:00.000Z", op: "task.update", sid: "t1", fields: { title: "Saved" } };
+
+  it("restored unsent edits show in the overlay and send", async () => {
+    const { editing, store, posted } = setup({ initial: [{ mutation: restored, state: "unsent" }] });
+    expect(store.task("t1")?.title).toBe("Saved");
+    expect(editing.unsent()).toBe(1);
+    await editing.outbox.flush();
+    expect(posted.map((p) => p.body.mutations.map((m) => m.id))).toEqual([["saved-1"]]);
+  });
+
+  it("sends nothing until ready() resolves", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const { editing, posted } = setup({ initial: [{ mutation: restored, state: "unsent" }], ready: () => gate });
+    editing.edits.rename("t1", "Newer");
+    const flushed = editing.outbox.flush();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(posted).toEqual([]);
+    open();
+    await flushed;
+    expect(posted.map((p) => p.body.mutations.map((m) => [m.id, m.fields]))).toEqual([
+      [
+        ["saved-1", { title: "Saved" }],
+        [expect.any(String), { title: "Newer" }],
+      ],
+    ]);
+  });
+
+  it("holds uploads until ready() resolves", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const sent: string[] = [];
+    const { editing } = setup({
+      ready: () => gate,
+      upload: async (taskId) => {
+        sent.push(taskId);
+        return new Promise<Response>(() => {});
+      },
+    });
+    editing.uploads.add("t1", new File(["x"], "a.txt"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sent).toEqual([]);
+    open();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sent).toEqual(["t1"]);
   });
 });
 

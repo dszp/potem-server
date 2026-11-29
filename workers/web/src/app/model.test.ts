@@ -566,6 +566,13 @@ describe("editStatusText", () => {
     expect(editStatusText(true, true)).toBe("Saving…");
     expect(editStatusText(true, false)).toBe("Offline — changes will be sent when you reconnect.");
   });
+
+  it("says edits are saved while the page shows saved data the server hasn't answered for", () => {
+    const text = "Offline. Edits are saved and will be sent when you reconnect.";
+    expect(editStatusText(false, true, true)).toBe(text);
+    expect(editStatusText(true, true, true)).toBe(text);
+    expect(editStatusText(true, false, true)).toBe(text);
+  });
 });
 
 describe("uploadFailureText", () => {
