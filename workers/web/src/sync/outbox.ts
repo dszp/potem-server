@@ -136,7 +136,8 @@ function utf8Bytes(s: string): number {
 //   write goes to onStorageError and changes nothing else: the edit is still
 //   in memory and still goes. A signed-out stop writes nothing; the unsent
 //   edits stay stored until discard().
-//   An edit enqueued while the first batch waits for the writes joins it.
+//   An edit enqueued while a batch waits for the writes joins it, and the
+//   batch then also waits for that edit's write.
 // - `initial` restores a stored outbox without writing it again: the unsent
 //   mutations queue with their ids, the applied ones wait in pending() for a
 //   pull. A window is set for them, as for an edit.
@@ -351,8 +352,13 @@ export function createOutbox(deps: OutboxDeps): Outbox {
 
   const loop = async () => {
     while (!stopped && queue.length > 0) {
-      // Send only what storage already holds.
-      await writes;
+      // Send only what storage already holds. An edit enqueued during the wait
+      // chains another write, so wait again until the chain stops growing.
+      let w: Promise<void>;
+      do {
+        w = writes;
+        await w;
+      } while (w !== writes);
       if (stopped || queue.length === 0) return;
       const batch = nextBatch();
       if (batch.length === 0) {

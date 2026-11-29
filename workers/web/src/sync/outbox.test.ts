@@ -860,6 +860,48 @@ describe("outbox storage", () => {
     await done;
   });
 
+  it("an edit enqueued while a send waits for the writes goes only after its own write commits", async () => {
+    // Each commit stays open until the test resolves it, in order.
+    const open: (() => void)[] = [];
+    const committed = new Set<string>();
+    const sentUnstored: string[] = [];
+    const sent: string[][] = [];
+    const h = harness(undefined, {
+      storage: {
+        commit: (c) =>
+          new Promise<void>((res) =>
+            open.push(() => {
+              for (const m of c.putMutations ?? []) committed.add(m.mutation.id);
+              res();
+            }),
+          ),
+      },
+      send: async (batch) => {
+        for (const m of batch) if (!committed.has(m.id)) sentUnstored.push(m.id);
+        sent.push(batch.map((m) => m.id));
+        return answer(batch, "applied");
+      },
+    });
+    h.outbox.enqueue(edit("t1"));
+    const done = h.outbox.flush();
+    await settle();
+    // m-2 is enqueued while the loop waits for m-1's write.
+    h.outbox.enqueue(edit("t2"));
+    open.shift()!(); // m-1's put commits
+    await settle();
+    expect(sent).toEqual([]);
+    open.shift()!(); // m-2's put commits
+    await settle();
+    expect(sent).toEqual([["m-1", "m-2"]]);
+    expect(sentUnstored).toEqual([]);
+    // The applied write and the drop after the pull.
+    while (open.length > 0 || h.outbox.pending().length > 0) {
+      open.shift()?.();
+      await settle();
+    }
+    await done;
+  });
+
   it("a failed write is reported and the mutation is still sent", async () => {
     const errors: unknown[] = [];
     const boom = new Error("disk full");
