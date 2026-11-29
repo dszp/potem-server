@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BffFetch } from "./api.ts";
+import type { ApiFetch } from "./host.ts";
 import { createLatest, loadRemote } from "./remote.ts";
 
 export type RemoteState<T> =
@@ -9,13 +9,13 @@ export type RemoteState<T> =
   | { status: "ok"; data: T };
 
 /**
- * GET `path` from the BFF (null: nothing to load) and parse it. A new path, or
+ * GET `path` from the sync API (null: nothing to load) and parse it. A new path, or
  * retry(), abandons the request in flight, and unmounting abandons it too. The
  * state is for the current path only: after a path change it reads "loading",
  * never the previous path's answer.
  */
 export function useRemote<T>(
-  bff: BffFetch,
+  api: ApiFetch,
   path: string | null,
   parse: (json: unknown) => T | null,
 ): [RemoteState<T>, () => void] {
@@ -26,12 +26,12 @@ export function useRemote<T>(
   useEffect(() => {
     if (path === null) return;
     const signal = latest.current.next();
-    void loadRemote(bff, path, parse, signal).then((r) => {
+    void loadRemote(api, path, parse, signal).then((r) => {
       if (r === null) return; // abandoned, or the session ended
       setDone({ path, attempt, state: r.ok ? { status: "ok", data: r.data } : { status: "error", httpStatus: r.status } });
     });
     return () => latest.current.cancel();
-  }, [bff, path, attempt, parse]);
+  }, [api, path, attempt, parse]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   if (path === null) return [{ status: "idle" }, retry];

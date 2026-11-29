@@ -680,9 +680,6 @@ export function linkify(text: string): TextPart[] {
   return parts;
 }
 
-/** Where the browser downloads an attachment (the BFF's read-only proxy). */
-export const attachmentHref = (id: string) => `/bff/api/attachments/${encodeURIComponent(id)}`;
-
 /**
  * The image types the page previews: the ones the BFF passes through with
  * their own Content-Type (bff/api.ts RASTER_TYPES). It sends any other type as

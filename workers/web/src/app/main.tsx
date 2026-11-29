@@ -7,21 +7,21 @@ import { dirtyEditors } from "./edit-session.ts";
 import { createEditing, watchOnline } from "./editing.ts";
 import { createLoader } from "./loader.ts";
 import { getTheme, setTheme } from "./theme.ts";
-import { createWebHostParts } from "./web-host.ts";
+import { createWebHost } from "./web-host.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
 
 // One mirror, host, loader and outbox per page. The mirror lives only in memory: a
 // reload pulls again, and the session's data_key is not used yet.
 const store = new MirrorStore();
-const { host, client: session, bff } = createWebHostParts({ win: window, store });
-const loader = createLoader(bff, store, session, host.storage);
+const host = createWebHost({ win: window, store });
+const loader = createLoader(host.transport.api, store, host.session, host.storage);
 // Created before the app renders: its sign-out listener must run before the
 // app's, so the signed-out screen can show how many edits were not sent.
 const editing = createEditing({
-  bff,
+  api: host.transport.api,
   store,
   loader,
-  session,
+  session: host.session,
   prefs: host.prefs,
   syncStorage: host.storage,
   upload: (req) => host.transport.uploadAttachment(req),
@@ -42,10 +42,10 @@ const appearance = {
   get: () => getTheme({ storage: host.prefs }),
   set: (theme: Parameters<typeof setTheme>[0]) => setTheme(theme, { storage: host.prefs, root: document.documentElement }),
 };
-const deps: AppDeps = { store, session, loader, bff, editing, appearance };
+const deps: AppDeps = { host, store, loader, editing, appearance };
 
 createRoot(document.getElementById("root")!).render(
-  <ErrorBoundary onSignOut={() => session.logout()} onReload={() => window.location.reload()}>
+  <ErrorBoundary onSignOut={() => host.session.signOut()} onReload={() => window.location.reload()}>
     <AppContext.Provider value={deps}>
       <App />
     </AppContext.Provider>

@@ -1,22 +1,20 @@
-// Live updates: the server's push socket (through the BFF relay, sync/push.ts)
-// says when to pull, and the 30-second poll (watchVisiblePoll) covers the
+// Live updates: the server's push socket (sync/push.ts; on the web, through
+// the BFF relay) says when to pull, and the 30-second poll (watchVisiblePoll) covers the
 // times it can't: while connecting, after a drop, on the Vite dev server
 // (which has no socket), or when the relay or the server is down.
 
 import { type Cancel, type PushState, type SocketLike, createPush } from "../sync/push.ts";
 import { type Loader, watchVisiblePoll } from "./loader.ts";
-import type { SessionClient } from "./session.ts";
-import { SignedOutError } from "./host.ts";
-
-/** A page hidden this long closes its socket; showing it again reconnects. */
-const HIDDEN_CLOSE_MS = 5 * 60_000;
+import { type Session, SignedOutError } from "./host.ts";
 
 export interface LiveDeps {
   loader: Pick<Loader, "reload" | "pullAfter">;
-  session: Pick<SessionClient, "ensureFresh" | "onSignedOut" | "signedOut">;
+  session: Pick<Session, "ensureFresh" | "onSignedOut" | "signedOut">;
   doc: EventTarget & { visibilityState: string };
-  /** A new socket to /bff/socket. */
+  /** A new push socket (the host's openSocket). */
   openSocket(): SocketLike;
+  /** A page hidden this long closes its socket; showing it again reconnects. null keeps it open. */
+  hiddenCloseMs: number | null;
   schedule(fn: () => void, ms: number): Cancel;
   /** In [0, 1), for the reconnect jitter. */
   random(): number;
@@ -34,19 +32,19 @@ export interface LiveDeps {
  *   rather than paused: a fresh start waits 30 s, and the socket's notices
  *   covered the time before the drop.
  * - A 4001 close means the relay or server wants the session checked:
- *   ensureFresh reads /bff/session and refreshes when the access token is due.
+ *   ensureFresh reads the session and refreshes when the access token is due.
  *   A session that is gone has already run the sign-out flow by then. This
  *   refresh is automatic, so it can't keep an unattended session alive: only
  *   a session read that reports activity moves the BFF's idle timer
  *   (bff/api.ts).
- * - Hidden for 5 minutes closes the socket; visible again reconnects, and the
- *   hello pulls.
+ * - Hidden for hiddenCloseMs closes the socket; visible again reconnects, and
+ *   the hello pulls. With null, a hidden page keeps its socket.
  * - Sign-out, here or in another tab, stops everything.
  *
  * Returns a function that stops it.
  */
 export function watchLive(deps: LiveDeps): () => void {
-  const { loader, session, doc } = deps;
+  const { loader, session, doc, hiddenCloseMs } = deps;
   let stopped = false;
   let stopPoll: (() => void) | null = null;
   let hiddenTimer: Cancel | null = null;
@@ -112,12 +110,12 @@ export function watchLive(deps: LiveDeps): () => void {
       hiddenTimer?.();
       hiddenTimer = null;
       if (!pushRunning) startPush();
-    } else if (pushRunning && hiddenTimer === null) {
+    } else if (pushRunning && hiddenTimer === null && hiddenCloseMs !== null) {
       hiddenTimer = deps.schedule(() => {
         hiddenTimer = null;
         pushRunning = false;
         push.stop();
-      }, HIDDEN_CLOSE_MS);
+      }, hiddenCloseMs);
     }
   };
 
@@ -140,6 +138,6 @@ export function watchLive(deps: LiveDeps): () => void {
   }
   doc.addEventListener("visibilitychange", onVisibility);
   startPush();
-  onVisibility(); // a page that loads hidden starts its 5 minutes now
+  onVisibility(); // a page that loads hidden starts its hiddenCloseMs now
   return stop;
 }

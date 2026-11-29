@@ -3,9 +3,8 @@ import type { FeedChange, FeedList, FeedTask } from "../sync/feed.ts";
 import type { Mutation, SendResult } from "../sync/mutation.ts";
 import { type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import type { BffFetch } from "./api.ts";
 import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, watchOnline } from "./editing.ts";
-import { SignedOutError } from "./host.ts";
+import { type ApiFetch, SignedOutError } from "./host.ts";
 
 function taskData(over: Partial<FeedTask> = {}): FeedTask {
   return {
@@ -79,7 +78,7 @@ function setup(
   store.applyPage([list("L1"), list("DEF", { wellknown: "defaultList" }), task("t1")]);
   const posted: Posted[] = [];
   const answer = opts.answer ?? ((b) => json(applied(b.mutations)));
-  const bff: BffFetch = async (path, init) => {
+  const api: ApiFetch = async (path, init) => {
     const body = JSON.parse(String(init?.body ?? "null")) as Posted["body"];
     posted.push({ path, method: init?.method, body });
     return answer(body);
@@ -104,7 +103,7 @@ function setup(
   const storage = opts.prefs === undefined ? memoryStorage() : opts.prefs;
   let n = 0;
   const editing = createEditing({
-    bff,
+    api,
     store,
     loader,
     session,
@@ -245,15 +244,15 @@ describe("createEditing: errors", () => {
   });
 
   it("sendMutations throws a MutationsHttpError carrying the status of a non-OK answer", async () => {
-    const bff: BffFetch = async () => json({ error: "too big" }, 413);
-    const err = await sendMutations(bff, "web-1", []).catch((e: unknown) => e);
+    const api: ApiFetch = async () => json({ error: "too big" }, 413);
+    const err = await sendMutations(api, "web-1", []).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(MutationsHttpError);
     expect((err as MutationsHttpError).status).toBe(413);
   });
 
   it("sendMutations returns the §5.3 body of an OK answer", async () => {
-    const bff: BffFetch = async () => json({ cursor: "c", results: [] });
-    await expect(sendMutations(bff, "web-1", [])).resolves.toEqual({ cursor: "c", results: [] });
+    const api: ApiFetch = async () => json({ cursor: "c", results: [] });
+    await expect(sendMutations(api, "web-1", [])).resolves.toEqual({ cursor: "c", results: [] });
   });
 
   it("a SignedOutError stops the outbox and keeps the edits for the count", async () => {
@@ -301,7 +300,7 @@ describe("createEditing: overlay", () => {
   it("follows the default list when the lists arrive after creation", () => {
     const store = new MirrorStore();
     const editing = createEditing({
-      bff: async () => json({}),
+      api: async () => json({}),
       store,
       loader: { today: () => "2026-11-26", pullAfter: async () => {}, info: () => null, onPulled: () => () => {} },
       session: fakeSession(),
@@ -310,6 +309,7 @@ describe("createEditing: overlay", () => {
       random: () => "u",
       now: () => new Date(),
       schedule: () => () => {},
+      upload: () => new Promise<Response>(() => {}),
     });
     const spy = vi.spyOn(store, "setPending");
     store.applyPage([list("DEF", { wellknown: "defaultList" })]);
@@ -366,6 +366,36 @@ describe("createEditing: sign-out", () => {
     expect(editing.uploads.pending()).toEqual([]);
     expect(editing.discarded()).toBe(3);
     expect(editing.uploads.add("t1", new File(["x"], "c.txt"))).toEqual({ refused: "stopped" });
+  });
+
+  it("sign-out counts the unsent edits, then erases the sync storage", async () => {
+    const kept = memorySyncStorage();
+    const countAtErase: (number | null)[] = [];
+    const { editing, session } = setup({
+      syncStorage: { ...kept, erase: () => (countAtErase.push(editing.discarded()), kept.erase()) },
+    });
+    editing.edits.rename("t1", "A");
+    await new Promise<void>((r) => setTimeout(r, 0));
+    expect((await kept.load()).outbox).toHaveLength(1);
+    session.end();
+    expect(countAtErase).toEqual([1]);
+    await new Promise<void>((r) => setTimeout(r, 0));
+    expect((await kept.load()).outbox).toEqual([]);
+  });
+
+  it("warns when erasing the sync storage fails, and still counts", async () => {
+    const boom = new Error("locked");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { editing, session } = setup({ syncStorage: { ...memorySyncStorage(), erase: () => Promise.reject(boom) } });
+      editing.edits.rename("t1", "A");
+      session.end();
+      expect(editing.discarded()).toBe(1);
+      await new Promise<void>((r) => setTimeout(r, 0));
+      expect(warn).toHaveBeenCalledWith("sync storage erase failed", boom);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("counts zero when nothing was pending", () => {

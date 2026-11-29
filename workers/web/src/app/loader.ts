@@ -6,10 +6,8 @@ import { type FetchPage, pullAll } from "../sync/pull.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import type { FeedPage } from "../sync/feed.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import type { BffFetch } from "./api.ts";
-import type { SessionClient } from "./session.ts";
 import { throttle } from "./throttle.ts";
-import { SignedOutError } from "./host.ts";
+import { type ApiFetch, type Session, SignedOutError } from "./host.ts";
 
 /** Active scope: open tasks and recent completions. 1000 is the feed's largest page. */
 const CHANGES = "sync/changes?scope=active&limit=1000";
@@ -73,12 +71,12 @@ export function todayIn(timeZone: string, now: Date): string {
 }
 
 /** The FetchPage pullAll uses: the active-scope feed, mapping a cursor 410 to its 410 result. */
-export function changesFetchPage(bffFetch: BffFetch, session: Pick<SessionClient, "signedOut">): FetchPage {
+export function changesFetchPage(api: ApiFetch, session: Pick<Session, "signedOut">): FetchPage {
   return async (cursor) => {
-    const res = await bffFetch(cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
+    const res = await api(cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
     if (res.ok) {
       const page = (await res.json()) as FeedPage;
-      // bffFetch checked when the headers arrived; the session can end while
+      // The transport checked when the headers arrived; the session can end while
       // the body is read. The sealed store would drop the page anyway; this
       // stops the pull too.
       if (session.signedOut) throw new SignedOutError();
@@ -104,8 +102,8 @@ function isZone(timeZone: string): boolean {
   }
 }
 
-export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pick<SessionClient, "signedOut">, storage: SyncStorage): Loader {
-  const fetchPage = changesFetchPage(bffFetch, session);
+export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Session, "signedOut">, storage: SyncStorage): Loader {
+  const fetchPage = changesFetchPage(api, session);
   let info: ServerInfo | null = null;
   let cursor: string | null = null;
   let reloading: Promise<void> | null = null;
@@ -122,7 +120,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
   };
 
   async function readInfo(): Promise<ServerInfo> {
-    const res = await bffFetch("sync/info");
+    const res = await api("sync/info");
     if (!res.ok) throw new Error(`/sync/info answered ${res.status}`);
     const body = (await res.json()) as { timezone?: unknown; capabilities?: unknown };
     let timezone = typeof body.timezone === "string" && isZone(body.timezone) ? body.timezone : null;

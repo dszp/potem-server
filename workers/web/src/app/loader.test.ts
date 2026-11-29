@@ -2,10 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, createBffFetch } from "./api.ts";
+import { createBffFetch } from "./api.ts";
 import { createSessionClient } from "./session.ts";
 import { canUploadAttachments, changesFetchPage, createLoader, myDayDueToday, myDayOn, todayIn, watchFocus, watchVisiblePoll } from "./loader.ts";
-import { SignedOutError } from "./host.ts";
+import { type ApiFetch, SignedOutError } from "./host.ts";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -27,10 +27,10 @@ const page = (changes: FeedChange[], cursor: string, has_more = false): FeedPage
 /** A session that stays signed in. */
 const LIVE = { signedOut: false };
 
-/** A bffFetch stub: answers by path, records each path asked for. */
+/** An ApiFetch stub: answers by path, records each path asked for. */
 function stub(route: (path: string) => Response) {
   const paths: string[] = [];
-  const fn: BffFetch = async (path) => {
+  const fn: ApiFetch = async (path) => {
     paths.push(path);
     return route(path);
   };
@@ -289,7 +289,7 @@ describe("pullAfter", () => {
     const gates: (() => void)[] = [];
     let n = 0;
     const paths: string[] = [];
-    const fn: BffFetch = async (path) => {
+    const fn: ApiFetch = async (path) => {
       paths.push(path);
       if (path === "sync/info") return json({ server_id: "s", timezone: "UTC", capabilities: {} });
       const cursor = new URLSearchParams(path.split("?")[1]).get("cursor");
@@ -327,7 +327,7 @@ describe("pullAfter", () => {
   it("runs a fresh pull at once when none is in flight, and still pulls after a failed one", async () => {
     let fail = true;
     const paths: string[] = [];
-    const fn: BffFetch = async (path) => {
+    const fn: ApiFetch = async (path) => {
       paths.push(path);
       if (path === "sync/info") return json({ server_id: "s", timezone: "UTC", capabilities: {} });
       if (path.includes("cursor=") && fail) {

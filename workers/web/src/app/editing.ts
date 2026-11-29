@@ -1,20 +1,19 @@
-// Wires the edit path together, once per page: the outbox sends through the
-// BFF's mutations route and the uploader through its upload route, the store
-// shows what is pending, sign-out drops the unsent edits and uploads, and
-// refused edits become notices for the UI to show.
+// Wires the edit path together, once per page: the outbox posts to the sync
+// API's mutations route and the uploader sends through the host's transport,
+// the store shows what is pending, sign-out drops the unsent edits and uploads
+// and erases the sync storage, and refused edits become notices for the UI to
+// show.
 
 import type { Mutation, Op, SendResult } from "../sync/mutation.ts";
 import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, sendUpload } from "./api.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
 import { type Loader, canArrangeLists, myDayDueToday } from "./loader.ts";
-import type { SessionClient } from "./session.ts";
-import { type Uploader, type UploaderDeps, createUploader } from "./uploads.ts";
-import { type Prefs, SignedOutError } from "./host.ts";
+import { type Uploader, createUploader } from "./uploads.ts";
+import { type ApiFetch, type Prefs, type Session, SignedOutError, type Transport } from "./host.ts";
 
-/** localStorage key for this browser's client_id (SYNC-API §5.1). Not sensitive. */
+/** The prefs key for this install's client_id (SYNC-API §5.1). Not sensitive. */
 export const CLIENT_ID_KEY = "potem.client_id";
 
 /** POST sync/mutations got an answer other than 2xx. */
@@ -30,13 +29,13 @@ export class MutationsHttpError extends Error {
 // content type), and the server's 400 is a body it can't parse: the same
 // request can never succeed, so the outbox splits the batch instead. A 403
 // means the deployment is misconfigured; as permanent it surfaces as a notice
-// rather than retrying unseen. A timeout (bffFetch's 30 s) is not here: it
-// throws a TimeoutError and the outbox retries it.
+// rather than retrying unseen. A timeout (the web host's 30 s) is not here:
+// it throws a TimeoutError and the outbox retries it.
 const PERMANENT = new Set([400, 403, 413, 415]);
 
 /** Posts one batch. Resolves with the §5.3 body; throws on any other answer. */
-export async function sendMutations(bff: BffFetch, clientId: string, batch: readonly Mutation[]): Promise<SendResult> {
-  const res = await bff("sync/mutations", { method: "POST", body: JSON.stringify({ client_id: clientId, mutations: batch }) });
+export async function sendMutations(api: ApiFetch, clientId: string, batch: readonly Mutation[]): Promise<SendResult> {
+  const res = await api("sync/mutations", { method: "POST", body: JSON.stringify({ client_id: clientId, mutations: batch }) });
   if (!res.ok) throw new MutationsHttpError(res.status);
   return (await res.json()) as SendResult;
 }
@@ -81,19 +80,19 @@ export interface Editing {
 }
 
 export interface EditingDeps {
-  bff: BffFetch;
+  api: ApiFetch;
   store: MirrorStore;
   loader: Pick<Loader, "pullAfter" | "today" | "info" | "onPulled">;
-  session: Pick<SessionClient, "onSignedOut">;
-  /** localStorage, or null when the browser has none. */
+  session: Pick<Session, "onSignedOut">;
+  /** The host's prefs, or null when it has none. */
   prefs: Prefs | null;
-  /** Where the outbox writes each mutation's state. */
+  /** Where the outbox writes each mutation's state; erased on sign-out. */
   syncStorage: SyncStorage;
   random?: () => string;
   now?: () => Date;
   schedule?: (fn: () => void, ms: number) => Cancel;
-  /** Sends one upload; defaults to sendUpload over `bff`. The page passes one with a longer timeout. */
-  upload?: UploaderDeps["send"];
+  /** Sends one upload: the host's transport.uploadAttachment. */
+  upload: Transport["uploadAttachment"];
 }
 
 // The stored id, or a new one saved for next time. Storage can throw (blocked
@@ -186,13 +185,13 @@ const platformSchedule = (fn: () => void, ms: number): Cancel => {
 };
 
 export function createEditing(deps: EditingDeps): Editing {
-  const { bff, store, loader, session } = deps;
+  const { api, store, loader, session } = deps;
   const random = deps.random ?? (() => crypto.randomUUID());
   const id = clientId(deps.prefs, random);
 
   const schedule = deps.schedule ?? platformSchedule;
   const outbox = createOutbox({
-    send: (batch) => sendMutations(bff, id, batch),
+    send: (batch) => sendMutations(api, id, batch),
     // Not reload(): a pull already in flight may predate the server's write.
     // This pull started after every applied create's answer, so a task it
     // lacks is one the server doesn't have.
@@ -227,7 +226,7 @@ export function createEditing(deps: EditingDeps): Editing {
   // base (the server's state) has its task, and is rechecked whenever the
   // store's tasks change: the pull that brings a new task notifies "tasks".
   const uploads = createUploader({
-    send: deps.upload ?? ((req) => sendUpload(bff, req)),
+    send: deps.upload,
     pullAfter: () => loader.pullAfter(),
     sleep: (ms) => new Promise<void>((resolve) => void schedule(resolve, ms)),
     ready: (taskId) => store.baseTask(taskId) !== undefined,
@@ -256,10 +255,13 @@ export function createEditing(deps: EditingDeps): Editing {
   // signed-out screen reads it. endSession has already cleared and sealed the
   // store, and seal() drops the overlay, so discarding after it shows nothing
   // different on screen. Dropping the uploads also stops an upload whose send
-  // throws SignedOutError from being retried.
+  // throws SignedOutError from being retried. The sync storage is erased
+  // after the count: the next account must not inherit this one's rows or
+  // outbox.
   let discarded: number | null = null;
   session.onSignedOut(() => {
     discarded = outbox.discard() + uploads.drop();
+    deps.syncStorage.erase().catch((e: unknown) => console.warn("sync storage erase failed", e));
   });
   // After sign-out an edit has nowhere to go (the store is sealed and the
   // outbox stopped); queuing it would only miscount what was lost.

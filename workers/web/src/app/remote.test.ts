@@ -27,9 +27,9 @@ describe("createLatest", () => {
 
 describe("loadRemote", () => {
   it("returns the parsed body", async () => {
-    const bff = vi.fn(async () => json(7));
-    expect(await loadRemote(bff, "tasks/a", parseNumber, never())).toEqual({ ok: true, data: 7 });
-    expect(bff).toHaveBeenCalledWith("tasks/a", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    const api = vi.fn(async () => json(7));
+    expect(await loadRemote(api, "tasks/a", parseNumber, never())).toEqual({ ok: true, data: 7 });
+    expect(api).toHaveBeenCalledWith("tasks/a", expect.objectContaining({ signal: expect.any(AbortSignal) }));
   });
 
   it("reports the status of an error response", async () => {
@@ -42,48 +42,48 @@ describe("loadRemote", () => {
   });
 
   it("reports a network failure with no status", async () => {
-    const bff = async () => {
+    const api = async () => {
       throw new TypeError("network");
     };
-    expect(await loadRemote(bff, "tasks/a", parseNumber, never())).toEqual({ ok: false, status: null });
+    expect(await loadRemote(api, "tasks/a", parseNumber, never())).toEqual({ ok: false, status: null });
   });
 
   it("answers null for a request aborted mid-flight", async () => {
     const ctl = new AbortController();
-    const bff = (_p: string, init?: { signal?: AbortSignal }) =>
+    const api = (_p: string, init?: { signal?: AbortSignal }) =>
       new Promise<Response>((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new DOMException("a", "AbortError"))));
-    const pending = loadRemote(bff, "search?q=a", parseNumber, ctl.signal);
+    const pending = loadRemote(api, "search?q=a", parseNumber, ctl.signal);
     ctl.abort();
     expect(await pending).toBeNull();
   });
 
   it("answers null when the abort lands after the response", async () => {
     const ctl = new AbortController();
-    const bff = async () => {
+    const api = async () => {
       const res = json(1);
       ctl.abort();
       return res;
     };
-    expect(await loadRemote(bff, "search?q=a", parseNumber, ctl.signal)).toBeNull();
+    expect(await loadRemote(api, "search?q=a", parseNumber, ctl.signal)).toBeNull();
   });
 
   it("answers null when the session ended", async () => {
-    const bff = async () => {
+    const api = async () => {
       throw new SignedOutError();
     };
-    expect(await loadRemote(bff, "search?q=a", parseNumber, never())).toBeNull();
+    expect(await loadRemote(api, "search?q=a", parseNumber, never())).toBeNull();
   });
 
   it("a stale search never overwrites a newer one", async () => {
     const latest = createLatest();
     const resolvers: Array<(r: Response) => void> = [];
-    const bff = (_p: string, init?: { signal?: AbortSignal }) =>
+    const api = (_p: string, init?: { signal?: AbortSignal }) =>
       new Promise<Response>((res, rej) => {
         resolvers.push(res);
         init?.signal?.addEventListener("abort", () => rej(new DOMException("a", "AbortError")));
       });
-    const first = loadRemote(bff, "search?q=a", parseNumber, latest.next());
-    const second = loadRemote(bff, "search?q=ab", parseNumber, latest.next());
+    const first = loadRemote(api, "search?q=a", parseNumber, latest.next());
+    const second = loadRemote(api, "search?q=ab", parseNumber, latest.next());
     resolvers[1]!(json(2));
     expect(await second).toEqual({ ok: true, data: 2 });
     expect(await first).toBeNull();

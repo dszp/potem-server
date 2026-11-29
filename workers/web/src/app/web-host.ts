@@ -1,14 +1,13 @@
 // The web host: the BFF's /bff/api proxy, the cookie session, localStorage and
-// the page's WebSocket, assembled from the pieces the app used to wire up in
-// main.tsx and App.tsx.
+// the page's WebSocket. With api.ts, session.ts, download.ts and main.tsx it
+// is the only code that knows the BFF (host-boundary.test.ts).
 
 import { memoryStorage } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout, type BffFetch } from "./api.ts";
+import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
 import { openAttachment, saveWithAnchor } from "./download.ts";
 import type { Host, Prefs } from "./host.ts";
-import { attachmentHref } from "./model.ts";
-import { type SessionClient, createSessionClient, watchSession } from "./session.ts";
+import { createSessionClient, watchSession } from "./session.ts";
 
 export interface WebHostEnv {
   win: Window & typeof globalThis;
@@ -18,11 +17,10 @@ export interface WebHostEnv {
 /** A hidden page closes its push socket after this long. */
 const HIDDEN_SOCKET_CLOSE_MS = 5 * 60_000;
 
-/**
- * The host, with the raw session client and BFF fetch it is built on. App.tsx
- * still takes those two until it reads everything through the host.
- */
-export function createWebHostParts(env: WebHostEnv): { host: Host; client: SessionClient; bff: BffFetch } {
+/** Where the browser downloads an attachment (the BFF's read-only proxy). */
+const attachmentUrl = (id: string) => `/bff/api/attachments/${encodeURIComponent(id)}`;
+
+export function createWebHost(env: WebHostEnv): Host {
   const { win } = env;
   // Every request gives up after 30 s (withTimeout), so a hung one can't hold
   // the cross-tab refresh lock.
@@ -44,9 +42,8 @@ export function createWebHostParts(env: WebHostEnv): { host: Host; client: Sessi
     /* no storage */
   }
   const save = saveWithAnchor(win.document);
-  const attachmentUrl = attachmentHref;
 
-  const host: Host = {
+  return {
     transport: {
       api: bff,
       uploadAttachment: (req) => sendUpload(uploadBff, req),
@@ -81,9 +78,4 @@ export function createWebHostParts(env: WebHostEnv): { host: Host; client: Sessi
     // One mirror lives in memory only: a reload pulls again.
     storage: memoryStorage(),
   };
-  return { host, client, bff };
-}
-
-export function createWebHost(env: WebHostEnv): Host {
-  return createWebHostParts(env).host;
 }
