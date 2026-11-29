@@ -494,6 +494,8 @@ button { font: inherit; color: inherit; }
 .older-row { padding-bottom: 6px; }
 .text-button { border: 0; background: none; padding: 0; color: var(--accent-default); cursor: pointer; font: inherit; }
 .text-button:hover { text-decoration: underline; }
+/* A text button that reads as a link, underlined like one: the signed-out page's Sign in. */
+.text-button.link { text-decoration: underline; }
 
 /* ------------------------------------------------------------ detail */
 

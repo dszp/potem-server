@@ -1,4 +1,5 @@
 import type { FeedPage } from "./feed";
+import type { SyncStorage } from "./storage";
 import type { MirrorStore } from "./store";
 
 // The caller owns the URL, scope and page size; this module never touches fetch.
@@ -16,7 +17,10 @@ export interface PullResult {
   changes: number;
 }
 
-// Pages through the change feed into the store, one applyPage per page.
+// Pages through the change feed into the store, one applyPage per page. Each
+// page is committed to storage, with its cursor, before the store sees it: a
+// commit that rejects rejects the pull with the store untouched and the cursor
+// not advanced. A full sync's reset goes in the commit of its first page.
 // A full sync (no cursor) carries no deletion records, so it clears the store
 // before applying its first page, or rows the server deleted would linger. The
 // clear waits for that page so a refused or failed request leaves the mirror
@@ -26,6 +30,7 @@ export interface PullResult {
 export async function pullAll(
   fetchPage: FetchPage,
   store: MirrorStore,
+  storage: SyncStorage,
   from: string | null,
   onPage?: (n: { pages: number; changes: number }) => void,
 ): Promise<PullResult> {
@@ -45,6 +50,12 @@ export async function pullAll(
       changes = 0;
       continue;
     }
+    await storage.commit({
+      ...(clearFirst ? { reset: true as const } : {}),
+      rows: res.page.changes,
+      cursor: res.page.cursor,
+      complete: !res.page.has_more,
+    });
     if (clearFirst) {
       store.clear();
       clearFirst = false;

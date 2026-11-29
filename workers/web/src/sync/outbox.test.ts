@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Mutation, MutationResult, SendResult } from "./mutation";
 import { type OutboxDeps, createOutbox } from "./outbox";
+import { type Commit, type SyncStorage, memoryStorage } from "./storage";
 
 class SignedOut extends Error {}
 class Permanent extends Error {}
@@ -42,7 +43,7 @@ const settle = () => new Promise<void>((r) => setTimeout(r, 0));
 
 type Responder = (batch: Mutation[]) => SendResult | Error;
 
-function harness(respond: Responder = (b) => answer(b, "applied")) {
+function harness(respond: Responder = (b) => answer(b, "applied"), more: Partial<OutboxDeps> = {}) {
   const clock = fakeClock();
   const sent: string[][] = [];
   const sentBytes: number[] = [];
@@ -69,6 +70,8 @@ function harness(respond: Responder = (b) => answer(b, "applied")) {
     schedule: clock.schedule,
     isSignedOut: (e) => e instanceof SignedOut,
     isPermanent: (e) => e instanceof Permanent,
+    storage: memoryStorage(),
+    ...more,
   };
   const outbox = createOutbox(deps);
   return {
@@ -91,6 +94,25 @@ function answer(batch: Mutation[], status: "applied" | "duplicate" | "skipped"):
 }
 
 const edit = (sid: string) => ({ op: "task.update" as const, sid, fields: { title: sid } });
+
+// A memory storage that records every commit it is given.
+function recording() {
+  const inner = memoryStorage();
+  const commits: Commit[] = [];
+  const storage: Pick<SyncStorage, "commit"> = {
+    commit(c) {
+      commits.push(c);
+      return inner.commit(c);
+    },
+  };
+  return { inner, commits, storage };
+}
+
+// The stored outbox as [id, state] pairs, after pending writes have run.
+async function stored(s: SyncStorage): Promise<[string, string][]> {
+  await settle();
+  return (await s.load()).outbox.map((m) => [m.mutation.id, m.state]);
+}
 
 describe("outbox", () => {
   it("stores an edit with an id and the device time", () => {
@@ -145,6 +167,7 @@ describe("outbox", () => {
       schedule: clock.schedule,
       isSignedOut: () => false,
       isPermanent: () => false,
+      storage: memoryStorage(),
     });
     outbox.enqueue(edit("t1"));
     const first = outbox.flush();
@@ -385,6 +408,7 @@ describe("outbox", () => {
       schedule: clock.schedule,
       isSignedOut: () => false,
       isPermanent: () => false,
+      storage: memoryStorage(),
     });
     outbox.subscribe(() => {
       pending = outbox.pending().length;
@@ -491,6 +515,7 @@ describe("outbox", () => {
       schedule: clock.schedule,
       isSignedOut: () => false,
       isPermanent: () => false,
+      storage: memoryStorage(),
     });
     for (let i = 0; i < 26; i++) outbox.enqueue(edit(`t${i}`));
     await outbox.flush();
@@ -643,6 +668,7 @@ describe("outbox", () => {
       schedule: clock.schedule,
       isSignedOut: () => false,
       isPermanent: () => false,
+      storage: memoryStorage(),
     });
     const rejected: unknown[] = [];
     outbox.onRejected((m) => rejected.push(m));
@@ -662,5 +688,262 @@ describe("outbox", () => {
     expect(rejected).toEqual([]);
     expect(clock.waiting()).toEqual([]);
     expect(outbox.pending()).toEqual([]);
+  });
+});
+
+describe("outbox storage", () => {
+  it("enqueue writes the mutation as unsent with its id and at", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    const m = h.outbox.enqueue(edit("t1"));
+    await settle();
+    expect(r.commits).toEqual([{ putMutations: [{ mutation: m, state: "unsent" }] }]);
+    expect((await r.inner.load()).outbox).toEqual([
+      { mutation: { id: "m-1", at: "2026-11-27T12:00:00.000Z", op: "task.update", sid: "t1", fields: { title: "t1" } }, state: "unsent" },
+    ]);
+  });
+
+  it("an applied answer writes it as applied, and the pull that lands drops it", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    let failing = true;
+    h.pullWith(() => (failing ? new Error("pull failed") : null));
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    expect(await stored(r.inner)).toEqual([["m-1", "applied"]]);
+    failing = false;
+    await h.outbox.flush();
+    expect(await stored(r.inner)).toEqual([]);
+    expect(r.commits.slice(1)).toEqual([
+      { putMutations: [{ mutation: expect.objectContaining({ id: "m-1" }), state: "applied" }] },
+      { dropMutations: ["m-1"] },
+    ]);
+  });
+
+  // The commits that name mutation `id`, in order, once the writes still on the chain have run.
+  const commitsFor = async (commits: Commit[], id: string) => {
+    await settle();
+    return commits.filter((c) => c.putMutations?.some((p) => p.mutation.id === id) || c.dropMutations?.includes(id));
+  };
+  const storedThenDropped = (id: string) => [
+    { putMutations: [{ mutation: expect.objectContaining({ id }), state: "unsent" }] },
+    { dropMutations: [id] },
+  ];
+
+  it("a rejected mutation is dropped from storage", async () => {
+    const r = recording();
+    const h = harness((b) => ({ cursor: "c", results: b.map((m) => ({ id: m.id, status: "rejected" as const, error: "deleted" })) }), {
+      storage: r.storage,
+    });
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    expect(await commitsFor(r.commits, "m-1"), "rejected").toEqual(storedThenDropped("m-1"));
+  });
+
+  it("a mutation answered failed with retry: false is dropped from storage", async () => {
+    const r = recording();
+    const h = harness(
+      (b) => ({ cursor: "c", results: b.map((m) => ({ id: m.id, status: "failed" as const, error: "bad_thing", retry: false })) }),
+      { storage: r.storage },
+    );
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    expect(await commitsFor(r.commits, "m-1"), "failed retry: false").toEqual(storedThenDropped("m-1"));
+  });
+
+  it("a too_large mutation is dropped from storage", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    h.outbox.enqueue({ op: "task.update", sid: "t1", fields: { title: "x".repeat(200 * 1024) } });
+    await h.outbox.flush();
+    expect(h.sent).toEqual([]);
+    expect(await commitsFor(r.commits, "m-1"), "too_large").toEqual(storedThenDropped("m-1"));
+  });
+
+  it("a refused mutation, bisected out of its batch, is dropped from storage", async () => {
+    const r = recording();
+    const h = harness((b) => (b.some((m) => m.sid === "t2") ? new Permanent("400") : answer(b, "applied")), { storage: r.storage });
+    h.outbox.enqueue(edit("t1"));
+    h.outbox.enqueue(edit("t2"));
+    await h.outbox.flush();
+    expect(h.sent).toEqual([["m-1", "m-2"], ["m-1"], ["m-2"]]);
+    expect(await commitsFor(r.commits, "m-2"), "refused").toEqual(storedThenDropped("m-2"));
+  });
+
+  it("a mutation given up after repeated failed answers is dropped from storage", async () => {
+    const r = recording();
+    const h = harness(
+      (b) => ({ cursor: "c", results: b.map((m) => ({ id: m.id, status: "failed" as const, error: "graph_unavailable", retry: true })) }),
+      { storage: r.storage },
+    );
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    for (let i = 0; i < 5; i++) await h.clock.tick(h.clock.waiting()[0]!);
+    expect(h.sent).toHaveLength(6);
+    expect(await commitsFor(r.commits, "m-1"), "given up").toEqual(storedThenDropped("m-1"));
+  });
+
+  it("a signed-out send stops with no storage write after it", async () => {
+    const r = recording();
+    const h = harness(() => new SignedOut(), { storage: r.storage });
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    await h.clock.tick(60_000);
+    await settle();
+    expect(r.commits).toEqual(storedThenDropped("m-1").slice(0, 1));
+    expect(await stored(r.inner)).toEqual([["m-1", "unsent"]]);
+  });
+
+  it("discard drops every queued and applied mutation from storage", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    h.pullWith(() => new Error("pull failed"));
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush(); // m-1 applied, waiting for a pull
+    h.respondWith(() => new Error("network"));
+    h.outbox.enqueue(edit("t2"));
+    await h.outbox.flush(); // m-2 unsent, backing off
+    h.outbox.enqueue(edit("t3")); // m-3 discarded in the tick it was made
+    expect(h.outbox.discard()).toBe(2);
+    expect(await stored(r.inner)).toEqual([]);
+    expect(r.commits.at(-1)?.dropMutations?.slice().sort()).toEqual(["m-1", "m-2", "m-3"]);
+  });
+
+  it("an answer after discard writes nothing back", async () => {
+    const r = recording();
+    let release = () => {};
+    const h = harness(undefined, {
+      storage: r.storage,
+      send: (b) => new Promise<SendResult>((res) => (release = () => res(answer(b, "applied")))),
+    });
+    h.outbox.enqueue(edit("t1"));
+    const done = h.outbox.flush();
+    await settle();
+    h.outbox.discard();
+    await settle();
+    const atDiscard = r.commits.length;
+    expect(r.commits.at(-1)).toEqual({ dropMutations: ["m-1"] });
+    release();
+    await done;
+    await settle();
+    expect(r.commits.slice(atDiscard).filter((c) => c.putMutations)).toEqual([]);
+    expect(await stored(r.inner)).toEqual([]);
+  });
+
+  it("flush in the same tick as enqueue sends the mutation", async () => {
+    const h = harness();
+    const rejected: unknown[] = [];
+    h.outbox.onRejected((m, e) => rejected.push([m.id, e]));
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    expect(h.sent).toEqual([["m-1"]]);
+    expect(rejected).toEqual([]);
+    expect(h.outbox.pending()).toEqual([]);
+  });
+
+  it("a send waits for the mutation's write", async () => {
+    let finish: () => void = () => {};
+    const inner = memoryStorage();
+    const h = harness(undefined, {
+      storage: { commit: (c) => new Promise<void>((res) => (finish = () => void inner.commit(c).then(res))) },
+    });
+    h.outbox.enqueue(edit("t1"));
+    const done = h.outbox.flush();
+    await settle();
+    expect(h.sent).toEqual([]);
+    finish();
+    await settle();
+    expect(h.sent).toEqual([["m-1"]]);
+    finish(); // the applied write
+    await settle();
+    finish(); // the drop after the pull
+    await done;
+  });
+
+  it("an edit enqueued while a send waits for the writes goes only after its own write commits", async () => {
+    // Each commit stays open until the test resolves it, in order.
+    const open: (() => void)[] = [];
+    const committed = new Set<string>();
+    const sentUnstored: string[] = [];
+    const sent: string[][] = [];
+    const h = harness(undefined, {
+      storage: {
+        commit: (c) =>
+          new Promise<void>((res) =>
+            open.push(() => {
+              for (const m of c.putMutations ?? []) committed.add(m.mutation.id);
+              res();
+            }),
+          ),
+      },
+      send: async (batch) => {
+        for (const m of batch) if (!committed.has(m.id)) sentUnstored.push(m.id);
+        sent.push(batch.map((m) => m.id));
+        return answer(batch, "applied");
+      },
+    });
+    h.outbox.enqueue(edit("t1"));
+    const done = h.outbox.flush();
+    await settle();
+    // m-2 is enqueued while the loop waits for m-1's write.
+    h.outbox.enqueue(edit("t2"));
+    open.shift()!(); // m-1's put commits
+    await settle();
+    expect(sent).toEqual([]);
+    open.shift()!(); // m-2's put commits
+    await settle();
+    expect(sent).toEqual([["m-1", "m-2"]]);
+    expect(sentUnstored).toEqual([]);
+    // The applied write and the drop after the pull.
+    while (open.length > 0 || h.outbox.pending().length > 0) {
+      open.shift()?.();
+      await settle();
+    }
+    await done;
+  });
+
+  it("a failed write is reported and the mutation is still sent", async () => {
+    const errors: unknown[] = [];
+    const boom = new Error("disk full");
+    const h = harness(undefined, {
+      storage: { commit: async () => Promise.reject(boom) },
+      onStorageError: (e) => errors.push(e),
+    });
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    await settle();
+    expect(h.sent).toEqual([["m-1"]]);
+    expect(h.outbox.pending()).toEqual([]);
+    // unsent, applied, then dropped after the pull: three writes, three reports.
+    expect(errors).toEqual([boom, boom, boom]);
+  });
+
+  it("initial unsent mutations are sent with their ids, initial applied ones show in pending() until a pull lands", async () => {
+    const r = recording();
+    const sentMutation = { id: "old-1", at: "2026-11-26T09:00:00.000Z", op: "task.update" as const, sid: "t1", fields: { title: "a" } };
+    const waiting = { id: "old-2", at: "2026-11-26T09:01:00.000Z", op: "task.update" as const, sid: "t2", fields: { title: "b" } };
+    await r.inner.commit({
+      putMutations: [
+        { mutation: waiting, state: "applied" },
+        { mutation: sentMutation, state: "unsent" },
+      ],
+    });
+    const h = harness(undefined, {
+      storage: r.storage,
+      initial: [
+        { mutation: waiting, state: "applied" },
+        { mutation: sentMutation, state: "unsent" },
+      ],
+    });
+    // Restored without writing them again.
+    expect(r.commits).toEqual([]);
+    expect(h.outbox.pending().map((m) => m.id)).toEqual(["old-2", "old-1"]);
+    expect(h.outbox.unsent().map((m) => m.id)).toEqual(["old-1"]);
+    expect(h.clock.waiting()).toEqual([300]);
+    await h.clock.tick(300);
+    expect(h.sent).toEqual([["old-1"]]);
+    expect(h.pulls()).toBe(1);
+    expect(h.outbox.pending()).toEqual([]);
+    expect(await stored(r.inner)).toEqual([]);
   });
 });

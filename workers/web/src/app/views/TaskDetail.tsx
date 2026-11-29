@@ -8,7 +8,6 @@ import { DateEntry } from "../edit-session.ts";
 import type { Edits } from "../edits.ts";
 import {
   accentOf,
-  attachmentHref,
   canPreview,
   createdLabel,
   dateLabel,
@@ -54,23 +53,20 @@ import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
 import { CompleteButton, StarButton } from "./TaskRow.tsx";
 
 /**
- * One task: title and steps, My Day, reminder, due date, repeat, links and
- * files, the note, and the list and creation date. With `edits` the title,
- * steps, My Day, reminder, due date, repeat, a text note and the list can be changed
- * and the task deleted; links stay read-only, as does an HTML note (a flagged email's formatting would be lost if it
- * were sent back as text). Without `edits` (a task that isn't in the store)
- * everything is read-only. The note and every title are untrusted and render
- * as text; only http:, https: and mailto: URLs become links. `task` shows a
- * task that isn't in the store (an old search hit, loaded from the server);
- * `placeholder` stands in for it while it loads or when it didn't. A click on
- * a file calls `onOpenAttachment` instead of navigating, so the session can
- * be checked before the download starts; the link still works without
- * script. A click on an image calls `onPreviewAttachment` when given, and
- * its row gets a Download button. `onDeleted` runs after the task is deleted here, to close the pane.
- * With `edits` and `stepOrder` the steps reorder by dragging. With `edits`
- * each file can be deleted; with `uploads` too, files can be added ("Add
- * file", or dropped on the pane) and the task's uploads are listed under its
- * files until they arrive or, failed, are dismissed.
+ * One task: title and steps, My Day, reminder, due date, repeat, links and files, the note, and the
+ * list and creation date. With `edits` the title, steps, My Day, reminder, due date, repeat, a text
+ * note and the list can be changed and the task deleted; links stay read-only, as does an HTML note (a
+ * flagged email's formatting would be lost if it were sent back as text). Without `edits` (a task that
+ * isn't in the store) everything is read-only. The note and every title are untrusted and render as
+ * text; only http:, https: and mailto: URLs become links. `task` shows a task that isn't in the store
+ * (an old search hit, loaded from the server); `placeholder` stands in for it while it loads or when
+ * it didn't. Each file links to `attachmentUrl(id)`. A click on a file calls `onOpenAttachment`
+ * instead of navigating, so the session can be checked before the download starts; the link still
+ * works without script. A click on an image calls `onPreviewAttachment` when given, and its row gets a
+ * Download button. `onDeleted` runs after the task is deleted here, to close the pane. With `edits`
+ * and `stepOrder` the steps reorder by dragging. With `edits` each file can be deleted; with `uploads`
+ * too, files can be added ("Add file", or dropped on the pane) and the task's uploads are listed under
+ * its files until they arrive or, failed, are dismissed.
  */
 export function TaskDetail({
   store,
@@ -78,6 +74,7 @@ export function TaskDetail({
   today,
   timeZone,
   onBack,
+  attachmentUrl,
   onOpenAttachment,
   onPreviewAttachment,
   edits,
@@ -93,9 +90,11 @@ export function TaskDetail({
   today: string;
   timeZone: string;
   onBack: () => void;
-  onOpenAttachment: (href: string, name: string) => void;
+  /** The URL a file's link points to. */
+  attachmentUrl: (id: string) => string;
+  onOpenAttachment: (id: string, name: string) => void;
   /** Opens an image attachment in the preview. */
-  onPreviewAttachment?: (href: string, name: string) => void;
+  onPreviewAttachment?: (id: string, name: string) => void;
   edits?: Edits;
   onDeleted?: () => void;
   /** Whether the server has My Day on (capabilities.my_day); off hides the My Day row. */
@@ -322,6 +321,7 @@ export function TaskDetail({
         </section>
 
         <FilesCard
+          attachmentUrl={attachmentUrl}
           links={t.links}
           attachments={t.attachments}
           uploads={allUploads.filter((u) => u.taskId === t.id)}
@@ -431,6 +431,7 @@ const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes
  * would be empty.
  */
 export function FilesCard({
+  attachmentUrl,
   links,
   attachments,
   uploads,
@@ -442,13 +443,15 @@ export function FilesCard({
   onDismissUpload,
   onDismissRefused,
 }: {
+  /** The URL a file's link points to. */
+  attachmentUrl: (id: string) => string;
   links: MirrorTask["links"];
   attachments: MirrorTask["attachments"];
   uploads: readonly Upload[];
   refused: readonly { key: number; name: string; reason: string }[];
-  onOpen: (href: string, name: string) => void;
+  onOpen: (id: string, name: string) => void;
   /** Opens an image in the preview; without it, an image downloads like any file. */
-  onPreview?: (href: string, name: string) => void;
+  onPreview?: (id: string, name: string) => void;
   onDelete?: (a: { id: string; name: string }) => void;
   onAdd?: (files: Iterable<File>) => void;
   onDismissUpload: (sid: string) => void;
@@ -477,7 +480,7 @@ export function FilesCard({
       {attachments.map((a) => {
         const name = a.name ?? "File";
         const size = sizeLabel(a.size);
-        const href = attachmentHref(a.id);
+        const href = attachmentUrl(a.id);
         const preview = onPreview && canPreview(a.content_type) ? onPreview : null;
         return (
           <p key={a.id} className="detail-line file">
@@ -487,14 +490,14 @@ export function FilesCard({
               download={name}
               onClick={(e) => {
                 e.preventDefault();
-                (preview ?? onOpen)(href, name);
+                (preview ?? onOpen)(a.id, name);
               }}
             >
               {name}
             </a>
             {size !== null && <span className="file-size">{size}</span>}
             {preview && (
-              <button type="button" className="icon-button" aria-label={`Download ${name}`} onClick={() => onOpen(href, name)}>
+              <button type="button" className="icon-button" aria-label={`Download ${name}`} onClick={() => onOpen(a.id, name)}>
                 <DownloadIcon />
               </button>
             )}

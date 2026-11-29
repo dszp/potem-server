@@ -8,14 +8,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError } from "./api.ts";
 import { type Loader, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
 import { type TaskView, unsavedEditsText } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
-import { openAttachment, saveWithAnchor } from "./download.ts";
 import { type Editing, flushWithin } from "./editing.ts";
-import { type SessionClient, watchSession } from "./session.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus } from "./views/Notice.tsx";
@@ -24,12 +21,12 @@ import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx"
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
+import { type Host, SignedOutError } from "./host.ts";
 
 export interface AppDeps {
+  host: Host;
   store: MirrorStore;
-  session: SessionClient;
   loader: Loader;
-  bff: BffFetch;
   editing: Editing;
   appearance: Appearance;
 }
@@ -45,7 +42,8 @@ function useApp(): AppDeps {
 type Status = "loading" | "signed_out" | "error" | "ready";
 
 export function App() {
-  const { session, loader } = useApp();
+  const { host, loader } = useApp();
+  const { session } = host;
   const [status, setStatus] = useState<Status>(session.signedOut ? "signed_out" : "loading");
 
   useEffect(() => session.onSignedOut(() => setStatus("signed_out")), [session]);
@@ -53,8 +51,7 @@ export function App() {
   const start = useCallback(async () => {
     setStatus("loading");
     try {
-      const info = await session.current();
-      if (!info.signed_in) return; // onSignedOut has set the status
+      if (!(await session.ensureFresh())) return; // onSignedOut has set the status
       await loader.load();
       if (!session.signedOut) setStatus("ready");
     } catch (e) {
@@ -70,14 +67,15 @@ export function App() {
 
   useEffect(() => {
     if (status !== "ready") return;
-    const stopActivity = watchSession(session, { target: window, doc: document, win: window });
+    const stopActivity = session.watch();
     const stopFocus = watchFocus(loader, window);
     // The push socket says when to pull; the 30 s poll runs while it isn't open.
     const stopLive = watchLive({
       loader,
       session,
       doc: document,
-      openSocket: () => new WebSocket(new URL("/bff/socket", location.href).href.replace(/^http/, "ws")),
+      openSocket: () => host.openSocket(),
+      hiddenCloseMs: host.hiddenSocketCloseMs,
       schedule: (fn, ms) => {
         const t = setTimeout(fn, ms);
         return () => clearTimeout(t);
@@ -90,7 +88,7 @@ export function App() {
       stopFocus();
       stopLive();
     };
-  }, [status, session, loader]);
+  }, [status, host, session, loader]);
 
   switch (status) {
     case "loading":
@@ -98,7 +96,7 @@ export function App() {
     case "signed_out":
       return <SignedOut />;
     case "error":
-      return <LoadFailed onRetry={() => void start()} onSignOut={() => session.logout()} />;
+      return <LoadFailed onRetry={() => void start()} onSignOut={() => session.signOut()} />;
     case "ready":
       return <Ready />;
   }
@@ -135,7 +133,7 @@ function LoadFailed({ onRetry, onSignOut }: { onRetry: () => void; onSignOut: ()
 }
 
 function SignedOut() {
-  const { editing } = useApp();
+  const { host, editing } = useApp();
   const returnTo = window.location.pathname + window.location.search;
   // Sign-out drops edits the server hadn't received (editing.ts).
   const unsaved = unsavedEditsText(editing.discarded());
@@ -143,7 +141,9 @@ function SignedOut() {
     <main className="status-page">
       <h1>Potem</h1>
       {unsaved && <p>{unsaved}</p>}
-      <a href={`/auth/login?${new URLSearchParams({ return_to: returnTo })}`}>Sign in</a>
+      <button type="button" className="text-button link" onClick={() => host.session.signIn(returnTo)}>
+        Sign in
+      </button>
     </main>
   );
 }
@@ -160,7 +160,8 @@ function useRoute(): Route {
  * list, with a back control on each.
  */
 function Ready() {
-  const { store, session, loader, bff, editing, appearance } = useApp();
+  const { host, store, loader, editing, appearance } = useApp();
+  const { session, transport } = host;
   const route = useRoute();
   const today = useToday(loader);
   // Pending edits are shown against the owner's today ("due today", My Day).
@@ -189,23 +190,25 @@ function Ready() {
     // already blurred and saved an open edit box); what is still unsent is
     // then discarded and counted on the signed-out screen.
     flushWithin(editing.outbox)
-      .then(() => session.logout())
+      .then(() => session.signOut())
       .catch((e: unknown) => {
         console.error("sign-out failed", e);
         setSignOutFailed(true);
       })
       .finally(() => setSigningOut(false));
   };
-  const onOpenAttachment = (href: string, name: string) => {
-    void openAttachment(session, href, name, saveWithAnchor(document));
+  const onOpenAttachment = (id: string, name: string) => {
+    void transport.saveAttachment(id, name);
   };
-  // The session check comes first for a preview too: the <img> request can't
-  // refresh a token that ran out.
-  const [preview, setPreview] = useState<{ href: string; name: string } | null>(null);
+  // The session check comes first for a preview too (previewAttachment): the
+  // <img> request can't refresh a token that ran out.
+  const [preview, setPreview] = useState<{ id: string; href: string; name: string } | null>(null);
   // Any navigation (Back included) closes it: the file belongs to the task that was open.
   useEffect(() => setPreview(null), [route]);
-  const onPreviewAttachment = (href: string, name: string) => {
-    void openAttachment(session, href, name, (h, n) => setPreview({ href: h, name: n }));
+  const onPreviewAttachment = (id: string, name: string) => {
+    void transport.previewAttachment(id).then((href) => {
+      if (href !== null) setPreview({ id, href, name });
+    });
   };
   const closeTask = () => {
     // Replaced, not pushed: closing a task shouldn't grow the history stack.
@@ -259,7 +262,7 @@ function Ready() {
         route.view === "search" && (
           <SearchPane
             store={store}
-            bff={bff}
+            api={transport.api}
             route={route}
             today={today}
             timeZone={timeZone}
@@ -272,11 +275,12 @@ function Ready() {
         (route.view === "search" ? (
           <SearchDetail
             store={store}
-            bff={bff}
+            api={transport.api}
             id={task}
             today={today}
             timeZone={timeZone}
             onBack={closeTask}
+            attachmentUrl={transport.attachmentUrl}
             onOpenAttachment={onOpenAttachment}
             onPreviewAttachment={onPreviewAttachment}
             edits={editing.edits}
@@ -291,6 +295,7 @@ function Ready() {
             today={today}
             timeZone={timeZone}
             onBack={closeTask}
+            attachmentUrl={transport.attachmentUrl}
             onOpenAttachment={onOpenAttachment}
             onPreviewAttachment={onPreviewAttachment}
             edits={editing.edits}
@@ -305,7 +310,7 @@ function Ready() {
           key={preview.href}
           href={preview.href}
           name={preview.name}
-          onDownload={() => onOpenAttachment(preview.href, preview.name)}
+          onDownload={() => onOpenAttachment(preview.id, preview.name)}
           onClose={() => setPreview(null)}
         />
       )}

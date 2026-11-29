@@ -2,7 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useMemo, useRef } from "react";
 import { searchLocal } from "../../sync/smart-lists.ts";
 import type { MirrorStore } from "../../sync/store.ts";
-import type { BffFetch } from "../api.ts";
+import type { ApiFetch } from "../host.ts";
 import type { Edits } from "../edits.ts";
 import { olderTasks, parseSearchResponse, searchDetailSource, parseTaskResponse, searchPath, searchText } from "../model.ts";
 import { type Route, replaceRoute } from "../route.ts";
@@ -25,7 +25,7 @@ const OPTIONS: RowOptions = { showList: true, showMyDay: true, showCompletedDay:
  */
 export function SearchPane({
   store,
-  bff,
+  api,
   route,
   today,
   timeZone,
@@ -33,7 +33,7 @@ export function SearchPane({
   onBack,
 }: {
   store: MirrorStore;
-  bff: BffFetch;
+  api: ApiFetch;
   route: SearchRoute;
   today: string;
   timeZone: string;
@@ -48,7 +48,7 @@ export function SearchPane({
     () => searchLocal(store, text, { includeCompleted }).map((t) => t.id),
     [store, text, includeCompleted, tasksV],
   );
-  const [remote, retry] = useRemote(bff, all ? searchPath(q) : null, parseSearchResponse);
+  const [remote, retry] = useRemote(api, all ? searchPath(q) : null, parseSearchResponse);
   const older = useMemo(
     () => (remote.status === "ok" ? olderTasks(remote.data, localIds, store, includeCompleted) : []),
     [remote, localIds, store, includeCompleted, tasksV],
@@ -175,11 +175,12 @@ function OlderRow({
  */
 export function SearchDetail({
   store,
-  bff,
+  api,
   id,
   today,
   timeZone,
   onBack,
+  attachmentUrl,
   onOpenAttachment,
   onPreviewAttachment,
   edits,
@@ -188,13 +189,14 @@ export function SearchDetail({
   uploads,
 }: {
   store: MirrorStore;
-  bff: BffFetch;
+  api: ApiFetch;
   id: string;
   today: string;
   timeZone: string;
   onBack: () => void;
-  onOpenAttachment: (href: string, name: string) => void;
-  onPreviewAttachment: (href: string, name: string) => void;
+  attachmentUrl: (id: string) => string;
+  onOpenAttachment: (id: string, name: string) => void;
+  onPreviewAttachment: (id: string, name: string) => void;
   edits: Edits;
   myDay: boolean;
   /** Whether a mirrored task's steps can be reordered (canReorderSteps). */
@@ -204,8 +206,8 @@ export function SearchDetail({
 }) {
   useStoreKey(store, { task: id });
   const source = searchDetailSource(store, id);
-  const [remote, retry] = useRemote(bff, source === "server" ? `tasks/${encodeURIComponent(id)}` : null, parseTaskResponse);
-  const props = { store, id, today, timeZone, onBack, onOpenAttachment, onPreviewAttachment, myDay };
+  const [remote, retry] = useRemote(api, source === "server" ? `tasks/${encodeURIComponent(id)}` : null, parseTaskResponse);
+  const props = { store, id, today, timeZone, onBack, attachmentUrl, onOpenAttachment, onPreviewAttachment, myDay };
   if (source === "store") return <TaskDetail {...props} edits={edits} stepOrder={stepOrder} uploads={uploads} onDeleted={onBack} />;
   if (source === "gone") return <TaskDetail {...props} placeholder={<p className="empty">This task no longer exists.</p>} />;
   switch (remote.status) {

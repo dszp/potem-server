@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { FeedChange, FeedList, FeedTask } from "../sync/feed.ts";
 import type { Mutation, SendResult } from "../sync/mutation.ts";
+import { type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError } from "./api.ts";
 import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, watchOnline } from "./editing.ts";
+import { type ApiFetch, SignedOutError } from "./host.ts";
 
 function taskData(over: Partial<FeedTask> = {}): FeedTask {
   return {
@@ -40,6 +41,7 @@ function memoryStorage(initial: Record<string, string> = {}) {
     data,
     getItem: vi.fn((k: string) => data.get(k) ?? null),
     setItem: vi.fn((k: string, v: string) => void data.set(k, v)),
+    removeItem: vi.fn((k: string) => void data.delete(k)),
   };
 }
 
@@ -66,7 +68,8 @@ interface Posted {
 function setup(
   opts: {
     answer?: (body: Posted["body"]) => Response | Promise<Response>;
-    storage?: ReturnType<typeof memoryStorage> | null;
+    prefs?: ReturnType<typeof memoryStorage> | null;
+    syncStorage?: SyncStorage;
     pull?: (store: MirrorStore) => void;
     upload?: (taskId: string) => Promise<Response>;
   } = {},
@@ -75,7 +78,7 @@ function setup(
   store.applyPage([list("L1"), list("DEF", { wellknown: "defaultList" }), task("t1")]);
   const posted: Posted[] = [];
   const answer = opts.answer ?? ((b) => json(applied(b.mutations)));
-  const bff: BffFetch = async (path, init) => {
+  const api: ApiFetch = async (path, init) => {
     const body = JSON.parse(String(init?.body ?? "null")) as Posted["body"];
     posted.push({ path, method: init?.method, body });
     return answer(body);
@@ -97,14 +100,15 @@ function setup(
     for (const fn of [...pulledHooks]) fn();
   };
   const session = fakeSession();
-  const storage = opts.storage === undefined ? memoryStorage() : opts.storage;
+  const storage = opts.prefs === undefined ? memoryStorage() : opts.prefs;
   let n = 0;
   const editing = createEditing({
-    bff,
+    api,
     store,
     loader,
     session,
-    storage,
+    prefs: storage,
+    syncStorage: opts.syncStorage ?? memorySyncStorage(),
     random: () => `u${++n}`,
     now: () => new Date("2026-11-27T12:00:00.000Z"),
     schedule: () => () => {}, // timers never fire; tests flush
@@ -136,10 +140,34 @@ describe("createEditing: send", () => {
   });
 });
 
+describe("createEditing: sync storage", () => {
+  it("writes each edit to the sync storage as unsent", async () => {
+    const kept = memorySyncStorage();
+    const { editing } = setup({ syncStorage: kept });
+    editing.edits.rename("t1", "A");
+    await new Promise<void>((r) => setTimeout(r, 0));
+    expect((await kept.load()).outbox.map((m) => m.state)).toEqual(["unsent"]);
+  });
+
+  it("warns on a failed write and still sends the edit", async () => {
+    const boom = new Error("disk full");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { editing, posted } = setup({ syncStorage: { ...memorySyncStorage(), commit: () => Promise.reject(boom) } });
+      editing.edits.rename("t1", "B");
+      await editing.outbox.flush();
+      expect(posted).toHaveLength(1);
+      expect(warn).toHaveBeenCalledWith("outbox storage write failed", boom);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 describe("createEditing: client_id", () => {
   it("is made once as web-<uuid>, kept in potem.client_id, and reused", async () => {
     const storage = memoryStorage();
-    const first = setup({ storage });
+    const first = setup({ prefs: storage });
     first.editing.edits.rename("t1", "A");
     await first.editing.outbox.flush();
     const id = first.posted[0]!.body.client_id;
@@ -147,7 +175,7 @@ describe("createEditing: client_id", () => {
     expect(storage.data.get(CLIENT_ID_KEY)).toBe(id);
     expect(storage.setItem).toHaveBeenCalledTimes(1);
 
-    const second = setup({ storage });
+    const second = setup({ prefs: storage });
     second.editing.edits.rename("t1", "B");
     await second.editing.outbox.flush();
     expect(second.posted[0]!.body.client_id).toBe(id);
@@ -156,7 +184,7 @@ describe("createEditing: client_id", () => {
 
   it("replaces a stored value that isn't a web- id", async () => {
     const storage = memoryStorage({ [CLIENT_ID_KEY]: "mac-123" });
-    const { editing, posted } = setup({ storage });
+    const { editing, posted } = setup({ prefs: storage });
     editing.edits.rename("t1", "A");
     await editing.outbox.flush();
     expect(posted[0]!.body.client_id).toMatch(/^web-/);
@@ -172,9 +200,10 @@ describe("createEditing: client_id", () => {
       setItem: vi.fn(() => {
         throw new Error("QuotaExceededError");
       }),
+      removeItem: vi.fn(),
     };
     for (const storage of [broken, null]) {
-      const { editing, posted } = setup({ storage });
+      const { editing, posted } = setup({ prefs: storage });
       editing.edits.rename("t1", "A");
       editing.edits.rename("t1", "B");
       await editing.outbox.flush();
@@ -215,15 +244,15 @@ describe("createEditing: errors", () => {
   });
 
   it("sendMutations throws a MutationsHttpError carrying the status of a non-OK answer", async () => {
-    const bff: BffFetch = async () => json({ error: "too big" }, 413);
-    const err = await sendMutations(bff, "web-1", []).catch((e: unknown) => e);
+    const api: ApiFetch = async () => json({ error: "too big" }, 413);
+    const err = await sendMutations(api, "web-1", []).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(MutationsHttpError);
     expect((err as MutationsHttpError).status).toBe(413);
   });
 
   it("sendMutations returns the §5.3 body of an OK answer", async () => {
-    const bff: BffFetch = async () => json({ cursor: "c", results: [] });
-    await expect(sendMutations(bff, "web-1", [])).resolves.toEqual({ cursor: "c", results: [] });
+    const api: ApiFetch = async () => json({ cursor: "c", results: [] });
+    await expect(sendMutations(api, "web-1", [])).resolves.toEqual({ cursor: "c", results: [] });
   });
 
   it("a SignedOutError stops the outbox and keeps the edits for the count", async () => {
@@ -271,14 +300,16 @@ describe("createEditing: overlay", () => {
   it("follows the default list when the lists arrive after creation", () => {
     const store = new MirrorStore();
     const editing = createEditing({
-      bff: async () => json({}),
+      api: async () => json({}),
       store,
       loader: { today: () => "2026-11-26", pullAfter: async () => {}, info: () => null, onPulled: () => () => {} },
       session: fakeSession(),
-      storage: null,
+      prefs: null,
+      syncStorage: memorySyncStorage(),
       random: () => "u",
       now: () => new Date(),
       schedule: () => () => {},
+      upload: () => new Promise<Response>(() => {}),
     });
     const spy = vi.spyOn(store, "setPending");
     store.applyPage([list("DEF", { wellknown: "defaultList" })]);
@@ -335,6 +366,49 @@ describe("createEditing: sign-out", () => {
     expect(editing.uploads.pending()).toEqual([]);
     expect(editing.discarded()).toBe(3);
     expect(editing.uploads.add("t1", new File(["x"], "c.txt"))).toEqual({ refused: "stopped" });
+  });
+
+  it("sign-out counts the unsent edits, then erases the sync storage", async () => {
+    const kept = memorySyncStorage();
+    const countAtErase: (number | null)[] = [];
+    const { editing, session } = setup({
+      syncStorage: { ...kept, erase: () => (countAtErase.push(editing.discarded()), kept.erase()) },
+    });
+    editing.edits.rename("t1", "A");
+    await new Promise<void>((r) => setTimeout(r, 0));
+    expect((await kept.load()).outbox).toHaveLength(1);
+    session.end();
+    expect(countAtErase).toEqual([1]);
+    await new Promise<void>((r) => setTimeout(r, 0));
+    expect((await kept.load()).outbox).toEqual([]);
+  });
+
+  it("a storage write refused after sign-out's erase is not reported", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { editing, session } = setup();
+      editing.edits.rename("t1", "A");
+      session.end(); // discard() queues a drop that lands after the erase
+      await new Promise<void>((r) => setTimeout(r, 0));
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("warns when erasing the sync storage fails, and still counts", async () => {
+    const boom = new Error("locked");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { editing, session } = setup({ syncStorage: { ...memorySyncStorage(), erase: () => Promise.reject(boom) } });
+      editing.edits.rename("t1", "A");
+      session.end();
+      expect(editing.discarded()).toBe(1);
+      await new Promise<void>((r) => setTimeout(r, 0));
+      expect(warn).toHaveBeenCalledWith("sync storage erase failed", boom);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("counts zero when nothing was pending", () => {

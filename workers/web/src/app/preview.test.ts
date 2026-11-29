@@ -1,6 +1,6 @@
-import { createElement } from "react";
+import { type ReactElement, type ReactNode, createElement, isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { RASTER_TYPES } from "../bff/api.ts";
 import { PREVIEW_TYPES, canPreview } from "./model.ts";
 import { ImagePreview, outsideRect } from "./views/ImagePreview.tsx";
@@ -29,9 +29,32 @@ describe("canPreview", () => {
   });
 });
 
+const attachmentUrl = (id: string) => `test://files/${id}`;
+
+type FilesCardProps = Parameters<typeof FilesCard>[0];
+
+/** Renders FilesCard and keeps the element tree it returned, so a test can call its handlers. */
+function renderFilesCard(props: FilesCardProps): { html: string; tree: ReactNode } {
+  let tree: ReactNode = null;
+  function Probe() {
+    tree = FilesCard(props);
+    return tree;
+  }
+  return { html: renderToStaticMarkup(createElement(Probe)), tree };
+}
+
+/** The intrinsic elements in `node` (not inside child components) that `match` accepts. */
+function findAll(node: ReactNode, match: (el: ReactElement<Record<string, unknown>>) => boolean): ReactElement<Record<string, unknown>>[] {
+  if (Array.isArray(node)) return node.flatMap((n: ReactNode) => findAll(n, match));
+  if (!isValidElement<Record<string, unknown>>(node)) return [];
+  const here = match(node) ? [node] : [];
+  return [...here, ...findAll(node.props["children"] as ReactNode, match)];
+}
+
 describe("FilesCard", () => {
   const html = renderToStaticMarkup(
     createElement(FilesCard, {
+      attachmentUrl,
       links: [],
       attachments: [
         { id: "a1", name: "photo.jpg", size: 1000, content_type: "image/jpeg" },
@@ -58,6 +81,7 @@ describe("FilesCard", () => {
     const plain = renderToStaticMarkup(
       createElement(FilesCard, {
         links: [],
+        attachmentUrl,
         attachments: [{ id: "a1", name: "photo.jpg", size: 1000, content_type: "image/jpeg" }],
         uploads: [],
         refused: [],
@@ -67,6 +91,52 @@ describe("FilesCard", () => {
       }),
     );
     expect(plain).not.toContain('aria-label="Download photo.jpg"');
+  });
+
+  describe("handlers", () => {
+    const onOpen = vi.fn();
+    const onPreview = vi.fn();
+    const { html, tree } = renderFilesCard({
+      attachmentUrl,
+      links: [],
+      attachments: [
+        { id: "a1", name: "photo.jpg", size: 1000, content_type: "image/jpeg" },
+        { id: "a2", name: "notes.txt", size: 10, content_type: "text/plain" },
+      ],
+      uploads: [],
+      refused: [],
+      onOpen,
+      onPreview,
+      onDismissUpload: noop,
+      onDismissRefused: noop,
+    });
+    const link = (name: string) => findAll(tree, (el) => el.type === "a" && el.props["download"] === name)[0]!;
+    const click = (el: ReactElement<Record<string, unknown>>) =>
+      (el.props["onClick"] as (e: { preventDefault(): void }) => void)({ preventDefault: noop });
+
+    it("links each file to attachmentUrl(id)", () => {
+      expect(html).toContain('href="test://files/a1"');
+      expect(html).toContain('href="test://files/a2"');
+    });
+
+    it("calls onPreview with an image's id and name", () => {
+      onPreview.mockClear();
+      click(link("photo.jpg"));
+      expect(onPreview).toHaveBeenCalledWith("a1", "photo.jpg");
+    });
+
+    it("calls onOpen with another file's id and name", () => {
+      onOpen.mockClear();
+      click(link("notes.txt"));
+      expect(onOpen).toHaveBeenCalledWith("a2", "notes.txt");
+    });
+
+    it("calls onOpen with an image's id and name from its Download button", () => {
+      onOpen.mockClear();
+      const button = findAll(tree, (el) => el.type === "button" && el.props["aria-label"] === "Download photo.jpg")[0]!;
+      click(button);
+      expect(onOpen).toHaveBeenCalledWith("a1", "photo.jpg");
+    });
   });
 });
 

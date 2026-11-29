@@ -1,6 +1,6 @@
 # Potem for Windows, then Android: design
 
-Status: design approved by David on 2026-11-29; nothing is built. Written 2026-11-28.
+Status: design approved by David on 2026-11-29; phase 0 (the seams in `workers/web`) is built, nothing else is. Written 2026-11-28.
 
 Potem for Windows is a Tauri 2 app: a Rust shell around the system WebView2, running the
 web client's React app (`workers/web/src/app`) and its TypeScript sync engine
@@ -59,7 +59,7 @@ not `tsconfig.worker.json`. A boundary test, like the existing ones, holds these
 
 - `src/app` and `src/sync` import nothing from `src/hosts/tauri`.
 - `src/hosts/tauri` imports nothing from `src/bff` or `src/hosts/cloudflare`.
-- Only `src/hosts/tauri` imports `@tauri-apps/api`.
+- Only `src/hosts/tauri` imports `@tauri-apps/*`.
 
 Tauri's `build.frontendDist` points at `workers/web/dist-desktop`, built by a second Vite
 entry (`src/hosts/tauri/index.html`). The web build and its wrangler deploy don't change.
@@ -186,40 +186,57 @@ already takes its I/O injected (`pull.ts` takes `FetchPage`, `outbox.ts` takes `
 `push.ts` takes `open`) and stays host-free.
 
 ```ts
-// workers/web/src/app/host.ts (sketch)
+// workers/web/src/app/host.ts (as shipped; comments shortened)
 
-/** Sync API access. `path` is the path after /api/v1/, with its query. */
+class SignedOutError extends Error {}   // the session ended; the signed-out flow has already run
+
+/** `path` is the path after /api/v1/, with its query. A POST body is JSON. */
+type ApiFetch = (
+  path: string,
+  init?: { signal?: AbortSignal; method?: "POST"; body?: string },
+) => Promise<Response>;
+
 interface Transport {
-  api(path: string, init?: { signal?: AbortSignal; method?: "POST"; body?: string }): Promise<Response>;
-  /** POST /api/v1/attachments (SYNC-API 5.6). */
-  uploadAttachment(req: { taskSid: string; sid: string; name: string; file: UploadSource }): Promise<Response>;
-  /** Save or open an attachment the person clicked. */
-  openAttachment(id: string, name: string): Promise<void>;
-  /** A URL an <img> can load for a theme image. */
+  api: ApiFetch;
+  /** POST attachments (SYNC-API 5.6); resolves with the server's answer unchanged. */
+  uploadAttachment(req: UploadRequest): Promise<Response>;
+  /** The URL an <a> or <img> uses for an attachment. */
+  attachmentUrl(id: string): string;
+  /** Saves the attachment as `name`; does nothing once signed out. */
+  saveAttachment(id: string, name: string): Promise<void>;
+  /** A URL an <img> can load now, or null once signed out. */
+  previewAttachment(id: string): Promise<string | null>;
+  /** The URL an <img> or CSS background uses for a theme image (SYNC-API 4.9). */
   themeImageUrl(id: string): string;
 }
 
 interface Session {
   readonly signedOut: boolean;
   onSignedOut(cb: () => void): () => void;
-  /** true when requests can go out; refreshes first if due. */
+  /** true when requests can go out, refreshing first if due; false after the signed-out flow ran. Throws when unreachable. */
   ensureFresh(): Promise<boolean>;
-  signIn(): void;
+  /** Runs while the app is ready (the web's idle sign-out); returns a stop function. */
+  watch(): () => void;
+  /** Starts sign-in, returning to `returnTo` (a path and query) afterwards. */
+  signIn(returnTo: string): void;
+  /** Ends the session; throws, still signed in, when the server refuses. */
   signOut(): Promise<void>;
 }
 
-/** Small per-install settings: theme, client_id. Not secrets. */
+/** Small per-install settings (theme, client_id). Not secrets. Same method names as Storage. */
 interface Prefs {
-  get(key: string): string | null;
-  set(key: string, value: string): void;
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
 }
 
 interface Host {
   transport: Transport;
   session: Session;
-  openSocket(): SocketLike;          // the engine's existing type
-  prefs: Prefs;
-  storage(serverId: string): Promise<SyncStorage>;   // see "Storage"
+  openSocket(): SocketLike;            // the engine's existing type
+  hiddenSocketCloseMs: number | null;  // a hidden page closes its socket after this long; null keeps it open
+  prefs: Prefs | null;                 // null when the platform has none
+  storage: SyncStorage;                // one the host opens; see "Storage"
 }
 ```
 
@@ -236,6 +253,24 @@ implement them without a change above it.
 `remote.ts` don't change. The desktop implementation builds a `Response` from the
 command's status, headers and body.
 
+Three rules about sign-out hold for every host. `host.ts` states them too.
+
+1. **The host clears and seals the mirror first.** Before any `onSignedOut` listener
+   runs, the host has called `store.clear()` and then `store.seal()` on the
+   `MirrorStore`, so a feed page still in flight can't repopulate it. The web host does
+   this in `session.ts` (`endSession`), and `editing.ts`'s sign-out listener relies on
+   it.
+2. **No response after sign-out.** Once the session has ended, `api` and
+   `uploadAttachment` run the signed-out flow if it hasn't run and throw
+   `SignedOutError`. They never resolve with a response after sign-out, including one
+   that arrives after another request signed out, and never return a 401 for an ended
+   session. The outbox (`isSignedOut`), the loader and `remote.ts` stop on that error
+   instead of retrying.
+3. **Signed out is final for the page.** `signedOut` never goes back to false, the
+   store can't be unsealed, the outbox stays stopped and `storage.erase()` can't be
+   undone. `signIn()` must therefore end in a fresh page load; on the desktop, a fresh
+   app state with new instances of all of these.
+
 The two hosts differ behind the interfaces in these ways:
 
 - **Refresh.** The web transport retries after `401 session_refresh_needed`, because
@@ -243,10 +278,14 @@ The two hosts differ behind the interfaces in these ways:
   transport never sees `session_refresh_needed`. It sees `signed_out` only when the
   server refuses the refresh token (`invalid_grant`), or the Access session has ended.
 - **Idle timeout and cross-tab state.** `watchSession`, the Web Lock and the
-  `potem-session` BroadcastChannel stay in the web host. The desktop has one window, one
-  session and no idle sign-out (see "Where the web app's behaviour differs").
-- **Attachments.** On the web, `openAttachment` checks the session and clicks an
-  `<a download>`, as `download.ts` does now. On the desktop, the command shows the
+  `potem-session` BroadcastChannel stay in the web host, which runs the idle sign-out
+  from `Session.watch()`. The desktop has one window, one session and no idle sign-out
+  (see "Where the web app's behaviour differs"), so its `watch()` does nothing. It also
+  sets `hiddenSocketCloseMs` to `null` to keep a hidden window's socket open.
+- **Attachments.** The app names an attachment by id and asks the host: `attachmentUrl`
+  for a link, `saveAttachment` to save, `previewAttachment` for an image the modal shows.
+  On the web, `saveAttachment` checks the session and clicks an
+  `<a download>`, as `download.ts` does. On the desktop, the command shows the
   Windows Save dialog and Rust streams the file to disk. "Open" saves to a temporary
   folder, marks the file as downloaded from the internet (the `Zone.Identifier`
   stream), and opens it with its default app, so SmartScreen and Office's Protected View
@@ -378,7 +417,7 @@ Whether the web moves to IndexedDB is web milestone 5's decision. (The BFF alrea
 returns a per-session `data_key`, unused so far, for encrypting such a web store.)
 
 ```ts
-// workers/web/src/sync/storage.ts (sketch)
+// workers/web/src/sync/storage.ts (as shipped; comments shortened)
 
 interface StoredMutation {
   mutation: Mutation;            // id and at as first enqueued
@@ -386,44 +425,38 @@ interface StoredMutation {
 }
 
 interface StoredAccount {
-  kind: "server" | "local";
   cursor: string | null;
   /** false while a full sync is still paging. */
   complete: boolean;
-  rows: readonly FeedChange[];   // one current row per entity, as the feed sends it
-  outbox: readonly StoredMutation[];
+  rows: readonly FeedChange[];   // one current row per (kind, id), as the feed last sent it
+  outbox: readonly StoredMutation[];   // in the order first put
 }
 
 /** One atomic write. */
 interface Commit {
-  reset?: true;                  // delete every row first (a full sync's first page)
-  rows?: readonly FeedChange[];  // upserts and deletion records, applied in order
+  reset?: true;                  // delete every row (not the mutations) before applying `rows`
+  rows?: readonly FeedChange[];  // upserts and deletion records
   cursor?: string;
   complete?: boolean;
-  putMutations?: readonly StoredMutation[];
-  dropMutations?: readonly string[];
-  /** The reminder schedule for the tasks this commit touched (see below). */
-  reminders?: { tasks: readonly string[]; due: readonly DueReminder[] };
-}
-
-/** One reminder a native scheduler can show without the page. */
-interface DueReminder {
-  taskSid: string;
-  at: number;                    // epoch ms
-  title: string;                 // what the notification shows
-  listName: string;
+  putMutations?: readonly StoredMutation[];   // upserts by id; an existing id keeps its place
+  dropMutations?: readonly string[];          // applied after putMutations
 }
 
 interface SyncStorage {
   load(): Promise<StoredAccount>;
+  /** All of it or none of it. */
   commit(c: Commit): Promise<void>;
-  /** A 410: discard local data before the full sync. Keeps unsent mutations. */
-  wipe(): Promise<void>;
+  /** Deletes rows, cursor, mutations and meta (sign-out). Runs after writes already issued; final: later commits and setMeta reject. */
+  erase(): Promise<void>;
+  /** Small per-account values (client_id, server_id); null when unset. */
   meta(key: string): Promise<string | null>;
   setMeta(key: string, value: string): Promise<void>;
-  close(): Promise<void>;
 }
 ```
+
+`memoryStorage()` is the shipped implementation; `storage.contract.ts` is the suite every
+implementation runs. Phase 3 adds the reminder schedule to `Commit` (below), phase 4 a
+`kind` on `StoredAccount`, and phase 2 a `close()` where its database needs one.
 
 The rules this interface carries:
 
@@ -440,10 +473,18 @@ The rules this interface carries:
   false, and the app shows the sync as still loading rather than presenting a partial
   list as the whole.
 - **A 410 discards local data and runs a full sync.** Unsent mutations survive it, as
-  they do in memory today ("pending edits survive a 410 resync").
+  they do in memory today ("pending edits survive a 410 resync"). The discard is the full
+  sync's first commit with `reset: true`, which deletes rows and keeps mutations; there is
+  no separate `wipe()`. `erase()` is the sign-out call and deletes everything. An
+  implementation orders it after every write already issued, by queuing it behind open
+  transactions or aborting them, so nothing an earlier commit wrote survives it.
+- **Every feed row is stored,** whatever its kind: `theme_image` and `app_settings` rows
+  too, so a restart shows the same app as the session before it.
 - **One database per account,** named after `server_id` from `GET /sync/info` (SYNC-API
-  section 14.2). `server_id` is a UUID today (`IndexCore.syncInfo`); Rust still checks
-  the name against `[A-Za-z0-9-]{1,64}` before using it in a path.
+  section 14.2). The host opens it and hands the app one `SyncStorage` as `Host.storage`;
+  the app never asks for a database by id. `server_id` is a UUID today
+  (`IndexCore.syncInfo`); Rust still checks the name against `[A-Za-z0-9-]{1,64}` before
+  using it in a path.
 - **Unsent mutations keep their ids across restarts.** The outbox writes a mutation with
   its id and `at` before it may be sent, and sends only mutations whose write has
   committed. A retry after a restart is then the same mutation, and the server answers
@@ -472,10 +513,13 @@ The rules this interface carries:
   TypeScript one by shared test cases (the pattern the web engine already uses for a
   body's plain text), and leaves alone the rows of tasks that have unsent edits; the page
   stores that set of task sids in `meta` whenever the outbox changes.
-The engine changes this needs are small. `pullAll` gains a storage argument and commits
-before `applyPage`. `createOutbox` gains a persistence hook and an initial queue, and
-`send` waits for the enqueue's commit. Both keep working with the in-memory
-implementation, so the web's behaviour doesn't change.
+
+The engine changes this needed are in: `pullAll` takes a storage and commits each page
+before `applyPage`. `createOutbox` writes each mutation's state (unsent, applied, drop)
+through one ordered chain and accepts an `initial` stored outbox. A failed mutation write
+doesn't block sending: the outbox reports it and sends anyway. A restored `initial`
+outbox sends without user action. Both keep working with the in-memory implementation,
+so the web's behaviour doesn't change.
 
 The desktop schema stays generic so that task logic stays in TypeScript, in one engine:
 an `entities` table of `(kind, id, data_json)`, an `outbox` table of
@@ -524,7 +568,7 @@ rather than from the page, and the commit rules (page plus cursor, clear plus fi
 page) are enforced in one place.
 
 **Local accounts.** A local-only account (phase 4) is a `StoredAccount` with
-`kind: "local"`, the reserved `server_id` `local` as the Mac app uses, no cursor, and
+a `kind` of `"local"` (added then), the reserved `server_id` `local` as the Mac app uses, no cursor, and
 `complete` true. Its engine commits each edit's resulting rows, their reminders, and the
 mutation's removal in one `Commit`, which the interface already allows.
 
@@ -658,19 +702,45 @@ When the window gains focus, the app pulls, as the web page does on `focus`
 
 ### Phase 0: interfaces in `workers/web`
 
-Delivers the seams, with no change in web behaviour.
+Delivers the seams, with no change in web behaviour. Shipped.
 
 Changes in `workers/web`:
 
 - `src/app/host.ts` with `Transport`, `Session`, `Prefs` and `Host`. `api.ts`,
-  `session.ts` and `download.ts` become the web host's implementation; `main.tsx`
-  builds the web `Host` and passes it to the app.
+  `session.ts` and `download.ts` become the web host's implementation (`web-host.ts`
+  builds it); `main.tsx` builds the web `Host` and passes it to the app.
+  `host-boundary.test.ts` holds every other app file to it.
 - `App.tsx`'s socket and sign-in link, and `model.ts`'s `attachmentHref`, go through
   the `Host`.
-- `src/sync/storage.ts` with the interface and an in-memory implementation; `pullAll`
-  and `createOutbox` take it.
-- `watchLive` takes the hidden-close delay as an option.
-- The boundary test for `src/hosts/tauri` (it can land with an empty folder).
+- `src/sync/storage.ts` with the interface, `memoryStorage()` and its contract suite;
+  `pullAll` and `createOutbox` take it.
+- `watchLive` takes the hidden-close delay as an option (`Host.hiddenSocketCloseMs`).
+- `src/hosts/tauri-boundary.test.ts`: nothing outside `src/hosts/tauri` imports it or
+  `@tauri-apps/*`, and nothing in it imports `src/bff` or `src/hosts/cloudflare`. It
+  passes with the folder absent.
+
+Changed in phase 0 from the sketches this document first held:
+
+- No `wipe()` that keeps mutations. A 410's discard is the full sync's first commit with
+  `reset: true`. `erase()` deletes everything, mutations and meta included, and is final
+  for the instance.
+- Every feed row is stored whatever its kind, `theme_image` and `app_settings` included.
+- `themeImageUrl` and `meta`/`setMeta` are in now. `Commit.reminders` and `DueReminder`
+  (phase 3), `StoredAccount.kind` (phase 4) and `close()` wait for the phases that
+  define them.
+- Attachments go through the host by id: `attachmentUrl`, `saveAttachment`,
+  `previewAttachment`. There is no `openAttachment`.
+- `Prefs` keeps the `Storage` method names: `getItem`, `setItem`, `removeItem`.
+- `Host.storage` is one `SyncStorage` the host opens, not `storage(serverId)`.
+- A failed mutation write doesn't block sending; the outbox reports it and sends anyway.
+  A restored `initial` outbox sends without user action.
+- `Session.watch()` carries the web's idle sign-out, and `hiddenSocketCloseMs: null`
+  keeps a hidden page's socket open.
+- The sign-out rules are part of the interface ("The seams"): the host seals the mirror
+  before the listeners run, `api` and `uploadAttachment` throw `SignedOutError` after
+  sign-out, and sign-in after sign-out needs a fresh page or app state.
+- The outbox waits until its write chain stops growing before it takes a batch, so an
+  edit enqueued during the wait is sent only after its own write commits.
 
 Done when every existing web test passes unchanged in meaning, the engine's boundary
 test still passes, and the web client deployed to the test server behaves as before.
