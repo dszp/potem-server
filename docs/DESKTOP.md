@@ -225,8 +225,19 @@ interface Session {
   expire(): void;
   /** Starts sign-in, returning to `returnTo` (a path and query) afterwards. */
   signIn(returnTo: string): void;
-  /** Ends the session with reason "signed_out"; throws, still signed in, when the server refuses. */
+  /**
+   * Ends the session with reason "signed_out" and deletes local data. With no answer from
+   * the server it still does both and leaves the sign-out pending; throws, still signed in,
+   * only when the server answers with a refusal.
+   */
   signOut(): Promise<void>;
+  /** After an expiry: deletes local data, kept edits included, and asks the server to end the session. */
+  discardSaved(): Promise<void>;
+  /** A sign-out the server hasn't heard: the next start sends it before anything else. */
+  readonly signOutPending: boolean;
+  onSignOutPending(cb: () => void): () => void;
+  /** Sends the pending sign-out; true once nothing is pending, false when it got no answer. */
+  finishSignOut(): Promise<boolean>;
 }
 
 /** Small per-install settings (theme, client_id). Not secrets. Same method names as Storage. */
@@ -442,7 +453,8 @@ lives in `src/sync` and uses host-free types only; the desktop implements it wit
 through Rust commands. The web has implemented it since milestone 5 as an encrypted
 IndexedDB database (`src/app/idb-storage.ts`, `crypt.ts`, `open-storage.ts`): one
 database per server, `potem-<server_id>`, with every value AES-GCM encrypted under a
-non-extractable key made from the BFF's per-session `data_key`. It runs the same
+non-extractable key made from the BFF's per-session `data_key`, and bound to its record
+(`<store>:<key>` is the AES-GCM additional data). It runs the same
 `describeStorageContract` suite as `memoryStorage()`. The sections below describe the
 interface both implement; "Opening storage" describes the part that moved into the host.
 
@@ -501,7 +513,8 @@ server id), and the app then shows its sign-in or load-failure screen. What it r
   An offline open (`offline: true`) starts from a stored key with no network answer.
 - `keyCheck` settles once the stored key and server have been checked against the
   network: `same`; `rekeyed` (a new sign-in to the same server: the outbox moved to the
-  new key and the rows, cursor and `complete` flag were dropped, so `saved` is stale);
+  new key and the rows, cursor, `complete` flag and saved deadlines were dropped, so
+  `saved` is stale);
   `wrong_server` (the database belonged to another server: it was destroyed with its
   unsent edits, counted in `unsent`, and the new server's database opened when
   `switched`); `unchecked` (no answer); `failed` (the old key and data are kept for the
@@ -735,13 +748,17 @@ When the window gains focus, the app pulls, as the web page does on `focus`
 - **Sign-in.** The web links to `/auth/login`. The desktop shows a sign-in screen with
   the server URL field and runs the flow above.
 - **Sign-out** removes the account and its database on the desktop (above). The web
-  clears memory only.
+  deletes its database and key, and keeps a sign-out the server didn't hear pending in
+  prefs until the next start online sends it, because the browser still holds the
+  session cookie.
 - **Idle timeout.** The web signs out after `idle_minutes` without activity, because a
   browser may be shared. The desktop has no idle sign-out: the Windows lock screen
   covers an unattended machine, and the refresh token's 14-day slide bounds a forgotten
   one.
-- **Leave-page warning.** The web asks before unloading while edits are unsent
-  (`beforeunload` in `main.tsx`). In phase 1 the desktop does the same on the window's
+- **Leave-page warning.** The web asks before unloading only when leaving would lose
+  something (`warnOnLeave` in `editing.ts`): an edit box holding unsaved text, an upload
+  the server hasn't answered, or an unsent edit storage doesn't hold yet (all unsent
+  edits, on memory storage). In phase 1 the desktop does the same on the window's
   close request, because its outbox is still in memory. From phase 2 unsent edits are on
   disk, so only an edit box holding unsaved text needs handling: on Quit the app asks
   open editors to save into the outbox, which they can do because the page is still
