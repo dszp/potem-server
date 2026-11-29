@@ -1,3 +1,4 @@
+import type { SyncSource } from "../index/sync-source";
 import { z, type ZodRawShape } from "zod";
 import type { McpServer, ToolCallback, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
@@ -3841,7 +3842,7 @@ class ToDoTools implements TokenProvider {
       index,
       substrate: sub ? async () => sub : () => this.#buildSubstrateClient(),
       accessToken: () => this.getAccessToken(),
-      source: (await index.syncSource()).stored,
+      source: await this.#syncSource(),
     });
   }
 
@@ -3863,8 +3864,27 @@ class ToDoTools implements TokenProvider {
   }
 
   // The stored source, not SYNC_SOURCE: a mismatched variable never flips it.
+  // It is decided once per index and never changes while the server runs, so
+  // one read serves this instance (on Cloudflare each read is a DO round trip,
+  // and a session lives up to a day). Only a resolved read is kept: a failed
+  // one is retried on the next call rather than failing every later call.
+  #storedSource: Promise<SyncSource> | null = null;
+
+  #syncSource(): Promise<SyncSource> {
+    if (!this.#storedSource) {
+      const read = this.#index()
+        .syncSource()
+        .then((s) => s.stored);
+      this.#storedSource = read;
+      read.catch(() => {
+        if (this.#storedSource === read) this.#storedSource = null;
+      });
+    }
+    return this.#storedSource;
+  }
+
   async #localMode(): Promise<boolean> {
-    return (await this.#index().syncSource()).stored === "local";
+    return (await this.#syncSource()) === "local";
   }
 
   #unavailableInLocalMode(): McpResponse {
