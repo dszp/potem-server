@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] – 2026-11-28
+
 ### Added
 - **Standalone mode** (`SYNC_SOURCE=standalone`): the server's own SQLite index is the source of truth
   instead of Microsoft To Do. The sync API and the MCP tools write the index directly, one
@@ -40,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opens it in a dialog with Download and Close; a Download button beside the file still saves
   it at once. Other files download as before. The BFF's attachment route is unchanged: the
   image loads as a same-origin `<img>`, and the session is checked first.
+
+### Changed
+- **Every deployment gets a `SYNC_SOURCE` variable, `"graph"` by default.** The first deploy of
+  this release shows it as an added variable. An existing server is a Graph mirror whatever the
+  variable says, so nothing changes for it.
 
 ### Fixed
 - **In the web client, clicking the + beside "Add a task" or "Next step" focuses the box.** The
