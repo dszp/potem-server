@@ -15,13 +15,21 @@ describe("crypt", () => {
   it("seal then unseal returns an equal value", async () => {
     const { key } = await importDataKey(subtle, DATA_KEY);
     const value = { title: "Buy milk", n: 3, nested: { done: false, tags: ["a", "b"] }, none: null };
-    expect(await unseal(subtle, key, await seal(subtle, key, value, random))).toEqual(value);
+    expect(await unseal(subtle, key, await seal(subtle, key, value, random, "rows:task:t1"), "rows:task:t1")).toEqual(value);
+  });
+
+  it("a ciphertext sealed for one record fails to unseal as another", async () => {
+    const { key } = await importDataKey(subtle, DATA_KEY);
+    const s = await seal(subtle, key, "secret", random, "rows:task:t1");
+    await expect(unseal(subtle, key, s, "rows:task:t2")).rejects.toThrow();
+    await expect(unseal(subtle, key, s, "meta:task:t1")).rejects.toThrow();
+    expect(await unseal(subtle, key, s, "rows:task:t1")).toBe("secret");
   });
 
   it("two seals of one value differ: each gets a fresh 12-byte IV", async () => {
     const { key } = await importDataKey(subtle, DATA_KEY);
-    const a = await seal(subtle, key, "same", random);
-    const b = await seal(subtle, key, "same", random);
+    const a = await seal(subtle, key, "same", random, "r");
+    const b = await seal(subtle, key, "same", random, "r");
     expect(a.iv).toHaveLength(12);
     expect(b.iv).toHaveLength(12);
     expect([...a.iv]).not.toEqual([...b.iv]);
@@ -31,23 +39,23 @@ describe("crypt", () => {
   it("unseal with another key rejects", async () => {
     const { key } = await importDataKey(subtle, DATA_KEY);
     const { key: other } = await importDataKey(subtle, OTHER_KEY);
-    await expect(unseal(subtle, other, await seal(subtle, key, "secret", random))).rejects.toThrow();
+    await expect(unseal(subtle, other, await seal(subtle, key, "secret", random, "r"), "r")).rejects.toThrow();
   });
 
   it("unseal of an altered ciphertext byte rejects", async () => {
     const { key } = await importDataKey(subtle, DATA_KEY);
-    const s = await seal(subtle, key, "secret", random);
+    const s = await seal(subtle, key, "secret", random, "r");
     const ct = new Uint8Array(s.ct.slice(0));
     ct[0] = ct[0]! ^ 1;
-    await expect(unseal(subtle, key, { iv: s.iv, ct: ct.buffer })).rejects.toThrow();
+    await expect(unseal(subtle, key, { iv: s.iv, ct: ct.buffer }, "r")).rejects.toThrow();
   });
 
   it("unseal with an altered IV rejects", async () => {
     const { key } = await importDataKey(subtle, DATA_KEY);
-    const s = await seal(subtle, key, "secret", random);
+    const s = await seal(subtle, key, "secret", random, "r");
     const iv = new Uint8Array(s.iv);
     iv[0] = iv[0]! ^ 1;
-    await expect(unseal(subtle, key, { iv, ct: s.ct })).rejects.toThrow();
+    await expect(unseal(subtle, key, { iv, ct: s.ct }, "r")).rejects.toThrow();
   });
 
   it("the imported key is not extractable and only encrypts and decrypts", async () => {
@@ -70,12 +78,12 @@ describe("crypt", () => {
 
   it("seal refuses a random function that returns the wrong length", async () => {
     const { key } = await importDataKey(subtle, DATA_KEY);
-    await expect(seal(subtle, key, "x", (n) => new Uint8Array(n - 1))).rejects.toThrow();
+    await expect(seal(subtle, key, "x", (n) => new Uint8Array(n - 1), "r")).rejects.toThrow();
   });
 
   it("seal refuses a value JSON can't carry", async () => {
     const { key } = await importDataKey(subtle, DATA_KEY);
-    await expect(seal(subtle, key, undefined, random)).rejects.toThrow();
+    await expect(seal(subtle, key, undefined, random, "r")).rejects.toThrow();
   });
 });
 

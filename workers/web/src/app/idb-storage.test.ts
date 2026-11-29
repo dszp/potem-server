@@ -92,6 +92,22 @@ async function rawRecords(idb: IDBFactory): Promise<{ store: string; key: IDBVal
   return out;
 }
 
+/** Writes one raw record, as something other than this module could. */
+async function rawPut(idb: IDBFactory, store: string, key: IDBValidKey, value: unknown): Promise<void> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const r = idb.open(`potem-${SERVER}`);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([store], "readwrite");
+    tx.objectStore(store).put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+  db.close();
+}
+
 const latin1 = (bytes: Uint8Array) => String.fromCharCode(...bytes);
 
 describe("idb-storage", () => {
@@ -138,6 +154,31 @@ describe("idb-storage", () => {
       "outbox/m1",
       "rows/task:t1",
     ]);
+  });
+
+  it("a ciphertext moved to another record's key fails to unseal", async () => {
+    const { idb, storage } = await setUp();
+    await storage.commit({ rows: [task("t1", "One"), task("t2", "Two")], putMutations: [unsent("m1"), unsent("m2")] });
+    await storage.setMeta("client_id", "abc");
+    await storage.setMeta("theme", "dark");
+    const records = await rawRecords(idb);
+    const at = (store: string, key: string) => records.find((r) => r.store === store && r.key === key)!.value;
+
+    // A row's ciphertext put under another row's key.
+    await rawPut(idb, "rows", "task:t2", at("rows", "task:t1"));
+    await expect(storage.load()).rejects.toThrow();
+    await rawPut(idb, "rows", "task:t2", at("rows", "task:t2"));
+    expect((await storage.load()).rows).toHaveLength(2);
+
+    // An outbox record under another mutation's id.
+    await rawPut(idb, "outbox", "m2", { ...(at("outbox", "m1") as object), seq: (at("outbox", "m2") as { seq: number }).seq });
+    await expect(storage.load()).rejects.toThrow();
+    await rawPut(idb, "outbox", "m2", at("outbox", "m2"));
+
+    // A meta value under another name.
+    await rawPut(idb, "meta", "theme", at("meta", "client_id"));
+    await expect(storage.meta("theme")).rejects.toThrow();
+    expect(await storage.meta("client_id")).toBe("abc");
   });
 
   it("a commit whose encryption fails writes nothing", async () => {
@@ -315,6 +356,17 @@ describe("idb-storage", () => {
     // New puts still go after the moved ones.
     await moved.commit({ putMutations: [unsent("m0")] });
     expect(ids((await moved.load()).outbox)).toEqual(["m2", "m1", "m3", "m0"]);
+  });
+
+  it("rekey drops the saved deadlines: they were the earlier sign-in's", async () => {
+    const { db, storage, k } = await setUp();
+    await storage.setMeta("deadlines", JSON.stringify({ endsAt: 1, idleEnd: 1, idleMs: 1 }));
+    await storage.setMeta("client_id", "abc");
+    const next = await importDataKey(crypto.subtle, KEY_B);
+    await db.rekey(k.key, next);
+    const moved = db.storage(next.key);
+    expect(await moved.meta("deadlines")).toBeNull();
+    expect(await moved.meta("client_id")).toBe("abc");
   });
 
   describe("a rekey that fails leaves the old key and outbox readable", () => {

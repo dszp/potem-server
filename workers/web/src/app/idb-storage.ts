@@ -4,9 +4,10 @@ import { type DataKey, type Sealed, seal, unseal } from "./crypt.ts";
 import { isServerId } from "./server-id.ts";
 
 // The web app's SyncStorage: one IndexedDB database per server, every value
-// AES-GCM sealed under the account's key (crypt.ts). Only IndexedDB keys are in
-// the clear: "<kind>:<id>" for rows, the mutation id for the outbox, the meta
-// name, and the outbox's `seq`. Design: docs/superpowers/specs/2026-11-29-web-m5-offline-design.md,
+// AES-GCM sealed under the account's key (crypt.ts) and bound to its record:
+// "<store>:<key>" is the additional data, so a value copied to another key or
+// store won't unseal. Only IndexedDB keys are in the clear: "<kind>:<id>" for
+// rows, the mutation id for the outbox, the meta name, and the outbox's `seq`. Design: docs/superpowers/specs/2026-11-29-web-m5-offline-design.md,
 // "The database" and "The key".
 //
 // WebCrypto is async and an IndexedDB transaction can't wait on it (it commits
@@ -37,7 +38,8 @@ export interface AccountDb {
    * Decrypts the outbox and meta under `from`, re-encrypts under `to.key`, drops
    * the rows, and replaces the key, in one transaction. The cursor and complete
    * flag go with the rows: a cursor kept over an empty mirror would make the
-   * next pull incremental over nothing. Rejects, changing nothing, when `from`
+   * next pull incremental over nothing. The saved session deadlines go too:
+   * they were the earlier sign-in's. Rejects, changing nothing, when `from`
    * is not the stored key (checked even when there is nothing else to decrypt)
    * or any step fails.
    */
@@ -64,6 +66,8 @@ const COMPLETE = "complete";
 const KEY_CHECK = "key_check";
 const KEY_CHECK_VALUE = "potem-key-check";
 const RESERVED_META = new Set([CURSOR, COMPLETE, KEY_CHECK]);
+/** Meta a rekey drops with the rows: the cursor and complete flag describe them, and the deadlines were the earlier sign-in's (offline.ts DEADLINES_META). */
+const DROPPED_ON_REKEY = new Set([...RESERVED_META, "deadlines"]);
 
 interface OutboxRecord extends Sealed {
   seq: number;
@@ -74,6 +78,8 @@ interface KeyRecord {
 }
 
 const rowKey = (r: FeedChange) => `${r.kind}:${r.id}`;
+/** The additional data a record's ciphertext is bound to. */
+const record = (store: string, key: IDBValidKey) => `${store}:${String(key)}`;
 
 type Step = <A extends unknown[]>(fn: (...args: A) => void) => (...args: A) => void;
 
@@ -157,19 +163,27 @@ function refuseReserved(name: string): void {
 
 function accountStorage(db: IDBDatabase, env: AccountDbEnv, key: CryptoKey, shared: Shared): SyncStorage {
   const { subtle, random } = env;
-  const sealValue = (v: unknown) => seal(subtle, key, v, random);
+  const sealValue = (store: string, k: IDBValidKey, v: unknown) => seal(subtle, key, v, random, record(store, k));
+  const unsealValue = (store: string, k: IDBValidKey, v: Sealed) => unseal(subtle, key, v, record(store, k));
   const { run, refuseAfterErase } = shared;
 
   return {
     load: () =>
       run(async (): Promise<StoredAccount> => {
+        let rowKeys: IDBValidKey[] = [];
         let rowValues: Sealed[] = [];
+        let outboxKeys: IDBValidKey[] = [];
         let outboxValues: OutboxRecord[] = [];
         let cursor: Sealed | undefined;
         let complete: Sealed | undefined;
         await transact(db, [ROWS, OUTBOX, META], "readonly", (tx, step) => {
+          const rk = tx.objectStore(ROWS).getAllKeys();
+          rk.onsuccess = step(() => (rowKeys = rk.result));
           const rows = tx.objectStore(ROWS).getAll();
           rows.onsuccess = step(() => (rowValues = rows.result as Sealed[]));
+          // The index's primary keys, in the index's (seq) order, as getAll returns the values.
+          const ok = tx.objectStore(OUTBOX).index(BY_SEQ).getAllKeys();
+          ok.onsuccess = step(() => (outboxKeys = ok.result));
           const outbox = tx.objectStore(OUTBOX).index(BY_SEQ).getAll();
           outbox.onsuccess = step(() => (outboxValues = outbox.result as OutboxRecord[]));
           const c = tx.objectStore(META).get(CURSOR);
@@ -178,10 +192,10 @@ function accountStorage(db: IDBDatabase, env: AccountDbEnv, key: CryptoKey, shar
           d.onsuccess = step(() => (complete = d.result as Sealed | undefined));
         });
         const [rows, outbox, cursorValue, completeValue] = await Promise.all([
-          Promise.all(rowValues.map((v) => unseal(subtle, key, v) as Promise<FeedChange>)),
-          Promise.all(outboxValues.map((v) => unseal(subtle, key, v) as Promise<StoredMutation>)),
-          cursor ? unseal(subtle, key, cursor) : null,
-          complete ? unseal(subtle, key, complete) : false,
+          Promise.all(rowValues.map((v, i) => unsealValue(ROWS, rowKeys[i]!, v) as Promise<FeedChange>)),
+          Promise.all(outboxValues.map((v, i) => unsealValue(OUTBOX, outboxKeys[i]!, v) as Promise<StoredMutation>)),
+          cursor ? unsealValue(META, CURSOR, cursor) : null,
+          complete ? unsealValue(META, COMPLETE, complete) : false,
         ]);
         if (cursorValue !== null && typeof cursorValue !== "string") throw new TypeError("storage: stored cursor is not a string");
         if (typeof completeValue !== "boolean") throw new TypeError("storage: stored complete is not a boolean");
@@ -209,10 +223,10 @@ function accountStorage(db: IDBDatabase, env: AccountDbEnv, key: CryptoKey, shar
         // Seal everything before the transaction opens. The queue holds later
         // calls until this one's transaction settles.
         const [rowSeals, putSeals, cursorSeal, completeSeal] = await Promise.all([
-          Promise.all(rowsIn.map((r) => (r.deleted ? null : sealValue(r)))),
-          Promise.all(puts.map((m) => sealValue(m))),
-          c.cursor !== undefined ? sealValue(c.cursor) : undefined,
-          c.complete !== undefined ? sealValue(c.complete) : undefined,
+          Promise.all(rowsIn.map((r) => (r.deleted ? null : sealValue(ROWS, rowKey(r), r)))),
+          Promise.all(puts.map((m) => sealValue(OUTBOX, m.mutation.id, m))),
+          c.cursor !== undefined ? sealValue(META, CURSOR, c.cursor) : undefined,
+          c.complete !== undefined ? sealValue(META, COMPLETE, c.complete) : undefined,
         ]);
 
         const stores: string[] = [];
@@ -299,7 +313,7 @@ function accountStorage(db: IDBDatabase, env: AccountDbEnv, key: CryptoKey, shar
           got.onsuccess = step(() => (rec = got.result as Sealed | undefined));
         });
         if (!rec) return null;
-        const value = await unseal(subtle, key, rec);
+        const value = await unsealValue(META, name, rec);
         if (typeof value !== "string") throw new TypeError(`storage: meta "${name}" is not a string`);
         return value;
       }),
@@ -309,7 +323,7 @@ function accountStorage(db: IDBDatabase, env: AccountDbEnv, key: CryptoKey, shar
         refuseAfterErase();
         refuseReserved(name);
         if (typeof value !== "string") throw new TypeError("storage: a meta value must be a string");
-        const sealed = await sealValue(value);
+        const sealed = await sealValue(META, name, value);
         await transact(db, [META], "readwrite", (tx) => {
           tx.objectStore(META).put(sealed, name);
         });
@@ -366,7 +380,7 @@ export async function openAccountDb(env: AccountDbEnv, serverId: string): Promis
     setKey: (k) =>
       run(async () => {
         refuseAfterErase();
-        const check = await seal(subtle, k.key, KEY_CHECK_VALUE, random);
+        const check = await seal(subtle, k.key, KEY_CHECK_VALUE, random, record(META, KEY_CHECK));
         await transact(db, [KEY, META], "readwrite", (tx) => {
           // add, not put: replacing a key would strand everything sealed under it.
           tx.objectStore(KEY).add({ key: k.key, fingerprint: k.fingerprint } satisfies KeyRecord, KEY_RECORD);
@@ -400,18 +414,20 @@ export async function openAccountDb(env: AccountDbEnv, serverId: string): Promis
         // with an empty outbox and no other meta.
         const checkAt = metaNames.indexOf(KEY_CHECK);
         if (checkAt < 0) throw new Error("storage: no key check stored; nothing to rekey from");
-        if ((await unseal(subtle, from, metaRecs[checkAt]!)) !== KEY_CHECK_VALUE) {
+        if ((await unseal(subtle, from, metaRecs[checkAt]!, record(META, KEY_CHECK))) !== KEY_CHECK_VALUE) {
           throw new Error("storage: the key check does not match");
         }
 
         const keptMeta = metaNames
           .map((name, i) => ({ name, rec: metaRecs[i]! }))
-          .filter(({ name }) => !RESERVED_META.has(name as string));
-        const reseal = async (rec: Sealed) => seal(subtle, to.key, await unseal(subtle, from, rec), random);
+          .filter(({ name }) => !DROPPED_ON_REKEY.has(name as string));
+        // Same record, new key: the additional data doesn't change.
+        const reseal = async (store: string, k: IDBValidKey, rec: Sealed) =>
+          seal(subtle, to.key, await unseal(subtle, from, rec, record(store, k)), random, record(store, k));
         const [check, outboxSeals, metaSeals] = await Promise.all([
-          seal(subtle, to.key, KEY_CHECK_VALUE, random),
-          Promise.all(outboxRecs.map(reseal)),
-          Promise.all(keptMeta.map(({ rec }) => reseal(rec))),
+          seal(subtle, to.key, KEY_CHECK_VALUE, random, record(META, KEY_CHECK)),
+          Promise.all(outboxRecs.map((rec, i) => reseal(OUTBOX, outboxIds[i]!, rec))),
+          Promise.all(keptMeta.map(({ name, rec }) => reseal(META, name, rec))),
         ]);
 
         await transact(db, ALL_STORES, "readwrite", (tx) => {

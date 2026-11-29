@@ -1,8 +1,13 @@
 // AES-GCM sealing for what the web app keeps in IndexedDB (idb-storage.ts).
 // The key is the session's data_key from GET /bff/session, imported as a
-// non-extractable CryptoKey: page script can use it but never read its bytes
-// back. WebCrypto and the random source are parameters, so this file reads no
-// globals and web-host.ts decides what to pass.
+// non-extractable CryptoKey: the stored CryptoKey can't be exported. (The
+// data_key string itself reaches page script in every GET /bff/session answer
+// while the session is live.) WebCrypto and the random source are parameters,
+// so this file reads no globals and web-host.ts decides what to pass.
+//
+// Each ciphertext is bound to the record it is stored as: `record` (for
+// idb-storage, "<store>:<key>") is the AES-GCM additional data, so a value
+// moved to another record, or another store, fails to unseal.
 
 export interface DataKey {
   key: CryptoKey;
@@ -58,6 +63,8 @@ export async function seal(
   key: CryptoKey,
   value: unknown,
   random: (n: number) => Uint8Array,
+  /** The record the value is stored as; unseal must name the same one. */
+  record: string,
 ): Promise<Sealed> {
   // Serialised before the first await, so a caller that changes `value` after
   // calling seal can't change what gets encrypted.
@@ -65,12 +72,12 @@ export async function seal(
   if (json === undefined) throw new TypeError("crypt: value has no JSON form");
   const iv = new Uint8Array(random(IV_BYTES));
   if (iv.length !== IV_BYTES) throw new RangeError(`crypt: random returned ${iv.length} bytes, not ${IV_BYTES}`);
-  const ct = await subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(json));
+  const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: new TextEncoder().encode(record) }, key, new TextEncoder().encode(json));
   return { iv, ct };
 }
 
-/** Rejects when the key is wrong or the ciphertext was altered. */
-export async function unseal(subtle: SubtleCrypto, key: CryptoKey, s: Sealed): Promise<unknown> {
-  const pt = await subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(s.iv) }, key, s.ct);
+/** Rejects when the key is wrong, the ciphertext was altered, or it was sealed for another record. */
+export async function unseal(subtle: SubtleCrypto, key: CryptoKey, s: Sealed, record: string): Promise<unknown> {
+  const pt = await subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(s.iv), additionalData: new TextEncoder().encode(record) }, key, s.ct);
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pt));
 }
