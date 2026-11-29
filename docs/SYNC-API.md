@@ -1476,6 +1476,12 @@ stores the mode, and the feed carries it like any other list. It can't be delete
 grouped, as in To Do. Every list created in local mode gets a `sort_key` at the top of
 the sidebar, so any of them can be a reorder's reference.
 
+In local mode an excluded list (section 1.2) is hidden, not dropped. The index is the
+only copy of its tasks, so it keeps them: the feed sends the list and each of its tasks
+as deletion records, a full sync leaves them out, and `GET /tasks/{sid}` answers 404.
+Switching the list back on sends the list and its tasks again under the same ids. The
+MCP tools still read a hidden list's tasks.
+
 Sign-in still goes through Microsoft and the `OWNER_EMAIL` gate. In Graph mode a sign-in
 by a different Microsoft account (another `/me.id`) wipes the index, because Microsoft
 holds the data. In local mode the index is the only copy, so that sign-in is refused

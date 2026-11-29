@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mode, and a `SYNC_SOURCE` that disagrees with the stored mode stops sync and fails `/health`
   with `sync_source_mismatch`. `capabilities.source` reports `"local"`, and the Graph-only tools
   answer `unavailable_in_local_mode`; every other MCP tool, reads included, works from the
-  index. A fresh local index starts with a default list, "Tasks". In local mode a sign-in
+  index. A fresh local index starts with a default list, "Tasks". Excluding a list in local mode hides it and
+  its tasks from the apps and keeps them; switching it back on brings them back. In local mode a sign-in
   stores the owner's identity but no Microsoft tokens, and a sign-in by a different Microsoft
   account is refused with `owner_mismatch` instead of wiping the index. The server doesn't back
   up a local deployment's data: back up the Node host's database and `BLOB_DIR` (a local Node

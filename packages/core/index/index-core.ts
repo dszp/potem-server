@@ -1261,9 +1261,18 @@ export class IndexCore implements TokenProvider {
     const pending = { cfg, at: Date.now() };
     this.#pendingListsConfig = pending;
     await this.#state.put(PENDING_LISTS_CONFIG_KEY, pending);
+    // A Graph mirror drops an excluded list's rows (To Do still has them). A
+    // local index is their only copy, so it keeps them, and the feed hides an
+    // excluded list's tasks instead (change-feed.ts buildTasks): each task is
+    // logged again so devices drop it now and get it back when the list is
+    // switched back on.
+    const local = await this.#isLocal();
     const changed = this.#transact(() => {
       const c = this.#storeListSync(this.listLists(), cfg);
-      for (const x of c) if (x.to === "excluded") this.#purgeSkippedList(x.list_id);
+      for (const x of c) {
+        if (!local && x.to === "excluded") this.#purgeSkippedList(x.list_id);
+        if (local && (x.to === "excluded" || x.from === "excluded")) this.#relogListTasks(x.list_id);
+      }
       return c;
     });
     // Hot lists also make alarm() re-arm at once when this lands mid-cycle,
@@ -3272,6 +3281,20 @@ export class IndexCore implements TokenProvider {
       }
     }
     return anyOutstanding;
+  }
+
+  // Log every task of a list again, under the list's current sid, so the
+  // feed sends each one (live or as a deletion, by the list's setting).
+  #relogListTasks(listId: string): void {
+    const tasks = `SELECT m.sid FROM tasks t JOIN entity_map m ON m.kind = 'task' AND m.graph_id = t.task_id WHERE t.list_id = ?`;
+    this.#sql.exec(`DELETE FROM sync_log WHERE kind = 'task' AND sid IN (${tasks})`, listId);
+    this.#sql.exec(
+      `INSERT INTO sync_log (kind, sid, deleted, list_sid, at_ms)
+         SELECT 'task', sid, 0, (SELECT sid FROM entity_map WHERE kind = 'list' AND graph_id = ?), ? FROM (${tasks})`,
+      listId,
+      Date.now(),
+      listId,
+    );
   }
 
   // Drop a skipped list's indexed rows + task sync_state (FTS cascades via the
