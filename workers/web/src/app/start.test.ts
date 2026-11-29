@@ -20,6 +20,7 @@ import {
   leaveOldServer,
   readSavedStart,
   reconnect,
+  retryUnfinishedStart,
   failureKind,
   takeDroppedEditsText,
 } from "./start.ts";
@@ -524,6 +525,75 @@ describe("an offline start and its saved deadlines", () => {
     expect(editing.lapsedEdits()).toBe(1);
     expect(r.saved).toBeUndefined();
     expect(r.outbox).toHaveLength(1); // kept for the next sign-in
+  });
+});
+
+describe("retryUnfinishedStart", () => {
+  function page(failures: number) {
+    let verdicts = 0;
+    const gate = { check: vi.fn(async (): Promise<Verdict> => (++verdicts <= failures ? "unreachable" : "ok")) };
+    const shown: StartState[] = [];
+    const starter = createStart(
+      { session: { ensureFresh: async () => true, signedOut: false }, loader: { load: async () => {}, hydrated: () => true }, gate },
+      (st) => shown.push(st),
+    );
+    const doc = Object.assign(new EventTarget(), {
+      visibilityState: "visible" as DocumentVisibilityState,
+      show(v: DocumentVisibilityState) {
+        doc.visibilityState = v;
+        doc.dispatchEvent(new Event("visibilitychange"));
+      },
+    });
+    const unfinished = () => {
+      const last = shown.at(-1);
+      return last?.status === "ready" && last.offline;
+    };
+    return { gate, shown, starter, doc, unfinished };
+  }
+
+  it("a hydrated page whose start failed tries again every 30 s while visible, and stops once it is ready", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const p = page(2);
+      await p.starter.run();
+      expect(p.shown.at(-1)).toEqual({ status: "ready", offline: true });
+      const stop = retryUnfinishedStart(p.starter, p.doc, p.unfinished);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(p.gate.check).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(p.gate.check).toHaveBeenCalledTimes(2);
+      expect(p.shown.at(-1)).toEqual({ status: "ready", offline: true });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(p.gate.check).toHaveBeenCalledTimes(3);
+      expect(p.shown.at(-1)).toEqual({ status: "ready", offline: false });
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(p.gate.check).toHaveBeenCalledTimes(3);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits while hidden, and tries at once on becoming visible after 30 s", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const p = page(5);
+      await p.starter.run();
+      const stop = retryUnfinishedStart(p.starter, p.doc, p.unfinished);
+      p.doc.show("hidden");
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(p.gate.check).toHaveBeenCalledTimes(1);
+      p.doc.show("visible");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(p.gate.check).toHaveBeenCalledTimes(2);
+      stop();
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(p.gate.check).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

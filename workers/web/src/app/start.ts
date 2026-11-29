@@ -11,7 +11,7 @@ import type { Outbox } from "../sync/outbox.ts";
 import type { StoredMutation } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type KeyCheck, NetworkError, type OpenedStorage, type Prefs, type Session, SignedOutError } from "./host.ts";
-import { INFO_META, type Loader, type SavedSync } from "./loader.ts";
+import { INFO_META, type Loader, type SavedSync, watchVisiblePoll } from "./loader.ts";
 import { droppedUploadsText, unsavedEditsText } from "./model.ts";
 import { DEADLINES_META, lapsedAt, parseDeadlines } from "./offline.ts";
 import type { Uploader } from "./uploads.ts";
@@ -237,6 +237,32 @@ export function createStart(deps: StartDeps, show: (s: StartState) => void): Sta
 export function reconnect(deps: { startUnfinished: boolean; start(): void; reload(): Promise<void> }): void {
   if (deps.startUnfinished) deps.start();
   else deps.reload().catch((e: unknown) => console.warn("pull on reconnect failed", e));
+}
+
+/**
+ * Runs an unfinished start again every 30 s while the page is visible, and at
+ * once when it becomes visible after 30 s (watchVisiblePoll), until
+ * `unfinished()` is false. A page can show saved data offline while the
+ * browser still says it is online, and then no online event comes to retry
+ * it. Returns a function that stops it.
+ */
+export function retryUnfinishedStart(
+  start: Pick<Start, "run">,
+  doc: EventTarget & { visibilityState: string },
+  unfinished: () => boolean,
+): () => void {
+  // Stopped after the attempt settles, never inside the poll's own call (it
+  // re-arms its timer after calling).
+  const stop = watchVisiblePoll(
+    {
+      reload: () =>
+        (unfinished() ? start.run() : Promise.resolve()).then(() => {
+          if (!unfinished()) stop();
+        }),
+    },
+    doc,
+  );
+  return stop;
 }
 
 /** The prefs key that carries the discarded edits' count across leaveOldServer's reload: a number, or "unknown". */

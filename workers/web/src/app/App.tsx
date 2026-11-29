@@ -24,7 +24,7 @@ import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 import type { Host } from "./host.ts";
 import { type Connectivity, networkUp } from "./offline.ts";
-import { type StartState, type StorageGate, createStart, reconnect } from "./start.ts";
+import { type StartState, type StorageGate, createStart, reconnect, retryUnfinishedStart } from "./start.ts";
 
 export interface AppDeps {
   host: Host;
@@ -99,6 +99,13 @@ export function App() {
       window.removeEventListener("focus", retry);
     };
   }, [unreachable, start, loader]);
+
+  // A start that failed while the browser still says it's online gets no
+  // online event: try it again every 30 s while visible, until it finishes.
+  useEffect(() => {
+    if (!offline) return;
+    return retryUnfinishedStart(starter, document, () => offlineRef.current);
+  }, [offline, starter]);
 
   useEffect(() => {
     if (status !== "ready") return;
