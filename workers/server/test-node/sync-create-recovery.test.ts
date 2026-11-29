@@ -41,6 +41,7 @@ function fakeCtx(opts: { lists?: Array<{ id: string; displayName: string }>; fir
       findListForTask: async () => ({ list_id: "L1" }),
     },
     writes: { run: (fn: () => Promise<unknown>) => fn() },
+    source: "graph",
   } as unknown as OpsContext;
   return { ctx, posts, reserved };
 }
@@ -171,6 +172,7 @@ describe("recovery never takes another mutation's entity", () => {
       },
       index: c,
       writes: { run: (fn: () => Promise<unknown>) => fn() },
+      source: "graph",
     } as unknown as OpsContext;
     const exec = syncExecutor(ctx);
     const store = storeOf(c);

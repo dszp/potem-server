@@ -1,9 +1,10 @@
 import type { SubstrateClient, SubstrateTask } from "../graph/substrate-client";
 import { bestEffort, type OpsContext } from "./context";
-import { findMyDayRowById, isIncompleteRow, planMyDayMove, secondsToCommittedOrder, type MyDaySlot } from "./my-day-order";
+import { findMyDayRowById, isIncompleteRow, myDaySlot, planMyDayMove, secondsToCommittedOrder } from "./my-day-order";
 import type { ReorderPosition } from "./position";
 import { orderToMs } from "./reorder";
 import { err, ok, type ToolResult } from "./result";
+import * as local from "./local/my-day";
 
 // myday.add / myday.remove / myday.reorder (docs/SYNC-API.md section 5.2). My
 // Day is invisible to Graph: membership is the Substrate task's CommittedDay
@@ -22,7 +23,7 @@ export function todayInTimeZone(timeZone: string): string {
 }
 
 // `date` defaulted to today and validated.
-function myDayDate(ctx: OpsContext, date: string | undefined): ToolResult<string> {
+export function myDayDate(ctx: OpsContext, date: string | undefined): ToolResult<string> {
   const day = date ?? todayInTimeZone(ctx.env.TIMEZONE);
   if (!MY_DAY_DATE_RE.test(day)) return err("invalid_date", { date: day, hint: "Use YYYY-MM-DD." });
   return ok(day);
@@ -43,6 +44,7 @@ export function addToMyDay(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; date?: string },
 ): Promise<ToolResult<MyDayResult>> {
+  if (ctx.source === "local") return local.addToMyDay(ctx, input);
   const { list_id, task_id } = input;
   return ctx.writes.run(async () => {
     const day = myDayDate(ctx, input.date);
@@ -77,6 +79,7 @@ export function removeFromMyDay(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; postponed_day?: string },
 ): Promise<ToolResult<{ list_id: string; task_id: string; task: SubstrateTask }>> {
+  if (ctx.source === "local") return local.removeFromMyDay(ctx, input);
   const { list_id, task_id, postponed_day } = input;
   return ctx.writes.run(async () => {
     const sub = await ctx.substrate();
@@ -114,6 +117,7 @@ export function reorderMyDayTask(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; date?: string; position: ReorderPosition },
 ): Promise<ToolResult<MyDayResult & { committed_order: string; respaced: number }>> {
+  if (ctx.source === "local") return local.reorderMyDayTask(ctx, input);
   const { list_id, task_id, position } = input;
   return ctx.writes.run(async () => {
     const day = myDayDate(ctx, input.date);
@@ -156,42 +160,4 @@ async function writeCommittedOrder(ctx: OpsContext, sub: SubstrateClient, list_i
     ctx.index.updateMyDayFields(task_id, { committed_order: task.CommittedOrder ?? order }),
   );
   return task;
-}
-
-// The insertion slot among `neighbors` (display order, mover excluded) for a
-// position. A reference outside `neighbors` (a completed task, still in `rows`)
-// is placed by its value.
-async function myDaySlot(
-  position: Exclude<ReorderPosition, { kind: "set" }>,
-  rows: Array<{ task_id: string; committed_order: string | null }>,
-  neighbors: Array<{ task_id: string; committed_order: string | null }>,
-  date: string,
-): Promise<ToolResult<MyDaySlot>> {
-  switch (position.kind) {
-    case "top":
-    case "bottom":
-      return ok({ kind: position.kind });
-    case "index":
-      if (position.index <= 1) return ok({ kind: "top" });
-      return ok(position.index > neighbors.length ? { kind: "bottom" } : { kind: "at", index: position.index - 1 });
-    case "before":
-    case "after": {
-      const id = position.reference_id;
-      const ref = findMyDayRowById(rows, id);
-      if (!ref) return err("reference_not_on_my_day", { reference_task_id: id, date });
-      const refMs = orderToMs(ref.committed_order);
-      if (refMs === null) {
-        return err("reference_has_no_committed_order", {
-          reference_task_id: id,
-          hint: "The reference task has no My Day order; move it first (e.g. position 'top').",
-        });
-      }
-      const at = neighbors.findIndex((r) => r.task_id === id);
-      if (at >= 0) return ok({ kind: "at", index: position.kind === "before" ? at : at + 1 });
-      const refS = Math.floor(refMs / 1000);
-      const seconds = (r: { committed_order: string | null }) => Math.floor((orderToMs(r.committed_order) as number) / 1000);
-      const above = neighbors.filter((r) => (position.kind === "before" ? seconds(r) > refS : seconds(r) >= refS)).length;
-      return ok({ kind: "at", index: above });
-    }
-  }
 }

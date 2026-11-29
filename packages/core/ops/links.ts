@@ -2,6 +2,7 @@ import { LinkedResourceSchema, type LinkedResource } from "../graph/types";
 import { createLinkedResource, getTaskWithSubresources } from "../graph/todo-resources";
 import { bestEffort, isGraphNotFound, reserveSid, type OpsContext } from "./context";
 import { err, ok, type ToolResult } from "./result";
+import * as local from "./local/links";
 
 // link.create / link.update / link.delete (docs/SYNC-API.md section 5.2). To Do
 // allows one linked resource per task. The index write-throughs keep a just-
@@ -32,6 +33,7 @@ export function createLink(
     sid?: string;
   },
 ): Promise<ToolResult<LinkResult>> {
+  if (ctx.source === "local") return local.createLink(ctx, input);
   const { list_id, task_id } = input;
   return ctx.writes.run(async () => {
     try {
@@ -58,6 +60,8 @@ export async function findCreatedLinks(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; sid: string },
 ): Promise<LinkedResource[]> {
+  // A local create is atomic: there is never an earlier attempt to find.
+  if (ctx.source === "local") return [];
   const task = await getTaskWithSubresources(ctx.graph, input.list_id, input.task_id);
   const found = (task.linkedResources ?? []).filter((l) => l.externalId === input.sid);
   if (found.length === 1) {
@@ -80,6 +84,7 @@ export function updateLink(
     web_url?: string | null;
   },
 ): Promise<ToolResult<LinkResult>> {
+  if (ctx.source === "local") return local.updateLink(ctx, input);
   const { list_id, task_id, resource_id } = input;
   const body: Record<string, unknown> = {};
   if (input.application_name !== undefined) body.applicationName = input.application_name;
@@ -102,6 +107,7 @@ export function deleteLink(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; resource_id: string },
 ): Promise<ToolResult<{ list_id: string; task_id: string; resource_id: string }>> {
+  if (ctx.source === "local") return local.deleteLink(ctx, input);
   const { list_id, task_id, resource_id } = input;
   return ctx.writes.run(async () => {
     try {

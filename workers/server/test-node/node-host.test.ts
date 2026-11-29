@@ -4,6 +4,8 @@ import { buildNodeEnv, InvalidConfigError, MissingConfigError } from "../src/hos
 import { backgroundTasks, createHandler, startScheduler, toPublicOrigin } from "../src/hosts/node/http";
 import { SCOPES, storeTokens } from "@potem/core/auth/microsoft";
 import { MAX_TOOL_INPUT_ELEMENTS } from "@potem/core/mcp/server";
+import { dailyBlobSweep } from "../src/hosts/node/blob-sweep";
+import { memoryBlobs } from "./_memory-blobs";
 import { ORIGIN, oauthClient, stubMicrosoft } from "./_oauth-client";
 
 const vars = {
@@ -70,6 +72,37 @@ describe("node host", () => {
     // Cleared before the handler ran, as on a Durable Object.
     expect(await second.state.getAlarm()).toBeNull();
     sched.stop();
+  });
+
+  it("sweeps the blob store once a day from the heartbeat, and again after a restart only when a day has passed", async () => {
+    vi.useFakeTimers();
+    const db = openDatabase(":memory:");
+    const blobs = memoryBlobs();
+    const { core, state, backend } = (() => {
+      const b = buildNodeEnv(db, vars, blobs.store);
+      return { core: b.core, state: b.state, backend: b.env.ownerIndex() };
+    })();
+    // An old object no row names: the sweep deletes it.
+    const old = (n: number) => `attachments/${n.toString(16).padStart(32, "0")}`;
+    await blobs.store.put(old(1), new Uint8Array([1]));
+    vi.spyOn(core, "alarm").mockResolvedValue();
+    vi.spyOn(core, "ensureSyncing").mockResolvedValue(undefined as never);
+    const sched = startScheduler(core, state, { maintenance: dailyBlobSweep({ blobs: blobs.store, index: backend, state }) });
+    const list = vi.spyOn(blobs.store, "list");
+    await vi.advanceTimersByTimeAsync(16 * 60_000); // first heartbeat
+    expect(blobs.objects.has(old(1))).toBe(false);
+    const afterFirst = list.mock.calls.length;
+    expect(afterFirst).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(10 * 3_600_000); // many heartbeats, same day
+    expect(list.mock.calls.length).toBe(afterFirst);
+    // A restart inside the day doesn't sweep either: the time is persisted.
+    await sched.stop();
+    const again = startScheduler(core, state, { maintenance: dailyBlobSweep({ blobs: blobs.store, index: backend, state }) });
+    await vi.advanceTimersByTimeAsync(16 * 60_000);
+    expect(list.mock.calls.length).toBe(afterFirst);
+    await vi.advanceTimersByTimeAsync(24 * 3_600_000);
+    expect(list.mock.calls.length).toBeGreaterThan(afterFirst);
+    await again.stop();
   });
 
   it("follows an alarm the index sets while running", async () => {

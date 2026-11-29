@@ -265,13 +265,31 @@ async function handleCallback(req: Request, env: HandlerEnv, url: URL): Promise<
   const index = ownerIndex(env);
   const prevIdentity = await loadIdentity(env);
   const identityChanged = prevIdentity !== null && prevIdentity.id !== me.id;
+  // The stored source decides, never SYNC_SOURCE, so a Graph index switched
+  // in place is covered too.
+  const local = (await index.syncSource()).stored === "local";
+  // In local mode the index is the only copy of the owner's tasks, so the wipe
+  // below would lose them for good. Refuse the other account instead, before
+  // any token or identity is stored.
+  if (identityChanged && local) {
+    log.warn("owner_mismatch", { prev_id: prevIdentity.id, new_id: me.id });
+    return errorPage(
+      "Not authorized",
+      `This server's tasks belong to a different Microsoft account than ${me.userPrincipalName}. ` +
+        "Sign in with that account. (owner_mismatch)",
+      403,
+    );
+  }
   if (identityChanged) {
     log.warn("identity_change_wipe", { prev_id: prevIdentity.id, new_id: me.id });
     await wipeIdentityScopedState(env);
   }
 
   const now = Date.now();
-  await storeTokens(env, tokensFromResponse(token, token.refresh_token ?? "", now));
+  // Local mode stores the identity below (the owner_mismatch check needs it)
+  // but no Microsoft tokens: nothing uses them, and an unused refresh token is
+  // still a credential at rest.
+  if (!local) await storeTokens(env, tokensFromResponse(token, token.refresh_token ?? "", now));
 
   // x-anchormailbox (OID:{oid}@{tid}) for the Substrate My Day endpoint. oid =
   // Graph /me.id; tid is not in /me, so read it from our own access token's

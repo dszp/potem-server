@@ -13,6 +13,7 @@ import { buildMoveCopyBody, decideAfterReparentFailure, isReparentConfirmed } fr
 import { committedDatePart, todayInTimeZone } from "./my-day";
 import { computeOrder, orderValues, type ReorderPosition } from "./position";
 import { err, ok, type ToolResult } from "./result";
+import * as local from "./local/tasks";
 
 // task.create / task.update / task.delete / task.move / task.reorder
 // (docs/SYNC-API.md section 5.2).
@@ -154,6 +155,7 @@ export function createTask(
   ctx: OpsContext,
   input: CreateTaskInput,
 ): Promise<ToolResult<{ list_id: string; task: TodoTask; link_rules: LinkRulesOutcome }>> {
+  if (ctx.source === "local") return local.createTask(ctx, input);
   const { list_id } = input;
   return ctx.writes.run(async () => {
     const dates = graphDateFields(ctx.env.TIMEZONE, input);
@@ -219,6 +221,7 @@ export function updateTask(
   ctx: OpsContext,
   input: UpdateTaskInput,
 ): Promise<ToolResult<{ list_id: string; task: TodoTask; link_rules?: LinkRulesOutcome }>> {
+  if (ctx.source === "local") return local.updateTask(ctx, input);
   const { list_id, task_id, completed_date, status, if_match } = input;
   const url = taskUrl(list_id, task_id);
   return ctx.writes.run(async () => {
@@ -322,6 +325,7 @@ export function deleteTask(
   ctx: OpsContext,
   input: { list_id: string; task_id: string },
 ): Promise<ToolResult<{ list_id: string; task_id: string }>> {
+  if (ctx.source === "local") return local.deleteTask(ctx, input);
   const { list_id, task_id } = input;
   return ctx.writes.run(async () => {
     try {
@@ -350,6 +354,8 @@ export async function findCreatedTasks(
   ctx: OpsContext,
   input: { list_id: string; title: string; since_ms: number; sid?: string },
 ): Promise<TodoTask[]> {
+  // A local create is atomic: there is never an earlier attempt to find.
+  if (ctx.source === "local") return [];
   const url = new URL(tasksUrl(input.list_id));
   url.searchParams.set("$filter", `createdDateTime ge ${new Date(input.since_ms - CREATE_SKEW_MS).toISOString()}`);
   let res: Awaited<ReturnType<GraphClient["getAllPages"]>>;
@@ -395,6 +401,9 @@ type MoveIds = { task_id: string; previous_task_id: string; from_list_id: string
 // which case orphan_task_id names it.
 export type MoveTaskOutcome =
   | ({ status: "moved"; method: "substrate_reparent" } & MoveIds & { note?: string })
+  // Local mode: the row changes list in one transaction, keeping its id and
+  // every step, link, attachment and My Day field.
+  | ({ status: "moved"; method: "local" } & MoveIds)
   | ({ status: "moved"; method: "copy_delete" } & MoveIds & {
       checklist_copied: number;
       linked_resources_copied: number;
@@ -439,6 +448,7 @@ export function moveTask(
   ctx: OpsContext,
   input: { task_id: string; from_list_id: string; to_list_id: string },
 ): Promise<ToolResult<MoveTaskOutcome>> {
+  if (ctx.source === "local") return local.moveTask(ctx, input);
   const { task_id, from_list_id, to_list_id } = input;
   return ctx.writes.run(async () => {
     // The source with its sub-resources: the fallback copies them, and this is
@@ -759,6 +769,7 @@ export function reorderTask(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; position: ReorderPosition },
 ): Promise<ToolResult<{ list_id: string; task_id: string; task: SubstrateTask; order_datetime: string }>> {
+  if (ctx.source === "local") return local.reorderTask(ctx, input);
   const { list_id, task_id, position } = input;
   return ctx.writes.run(async () => {
     const sub = await ctx.substrate();

@@ -56,6 +56,7 @@ function setup(opts: { vars?: Record<string, string>; routes: Route[] }) {
       index: env.ownerIndex(),
       substrate: async () => new SubstrateClient({ getSubstrateAccessToken: async () => "s", forceSubstrateRefresh: async () => "s" }, null),
       accessToken: async () => "t",
+      source: "graph",
     });
   return { env, core, calls, ctx };
 }

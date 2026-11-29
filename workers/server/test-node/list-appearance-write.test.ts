@@ -103,6 +103,7 @@ function harness(
     }),
     accessToken: async () => "t",
     writes: { run: (fn: () => Promise<unknown>) => fn() },
+    source: "graph",
   } as unknown as OpsContext;
   return { exec: syncExecutor(ctx), patches, stored, markMyDayUnavailable, groupCalls, storedGroups, removedGroups, reserved };
 }

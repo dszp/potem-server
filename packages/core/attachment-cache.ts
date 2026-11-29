@@ -24,11 +24,14 @@ export interface AttachmentRef {
 // which are then stored for next time. Only an attachment the mirror knows
 // is stored, since the copy is keyed by its sid and the sweep deletes copies
 // with no sid. null: Graph has no bytes for it.
+//
+// fromGraph null is local mode: there is no Graph copy, so the store's is the
+// only one and a missing one is a loss to report (null), not a miss to refill.
 export async function readAttachment(
   env: CacheEnv,
   index: CacheIndex,
   ref: AttachmentRef,
-  fromGraph: () => Promise<Uint8Array | null>,
+  fromGraph: (() => Promise<Uint8Array | null>) | null,
 ): Promise<{ bytes: Uint8Array; source: "cache" | "graph" } | null> {
   const blobs = env.BLOBS;
   // The copy is keyed by attachment alone, so a request naming another task
@@ -42,6 +45,7 @@ export async function readAttachment(
     });
     if (stored) return { bytes: new Uint8Array(await new Response(stored.body).arrayBuffer()), source: "cache" };
   }
+  if (!fromGraph) return null;
   const bytes = await fromGraph();
   if (!bytes) return null;
   if (blobs && known) await putCopy(blobs, known.sid, bytes, known.content_type);

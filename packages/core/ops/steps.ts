@@ -5,6 +5,7 @@ import { bestEffort, isGraphNotFound, reserveSid, type OpsContext } from "./cont
 import { computeOrder, orderValues, type ReorderPosition } from "./position";
 import { msToOrder, ORDER_NUDGE_MS, orderToMs } from "./reorder";
 import { err, ok, type ToolResult } from "./result";
+import * as local from "./local/steps";
 
 // step.create / step.update / step.delete / step.reorder (docs/SYNC-API.md
 // section 5.2). A step is a Graph checklistItem; its manual order is
@@ -30,6 +31,7 @@ export function createStep(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; display_name: string; is_checked?: boolean; sid?: string },
 ): Promise<ToolResult<StepResult>> {
+  if (ctx.source === "local") return local.createStep(ctx, input);
   const { list_id, task_id } = input;
   return ctx.writes.run(async () => {
     try {
@@ -55,6 +57,8 @@ export async function findCreatedSteps(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; title: string; since_ms: number; sid?: string },
 ): Promise<ChecklistItem[]> {
+  // A local create is atomic: there is never an earlier attempt to find.
+  if (ctx.source === "local") return [];
   const items = await listChecklistItems(ctx.graph, input.list_id, input.task_id);
   const titled = items.filter(
     (i) => i.displayName === input.title && !!i.createdDateTime && Date.parse(i.createdDateTime) >= input.since_ms - 5_000,
@@ -73,6 +77,7 @@ export function updateStep(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; item_id: string; display_name?: string; is_checked?: boolean },
 ): Promise<ToolResult<StepResult>> {
+  if (ctx.source === "local") return local.updateStep(ctx, input);
   const { list_id, task_id, item_id } = input;
   const body: Record<string, unknown> = {};
   if (input.display_name !== undefined) body.displayName = input.display_name;
@@ -94,6 +99,7 @@ export function deleteStep(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; item_id: string },
 ): Promise<ToolResult<{ list_id: string; task_id: string; item_id: string }>> {
+  if (ctx.source === "local") return local.deleteStep(ctx, input);
   const { list_id, task_id, item_id } = input;
   return ctx.writes.run(async () => {
     try {
@@ -124,6 +130,7 @@ export function reorderStep(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; item_id: string; position: ReorderPosition },
 ): Promise<ToolResult<{ list_id: string; task_id: string; item_id: string; order_datetime: string; ordered_items: OrderedStep[] }>> {
+  if (ctx.source === "local") return local.reorderStep(ctx, input);
   const { list_id, task_id, item_id, position } = input;
   return ctx.writes.run(async () => {
     const sub = await ctx.substrate();

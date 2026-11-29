@@ -12,7 +12,9 @@
 // two neighbors one second apart, or tied, leave no value between them, and a
 // move there silently becomes a tie the tie-breaker then decides. The planner
 // below works in seconds and, when there is no room, re-spaces the neighbors.
+import type { ReorderPosition } from "./position";
 import { orderToMs } from "./reorder";
+import { err, ok, type ToolResult } from "./result";
 
 export const MY_DAY_EDGE_GAP_S = 60;
 // Most neighbor writes one move may add. Each is a Substrate PATCH, and a
@@ -109,4 +111,42 @@ export function findMyDayRowById<T extends { task_id: string }>(
   taskId: string,
 ): T | null {
   return rows.find((r) => r.task_id === taskId) ?? null;
+}
+
+// The insertion slot among `neighbors` (display order, mover excluded) for a
+// position, shared by both forms of reorderMyDayTask. A reference outside
+// `neighbors` (a completed task, still in `rows`) is placed by its value.
+export async function myDaySlot(
+  position: Exclude<ReorderPosition, { kind: "set" }>,
+  rows: Array<{ task_id: string; committed_order: string | null }>,
+  neighbors: Array<{ task_id: string; committed_order: string | null }>,
+  date: string,
+): Promise<ToolResult<MyDaySlot>> {
+  switch (position.kind) {
+    case "top":
+    case "bottom":
+      return ok({ kind: position.kind });
+    case "index":
+      if (position.index <= 1) return ok({ kind: "top" });
+      return ok(position.index > neighbors.length ? { kind: "bottom" } : { kind: "at", index: position.index - 1 });
+    case "before":
+    case "after": {
+      const id = position.reference_id;
+      const ref = findMyDayRowById(rows, id);
+      if (!ref) return err("reference_not_on_my_day", { reference_task_id: id, date });
+      const refMs = orderToMs(ref.committed_order);
+      if (refMs === null) {
+        return err("reference_has_no_committed_order", {
+          reference_task_id: id,
+          hint: "The reference task has no My Day order; move it first (e.g. position 'top').",
+        });
+      }
+      const at = neighbors.findIndex((r) => r.task_id === id);
+      if (at >= 0) return ok({ kind: "at", index: position.kind === "before" ? at : at + 1 });
+      const refS = Math.floor(refMs / 1000);
+      const seconds = (r: { committed_order: string | null }) => Math.floor((orderToMs(r.committed_order) as number) / 1000);
+      const above = neighbors.filter((r) => (position.kind === "before" ? seconds(r) > refS : seconds(r) >= refS)).length;
+      return ok({ kind: "at", index: above });
+    }
+  }
 }

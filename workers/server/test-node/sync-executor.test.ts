@@ -19,6 +19,7 @@ function ctxThrowing(e: unknown, vars: Record<string, string> = {}) {
     substrate: async () => Promise.reject(e),
     accessToken: async () => "t",
     writes: { run: (fn: () => Promise<unknown>) => fn() },
+    source: "graph",
   } as unknown as OpsContext;
   return { ctx, markMyDayUnavailable };
 }
@@ -188,6 +189,7 @@ describe("list.update sync (docs/SYNC-API.md section 1.2)", () => {
       graph: { patchJson },
       index: { updateListsConfig, upsertList: async () => {} },
       writes: { run: (fn: () => Promise<unknown>) => fn() },
+      source: "graph",
     } as unknown as OpsContext;
     return { ctx, patchJson, updateListsConfig };
   }

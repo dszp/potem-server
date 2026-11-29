@@ -6,7 +6,7 @@ import { createMcpServer } from "@potem/core/mcp/server";
 import { handleUpload, json } from "@potem/core/upload/handler";
 import { handleDownload } from "@potem/core/upload/download-handler";
 import { handleWebhook } from "@potem/core/subscriptions/webhook-handler";
-import { VERSION } from "@potem/core/version";
+import { healthResponse } from "@potem/core/health";
 import { handleAppleAssociation } from "@potem/core/auth/apple-association";
 import { log } from "@potem/core/log";
 import { oauthFront, type McpHandler } from "../shared/oauth";
@@ -103,9 +103,7 @@ export function createHandler(env: NodeEnv, options: { publicOrigin: string }) {
   async function fetch(incoming: Request): Promise<Response> {
     const rewritten = toPublicOrigin(incoming, publicOrigin);
     const url = new URL(rewritten.url);
-    if (url.pathname === "/health") {
-      return Response.json({ ok: true, service: "mstodo-mcp", version: VERSION, host: "node" });
-    }
+    if (url.pathname === "/health") return healthResponse(env, { host: "node" });
 
     // Core's upload handler buffers the whole form (up to ~61 MiB) before it
     // can read a token from the body, so a token-less POST would cost that
@@ -170,7 +168,7 @@ export const ALARM_RETRY_MS = 60_000;
 export function startScheduler(
   core: Pick<IndexCore, "alarm" | "ensureSyncing">,
   state: StateStore & AlarmScheduler & { onAlarmChange(cb: (at: number | null) => void): void },
-  options: { maintenance?: () => void } = {},
+  options: { maintenance?: () => void | Promise<void> } = {},
 ) {
   // setTimeout overflows past 2^31-1 ms (~24.8 days) and fires at once; a
   // longer alarm is reached in steps, re-reading the persisted time each wake.
@@ -224,10 +222,11 @@ export function startScheduler(
     core.ensureSyncing().catch((e: unknown) =>
       log.error("heartbeat_failed", { error: e instanceof Error ? e.message : String(e) }),
     );
+    const failed = (e: unknown) => log.error("maintenance_failed", { error: e instanceof Error ? e.message : String(e) });
     try {
-      options.maintenance?.();
+      void Promise.resolve(options.maintenance?.()).catch(failed);
     } catch (e) {
-      log.error("maintenance_failed", { error: e instanceof Error ? e.message : String(e) });
+      failed(e);
     }
   }, 15 * 60_000);
 
