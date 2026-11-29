@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AppEnv, BlobStore, IndexBackend } from "@potem/core/ports";
 import { IndexCore, announcing } from "@potem/core/index/index-core";
+import { log } from "@potem/core/log";
 import { SocketHub } from "./ws-push";
 import { sqlDb, transactor } from "./sqlite-db";
 import { sqliteKv, type OAuthKvStore } from "./sqlite-kv";
@@ -111,6 +112,14 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
 // constructor does the same inside blockConcurrencyWhile.
 export async function prepareNodeEnv(db: DatabaseSync, vars: Record<string, string | undefined>, blobs?: BlobStore) {
   const built = buildNodeEnv(db, vars, blobs);
-  await built.core.syncSource();
+  const { stored } = await built.core.syncSource();
+  // In local mode this server holds the only copy of the tasks, and it makes
+  // no backup of its own (ROADMAP section 16). Said once per start, where an
+  // operator reading the logs will see it.
+  if (stored === "local") {
+    log.warn("local_mode_no_backup", {
+      message: "This server keeps the only copy of its tasks and does not back them up. Back up the database file and BLOB_DIR.",
+    });
+  }
   return built;
 }

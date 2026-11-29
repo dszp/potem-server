@@ -95,20 +95,26 @@ Later startups use the stored mode. When `SYNC_SOURCE` disagrees with it, the se
 runs no sync and `/health` answers `503` with `"ok": false`, `"service"`, `"version"`,
 `"host": "node"`, `"error": "sync_source_mismatch"` and the `stored` and `configured`
 values. Set `SYNC_SOURCE` back to the stored value to recover. A healthy `/health`
-reports the mode as `"source"`.
+reports the mode as `"source"`. If the database can't be read, `/health` answers `503`
+with `"error": "index_unavailable"`.
 
 In local mode:
 
 - Delta sync, Graph change notifications and the Microsoft token refresh are off.
   The `resync`, `subscription_status` and `recreate_subscriptions` tools answer
-  `unavailable_in_local_mode`.
+  `unavailable_in_local_mode`. The other MCP tools work from the database alone.
+- A new database starts with one list, the default list "Tasks", which can't be
+  deleted.
 - Attachments are stored only in `BLOB_DIR`.
+- Sign-in stores the owner's identity but no Microsoft tokens.
 - A sign-in by a different Microsoft account than the one already stored is refused
   with `403` (`owner_mismatch`). Nothing is deleted. In Graph mode the same sign-in
   clears the cache, because Microsoft holds the data.
-- The database and `BLOB_DIR` are the only copy of your tasks and files. Back up both;
-  see [Back up the database](#back-up-the-database). The server has no built-in
-  snapshot yet.
+
+The server doesn't back up your data. The database and `BLOB_DIR` are the only copy of
+your tasks and files, so back up both; see [Back up the database](#back-up-the-database).
+The apps' export and import is a second copy you control. At each start, a local server
+logs `local_mode_no_backup` as a reminder.
 
 ## Run with Docker Compose
 

@@ -19,6 +19,7 @@ import { handleUpload } from "@potem/core/upload/handler";
 import { handleWebhook } from "@potem/core/subscriptions/webhook-handler";
 import { runLocalModeChecks } from "../test/_local-mode-checks";
 import { memoryBlobs } from "./_memory-blobs";
+import { log } from "@potem/core/log";
 
 function memoryKv() {
   const m = new Map<string, string>();
@@ -345,5 +346,21 @@ describe("local mode: the Microsoft machinery is off (node)", () => {
     const removed = await call("remove_from_my_day", { list: "Errands", task_id: T });
     expect(removed).toMatchObject({ isError: false, result: { ok: true } });
     expect(fetched).toEqual([]);
+  });
+});
+
+describe("local mode: startup (node)", () => {
+  const vars = { TIMEZONE: "UTC", MS_TENANT_ID: "t", MS_CLIENT_ID: "c", MS_CLIENT_SECRET: "test-secret", OWNER_EMAIL: "test-owner@example.com" };
+  it("a local server warns at startup that the server does not back up its data", async () => {
+    const warn = vi.spyOn(log, "warn");
+    await prepareNodeEnv(openDatabase(":memory:"), { ...vars, SYNC_SOURCE: "local" });
+    expect(warn.mock.calls.filter(([event]) => event === "local_mode_no_backup")).toHaveLength(1);
+    warn.mockRestore();
+  });
+  it("a Graph server does not", async () => {
+    const warn = vi.spyOn(log, "warn");
+    await prepareNodeEnv(openDatabase(":memory:"), vars);
+    expect(warn.mock.calls.filter(([event]) => event === "local_mode_no_backup")).toHaveLength(0);
+    warn.mockRestore();
   });
 });

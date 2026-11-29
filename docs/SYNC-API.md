@@ -1457,19 +1457,33 @@ the stored mode wins:
   server runs no sync and `/health` answers `503` with
   `{"ok":false,"service":…,"version":…,"error":"sync_source_mismatch","stored":…,"configured":…}`
   (the Node host adds `"host":"node"`). A healthy `/health`
-  reports the mode as `source`.
+  reports the mode as `source`. When the index itself can't answer, `/health` answers
+  `503` with `"error":"index_unavailable"`.
 
 In `local` mode the mutation handler and the MCP tools call the same `ops/` functions
 (section 5.5) in their local form, which write the index directly, one transaction per
 op. Delta sync, webhooks (`404`), subscriptions, the Substrate scans and the Microsoft
 token chain are off. The MCP tools that exist only for Graph sync (`resync`,
 `subscription_status`, `recreate_subscriptions`) answer `unavailable_in_local_mode`.
-Clients read the mode from `capabilities.source` (section 14.1).
+Every other MCP tool reads and writes the index and makes no Microsoft call; the read
+tools return the same shapes as in Graph mode. A tool that reaches for a Microsoft token
+anyway is answered `unavailable_in_local_mode`. Clients read the mode from
+`capabilities.source` (section 14.1).
+
+A fresh local index starts with one list: the default list, named "Tasks"
+(`wellknown: "defaultList"`, `sort_key` `null`). The server writes it when it first
+stores the mode, and the feed carries it like any other list. It can't be deleted or
+grouped, as in To Do. Every list created in local mode gets a `sort_key` at the top of
+the sidebar, so any of them can be a reorder's reference.
 
 Sign-in still goes through Microsoft and the `OWNER_EMAIL` gate. In Graph mode a sign-in
 by a different Microsoft account (another `/me.id`) wipes the index, because Microsoft
 holds the data. In local mode the index is the only copy, so that sign-in is refused
-with `403` (`owner_mismatch`) before any token is stored, and nothing is wiped.
+with `403` (`owner_mismatch`) before any token is stored, and nothing is wiped. A local
+sign-in stores the owner's identity, which that check needs, but no Microsoft tokens.
+
+A local server doesn't back up its data. Protection is the operator's backups and the
+apps' export and import (section 16).
 
 ### 10.1 Repeating tasks
 
@@ -1872,12 +1886,15 @@ Three consequences for the design:
 - **Reverse proxies must pass WebSocket upgrades.** A Node deployment behind nginx,
   Caddy or Traefik needs the upgrade headers forwarded for `/api/v1/sync/socket`.
   `NODE-HOSTING.md` gets the snippet when push ships.
-- **Backups become the operator's job once the server is primary storage.** Durable
-  Object SQLite has Cloudflare's point-in-time recovery. A Node deployment has
-  whatever the operator sets up. A built-in periodic snapshot (`VACUUM INTO` a
-  timestamped file, keeping the last N) is planned but not built, so a Node server in
-  `SYNC_SOURCE=local` depends on the operator's backups of the database and `BLOB_DIR`
-  (`NODE-HOSTING.md`). In Graph mode this doesn't matter, since Microsoft holds the data.
+- **Backups become the operator's job once the server is primary storage.** The
+  server makes no backup of its own. On Cloudflare, Durable Objects SQLite
+  point-in-time recovery is the platform's recovery for the index; the R2 bucket is
+  the operator's to protect. A Node deployment has whatever the operator sets up: a
+  Node server in `SYNC_SOURCE=local` depends on backups of the database and `BLOB_DIR`
+  (`NODE-HOSTING.md`), and it logs `local_mode_no_backup` at startup to say so. The
+  apps' export and import is the other protection. A built-in daily backup is under
+  consideration (ROADMAP section 16). In Graph mode none of this matters, since
+  Microsoft holds the data.
 
 ---
 

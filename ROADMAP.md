@@ -668,3 +668,17 @@ that collides with another deployment's Worker, KV namespace, bucket, domain or 
 A deploy also refuses when the live Worker's KV bindings differ from the file (unless
 `--adopt`), and when the shell's `CLOUDFLARE_ACCOUNT_ID` names another account. Adapter
 Workers (section 13) use the same mechanism.
+
+## 16. Local mode backups and export
+
+A server in local mode (`SYNC_SOURCE=local`) holds the only copy of its tasks, and it
+makes no backup of its own. Today the protection is the operator's backups of the
+database and `BLOB_DIR` (Node), Durable Objects SQLite point-in-time recovery
+(Cloudflare), and the apps' export and import. Two additions to consider:
+
+- **A daily database backup on the server.** Not critical. On Node, `VACUUM INTO` a
+  timestamped file beside the database, keeping the last few; on Cloudflare, or as a
+  second copy, a copy to the R2 bucket.
+- **Export and import in the web client**, in the same JSON format as the apps' export,
+  so a file exported from one client can be imported into another.
+

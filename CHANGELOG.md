@@ -15,9 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Node host). The mode is stored once, on an empty index; a populated index stays in Graph
   mode, and a `SYNC_SOURCE` that disagrees with the stored mode stops sync and fails `/health`
   with `sync_source_mismatch`. `capabilities.source` reports `"local"`, and the Graph-only tools
-  answer `unavailable_in_local_mode`. In local mode a sign-in by a different Microsoft account
-  is refused with `owner_mismatch` instead of wiping the index. Deployments that don't set
-  `SYNC_SOURCE` are unchanged.
+  answer `unavailable_in_local_mode`; every other MCP tool, reads included, works from the
+  index. A fresh local index starts with a default list, "Tasks". In local mode a sign-in
+  stores the owner's identity but no Microsoft tokens, and a sign-in by a different Microsoft
+  account is refused with `owner_mismatch` instead of wiping the index. The server doesn't back
+  up a local deployment's data: back up the Node host's database and `BLOB_DIR` (a local Node
+  server logs `local_mode_no_backup` at startup), and use the apps' export and import.
+  Deployments that don't set `SYNC_SOURCE` are unchanged.
+- **`/health` answers `503` with `index_unavailable`** when the index can't answer (on
+  Cloudflare, a Durable Object error), instead of failing the request.
 - **The web client manages lists, groups, files and repeats** (milestone 3b). The sidebar's row
   menus (⋯ or right-click) create, rename and delete lists and groups. Drag and drop reorders
   tasks in list views and My Day, steps, lists and groups, with a keyboard handle; arranging

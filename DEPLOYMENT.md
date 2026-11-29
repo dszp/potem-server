@@ -421,7 +421,15 @@ bucket, the attachment upload and download routes answer `501` and the MCP
 attachment tools (`create_upload_link`, `get_attachment`, `mint_download_link`,
 `remove_attachment`) answer `attachments_unavailable`. A sign-in by a
 different Microsoft account than the one already stored is refused with `403`
-(`owner_mismatch`), and nothing is deleted.
+(`owner_mismatch`), and nothing is deleted. Sign-in stores the owner's identity but no
+Microsoft tokens. Every other MCP tool reads and writes the index and makes no
+Microsoft call. A new index starts with one list, the default list "Tasks", which
+can't be deleted. If the Durable Object can't answer, `/health` answers `503` with
+`"error": "index_unavailable"`.
+
+The server doesn't back up a local deployment's data. Durable Objects SQLite
+point-in-time recovery is Cloudflare's recovery for the index; protect the R2 bucket
+yourself. The apps' export and import gives you a copy you control.
 
 ## Web client
 
