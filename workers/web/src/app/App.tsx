@@ -16,7 +16,7 @@ import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from
 import { type Editing, flushWithin } from "./editing.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
-import { EditStatus } from "./views/Notice.tsx";
+import { EditStatus, type UpdateWatch } from "./views/Notice.tsx";
 import { ImagePreview } from "./views/ImagePreview.tsx";
 import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx";
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
@@ -38,6 +38,8 @@ export interface AppDeps {
   connectivity: Connectivity;
   /** What the last page dropped: edits a switch to another server discarded, uploads another tab's takeover lost. null when none. */
   droppedText: string | null;
+  /** A new version of the app waiting to take over; the host's (the page's service worker). */
+  updates: UpdateWatch;
 }
 
 export const AppContext = createContext<AppDeps | null>(null);
@@ -199,7 +201,7 @@ function useRoute(): Route {
  * list, with a back control on each.
  */
 function Ready() {
-  const { host, store, loader, editing, appearance, droppedText, connectivity } = useApp();
+  const { host, store, loader, editing, appearance, droppedText, connectivity, updates } = useApp();
   const online = networkUp(useSyncExternalStore(connectivity.subscribe, connectivity.state));
   const { session, transport } = host;
   const route = useRoute();
@@ -356,7 +358,7 @@ function Ready() {
           onClose={() => setPreview(null)}
         />
       )}
-      <EditStatus outbox={editing.outbox} notices={editing.notices} connectivity={connectivity} message={droppedText} />
+      <EditStatus outbox={editing.outbox} notices={editing.notices} connectivity={connectivity} message={droppedText} update={updates} />
     </div>
   );
 }

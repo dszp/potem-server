@@ -9,6 +9,28 @@ import { XIcon } from "./icons.tsx";
 /** How long a notice stays, counted while the page is visible, before it goes away on its own. */
 const NOTICE_MS = 6_000;
 
+/** A new version of the app waiting to take over; the host supplies it (sw-register.ts). */
+export interface UpdateWatch {
+  ready(): boolean;
+  subscribe(listener: () => void): () => void;
+  /** Takes the new version live and reloads the page. */
+  apply(): void;
+}
+
+/** "A new version is ready." with a Reload button, once one waits; nothing before. */
+export function UpdatePrompt({ update }: { update: UpdateWatch }) {
+  const ready = useSyncExternalStore(update.subscribe, update.ready, update.ready);
+  if (!ready) return null;
+  return (
+    <p className="notice">
+      <span>A new version is ready.</span>
+      <button type="button" className="notice-action" onClick={() => update.apply()}>
+        Reload
+      </button>
+    </p>
+  );
+}
+
 /**
  * The corner of the page that reports on edits: "Saving…" while the outbox
  * holds unsent ones, that edits are saved while offline (with how many wait),
@@ -21,12 +43,15 @@ export function EditStatus({
   notices,
   connectivity,
   message = null,
+  update,
 }: {
   outbox: Pick<Outbox, "unsent" | "subscribe">;
   notices: Notices;
   connectivity: Pick<Connectivity, "state" | "subscribe">;
   /** A line the page shows once, until dismissed (edits a server switch discarded). */
   message?: string | null;
+  /** A new version of the app, when the host can have one. */
+  update?: UpdateWatch;
 }) {
   const unsent = useSyncExternalStore(outbox.subscribe, () => outbox.unsent().length);
   const state = useSyncExternalStore(connectivity.subscribe, connectivity.state);
@@ -43,6 +68,7 @@ export function EditStatus({
             </button>
           </p>
         )}
+        {update && <UpdatePrompt update={update} />}
         {items.map((n) => (
           <NoticeItem key={n.id} notice={n} onDismiss={() => notices.dismiss(n.id)} />
         ))}

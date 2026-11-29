@@ -3,7 +3,7 @@ import type { FeedChange, FeedList, FeedTask } from "../sync/feed.ts";
 import type { Mutation, SendResult } from "../sync/mutation.ts";
 import { type StoredMutation, type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, warnOnLeave, watchOnline } from "./editing.ts";
+import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, mayReloadSilently, sendMutations, warnOnLeave, watchOnline } from "./editing.ts";
 import { type ApiFetch, type SignOutReason, SignedOutError } from "./host.ts";
 
 function taskData(over: Partial<FeedTask> = {}): FeedTask {
@@ -960,5 +960,21 @@ describe("createEditing: unsaved", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(editing.unsaved()).toBe(1);
     vi.restoreAllMocks();
+  });
+});
+
+describe("reloading for an update", () => {
+  const calm = { editorDirty: false, unsentUploads: 0, unsentEdits: 0, unsavedEdits: 0, storageKeepsEdits: true, leavingOnPurpose: false };
+  it("may skip the leave prompt when nothing is unsaved, unsent edits being kept in storage", () => {
+    expect(mayReloadSilently(calm)).toBe(true);
+    expect(mayReloadSilently({ ...calm, unsentEdits: 3 })).toBe(true);
+  });
+  it("leaves the prompt to the browser when an edit box, an upload or an unwritten edit would be lost", () => {
+    expect(mayReloadSilently({ ...calm, editorDirty: true })).toBe(false);
+    expect(mayReloadSilently({ ...calm, unsentUploads: 1 })).toBe(false);
+    expect(mayReloadSilently({ ...calm, unsentEdits: 2, unsavedEdits: 1 })).toBe(false);
+  });
+  it("ignores leavingOnPurpose: the reload isn't on purpose until this says so", () => {
+    expect(mayReloadSilently({ ...calm, editorDirty: true, leavingOnPurpose: true })).toBe(false);
   });
 });

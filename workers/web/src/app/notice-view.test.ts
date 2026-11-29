@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { NoticeItem, StatusLine, copyText } from "./views/Notice.tsx";
+import { NoticeItem, UpdatePrompt, StatusLine, copyText } from "./views/Notice.tsx";
 
 describe("NoticeItem", () => {
   it("offers Copy my text for a refused note", () => {
@@ -84,5 +84,20 @@ describe("StatusLine", () => {
     expect(html).toContain("The server isn&#x27;t answering. Edits are saved and will be sent when it does.");
     expect(html).not.toContain("Offline");
     expect(html).toContain('<span class="waiting">2 waiting</span>');
+  });
+});
+
+describe("UpdatePrompt", () => {
+  const render = (ready: boolean) =>
+    renderToStaticMarkup(createElement(UpdatePrompt, { update: { ready: () => ready, subscribe: () => () => {}, apply: () => {} } }));
+
+  it("says a new version is ready, with a Reload button", () => {
+    const html = render(true);
+    expect(html).toContain("<span>A new version is ready.</span>");
+    expect(html).toContain(">Reload</button>");
+  });
+
+  it("shows nothing when no new version waits", () => {
+    expect(render(false)).toBe("");
   });
 });

@@ -225,6 +225,15 @@ export function warnOnLeave(s: LeaveState): boolean {
   return s.editorDirty || s.unsentUploads > 0 || (s.storageKeepsEdits ? s.unsavedEdits : s.unsentEdits) > 0;
 }
 
+/**
+ * Whether a reload the person asked for (Reload on a new version) may skip the
+ * leave prompt: only when leaving wouldn't warn about something this page
+ * can't keep. Otherwise the browser asks, as it would for any reload.
+ */
+export function mayReloadSilently(s: LeaveState): boolean {
+  return !warnOnLeave({ ...s, leavingOnPurpose: false });
+}
+
 /** How long an explicit sign-out waits for unsent edits to go before it signs out anyway. */
 export const SIGN_OUT_FLUSH_MS = 3_000;
 

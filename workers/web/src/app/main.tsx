@@ -7,7 +7,7 @@ import { createActiveTab, stepAside } from "./active-tab.ts";
 import { App, AppContext, type AppDeps } from "./App.tsx";
 import { blockStrayFileDrops } from "./drag.ts";
 import { dirtyEditors } from "./edit-session.ts";
-import { createEditing, flushWithin, warnOnLeave, watchOnline } from "./editing.ts";
+import { createEditing, flushWithin, mayReloadSilently, warnOnLeave, watchOnline } from "./editing.ts";
 import type { Host, OpenedStorage } from "./host.ts";
 import { createLoader } from "./loader.ts";
 import { createConnectivity } from "./offline.ts";
@@ -20,6 +20,7 @@ import {
   takeDroppedUploadsText,
 } from "./start.ts";
 import { getTheme, setTheme } from "./theme.ts";
+import { NO_UPDATES, createUpdates } from "./sw-register.ts";
 import { createWebHost } from "./web-host.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
 import { OpenElsewhere } from "./views/OpenElsewhere.tsx";
@@ -109,16 +110,16 @@ async function start(): Promise<void> {
     initial: savedOutbox,
     ready: () => gate.ready(),
   });
+  const leaveState = () => ({
+    editorDirty: dirtyEditors.any(),
+    unsentUploads: editing.uploads.unsent(),
+    unsentEdits: editing.outbox.unsent().length,
+    unsavedEdits: editing.unsaved(),
+    storageKeepsEdits: opened !== null,
+    leavingOnPurpose,
+  });
   window.addEventListener("beforeunload", (e) => {
-    const leave = {
-      editorDirty: dirtyEditors.any(),
-      unsentUploads: editing.uploads.unsent(),
-      unsentEdits: editing.outbox.unsent().length,
-      unsavedEdits: editing.unsaved(),
-      storageKeepsEdits: opened !== null,
-      leavingOnPurpose,
-    };
-    if (!warnOnLeave(leave)) return;
+    if (!warnOnLeave(leaveState())) return;
     e.preventDefault();
     e.returnValue = "";
   });
@@ -133,7 +134,17 @@ async function start(): Promise<void> {
   };
   // Edits a server switch discarded, and uploads a takeover by this tab dropped in the other one, each said once.
   const dropped = [takeDroppedEditsText(host.prefs), takeDroppedUploadsText(host.prefs)].filter((t) => t !== null).join(" ");
-  const deps: AppDeps = { host, store, loader, editing, appearance, gate, connectivity, droppedText: dropped || null };
+  // The reload that puts a new version live skips the leave prompt only when
+  // nothing would be lost (an open edit box, an upload, an edit not yet written
+  // to storage); otherwise the browser asks, and a cancel keeps this page.
+  // The dev server registers no worker.
+  const updates = import.meta.env.DEV
+    ? NO_UPDATES
+    : createUpdates(window.navigator, () => {
+        if (mayReloadSilently(leaveState())) leavingOnPurpose = true;
+        window.location.reload();
+      });
+  const deps: AppDeps = { host, store, loader, editing, appearance, gate, connectivity, droppedText: dropped || null, updates };
 
   // Another tab's Use here: unsent edits get up to 3 s to go, as at sign-out;
   // what is still unsent stays stored, for that tab's outbox to start from.
