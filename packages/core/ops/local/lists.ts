@@ -17,7 +17,11 @@ const isDefault = async (ctx: OpsContext, list_id: string) => (await ctx.index.g
 
 export function createList(ctx: OpsContext, input: { display_name: string; sid?: string }): Promise<ToolResult<{ list: TodoTaskList }>> {
   return ctx.writes.run(async () => {
-    const r = await applyLocal(ctx, { op: "list.create", sid: input.sid ?? mintSid(), name: input.display_name });
+    // The top of the sidebar, as To Do puts a new list. Every local list but
+    // the default one has an order, so any of them can be a reorder's reference.
+    const order = await topLevelOrder(ctx, null, { kind: "top" }, true);
+    if (!order.ok) return order;
+    const r = await applyLocal(ctx, { op: "list.create", sid: input.sid ?? mintSid(), name: input.display_name, order: order.value });
     if (!r.ok) return err(r.reason === "sid_in_use" ? "sid_in_use" : "invalid_field", { field: r.field ?? "sid" });
     const made = await storedList(ctx, r.key);
     // Pinned todo, as the Graph form does: a name matching an excluded

@@ -85,6 +85,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       const seedList = sid(9);
       const A0 = sid(10);
       const IMG = sid(11);
+      const L3 = sid(12);
       await core.applyLocal({ op: "list.create", sid: seedList, name: "Seed" });
       await core.applyLocal({ op: "task.create", sid: T0, list: seedList, fields: { title: "Seed task" }, order: new Date().toISOString(), now_ms: Date.now() });
       await core.applyLocal({ op: "attachment.create", sid: A0, task: T0, name: "notes.txt", size: 3, content_type: "text/plain" });
@@ -106,6 +107,9 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
           m("list.reorder", L2, undefined, { top: true }),
           m("list_group.update", G1, { name: "Home stuff" }),
           m("list_group.reorder", G1, undefined, { bottom: true }),
+          // A list made here has an order, so it can be a reference at once.
+          m("list.create", L3, { name: "Someday" }),
+          m("list.reorder", L2, undefined, { before: L3 }),
           m("task.create", T1, { list_id: L1, title: "Buy stamps", due: "2026-12-01", importance: "high" }),
           m("task.create", T2, { list_id: L1, title: "Post letter" }),
           m("task.update", T1, { title: "Buy stamps and envelopes", status: "inProgress" }),
@@ -125,16 +129,31 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       const t1 = live<FeedTask>(core, "task", T1);
       const t2 = live<FeedTask>(core, "task", T2);
       const l1 = live<FeedList>(core, "list", L1);
+      const l2 = live<FeedList>(core, "list", L2);
+      const l3 = live<FeedList>(core, "list", L3);
       const g1 = live<FeedListGroup>(core, "list_group", G1);
-      const firstFeed =
-        l1?.name === "Errands today" && l1.theme.color === "blue" && l1.group_id === G1 &&
-        g1?.name === "Home stuff" &&
-        t1?.title === "Buy stamps and envelopes" && t1.status === "inProgress" && t1.due === "2026-12-01" &&
-        t1.my_day.committed_day === null && t1.my_day.postponed_day === "2026-12-01" &&
-        t1.steps.length === 1 && t1.steps[0].checked && t1.steps[0].order !== null &&
-        t1.links.length === 1 && t1.links[0].title === "Stamp shop" &&
-        t2?.list_id === L2 &&
-        (t1.order ?? "") < (t2.order ?? "");
+      // One entry per fact, so a failure names the fact. Later sort_key is
+      // nearer the top of the sidebar.
+      const firstChecks: Record<string, boolean> = {
+        "list.update renames": l1?.name === "Errands today",
+        "list.update sets the theme": l1?.theme.color === "blue",
+        "list.update groups the list": l1?.group_id === G1,
+        "list_group.update renames": g1?.name === "Home stuff",
+        "list.create gives a new list an order": l3?.sort_key != null,
+        "list.reorder before a new list puts the list above it": (l2?.sort_key ?? "") > (l3?.sort_key ?? "~"),
+        "list_group.reorder bottom puts the group below the top-level lists":
+          (g1?.sort_key ?? "~") < (l2?.sort_key ?? "") && (g1?.sort_key ?? "~") < (l3?.sort_key ?? ""),
+        "task.update sets title, status and due":
+          t1?.title === "Buy stamps and envelopes" && t1.status === "inProgress" && t1.due === "2026-12-01",
+        "myday.remove clears the day and postpones": t1?.my_day.committed_day === null && t1?.my_day.postponed_day === "2026-12-01",
+        "step ops create, check and order a step": t1?.steps.length === 1 && t1.steps[0].checked && t1.steps[0].order !== null,
+        "link ops create and rename a link": t1?.links.length === 1 && t1.links[0].title === "Stamp shop",
+        "task.move moves the task": t2?.list_id === L2,
+        "task.reorder after puts the task below": (t1?.order ?? "") < (t2?.order ?? ""),
+      };
+      for (const [fact, ok] of Object.entries(firstChecks)) {
+        out[`every op: ${fact}`] = ok || `${fact}: l1 ${JSON.stringify(l1)} l2 ${JSON.stringify(l2)} l3 ${JSON.stringify(l3)} g1 ${JSON.stringify(g1)} t1 ${JSON.stringify(t1)} t2 ${JSON.stringify(t2)}`;
+      }
 
       const second = await applyBatch(store, syncExecutor(ctx), {
         mutations: [
@@ -159,9 +178,9 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
 
       const failures = [...notApplied(first.results), ...notApplied(second.results)];
       out["every op in OPS applies with no network call"] =
-        failures.length === 0 && net.calls.length === 0 && firstFeed && secondFeed === true
+        failures.length === 0 && net.calls.length === 0 && secondFeed === true
           ? true
-          : `not applied: [${failures.join(", ")}] fetch: ${net.calls.length} first feed: ${firstFeed} second feed: ${secondFeed}`;
+          : `not applied: [${failures.join(", ")}] fetch: ${net.calls.length} second feed: ${secondFeed}`;
     } finally {
       net.restore();
     }
@@ -344,6 +363,51 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
     } finally {
       net.restore();
     }
+  }
+
+  // ---- the default list -------------------------------------------------------
+  {
+    const { core, env } = await make("default-list", { SYNC_SOURCE: "local" });
+    await core.syncSource();
+    // A second core over the same storage decides nothing new.
+    const again = await make("default-list", { SYNC_SOURCE: "local" });
+    await again.core.syncSource();
+    const lists = feed(core).filter((c) => c.kind === "list" && !c.deleted) as Array<{ id: string; data: FeedList }>;
+    const defaults = lists.filter((l) => l.data.wellknown === "defaultList");
+    const D = defaults[0]?.id;
+    const row = D ? await core.getList(D) : null;
+    out["a fresh local index has exactly one default list"] =
+      (lists.length === 1 && defaults.length === 1 && defaults[0].data.name === "Tasks" && defaults[0].data.sort_key === null) ||
+      JSON.stringify(lists);
+    out["the default list is keyed by its sid"] = (row?.list_id === D && D !== undefined) || `${D} ${JSON.stringify(row)}`;
+
+    const net = noNetwork();
+    try {
+      const ctx = await ctxFor(core, env);
+      const G = sid(60);
+      const T = sid(61);
+      const r = await applyBatch(storeOf(core), syncExecutor(ctx), {
+        mutations: [
+          { id: "d-1", at: at(), op: "list_group.create", sid: G, fields: { name: "Home" } },
+          { id: "d-2", at: at(), op: "list.update", sid: D, fields: { group_id: G } },
+          { id: "d-3", at: at(), op: "list.delete", sid: D },
+          { id: "d-4", at: at(), op: "task.create", sid: T, fields: { list_id: D, title: "Call the bank" } },
+        ],
+      }, "p");
+      const [, grouped, deleted, created] = r.results;
+      out["the default list refuses a group and a delete"] =
+        (grouped.status !== "applied" && deleted.status !== "applied" && created.status === "applied" &&
+          live<FeedList>(core, "list", D)?.group_id === null && live<FeedTask>(core, "task", T)?.list_id === D &&
+          net.calls.length === 0) ||
+        JSON.stringify(r.results);
+    } finally {
+      net.restore();
+    }
+  }
+  {
+    const { core } = await make("graph-fresh", {});
+    await core.syncSource();
+    out["a fresh Graph index gets no default list"] = sidsOf(core, "list").length === 0 || JSON.stringify(sidsOf(core, "list"));
   }
 
   // ---- capabilities -----------------------------------------------------------

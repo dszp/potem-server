@@ -20,7 +20,9 @@ type RuleLink = { sid: string; url: string; title: string; application_name?: st
 export type RowKey = string;
 
 export type LocalChange =
-  | { op: "list.create"; sid: string; name: string }
+  // order: the list's sidebar position. A local list always has one; only the
+  // default list goes without (its null sort_key marks it, SYNC-API 10.4).
+  | { op: "list.create"; sid: string; name: string; order?: string }
   | { op: "list.rename"; list: RowKey; name: string }
   | { op: "list.delete"; list: RowKey }
   | { op: "list.appearance"; list: RowKey; theme_color?: string | null; group_id?: RowKey | null; order?: string }
@@ -81,6 +83,21 @@ function claimSid(sql: SqlDb, kind: string, sid: string, nowMs: number): boolean
   sql.exec(
     "INSERT INTO entity_map (kind, sid, graph_id, created_ms, app_owned) VALUES (?, ?, ?, ?, 1)",
     kind, sid, sid, nowMs,
+  );
+  return true;
+}
+
+// The default list a local index starts with: the apps and the web client
+// assume one exists (smart views add tasks to it). Keyed by its sid like every
+// local row, with no order (the default list's marker), written through the
+// same triggers so the feed carries it. A no-op when the index has any list.
+export const DEFAULT_LIST_NAME = "Tasks";
+export function insertDefaultList(sql: SqlDb, sid: string, nowMs: number): boolean {
+  if (sql.exec("SELECT 1 FROM lists LIMIT 1").toArray().length > 0) return false;
+  if (!claimSid(sql, "list", sid, nowMs)) return false;
+  sql.exec(
+    `INSERT INTO lists (list_id, display_name, wellknown, is_owner, is_shared, order_datetime) VALUES (?, ?, 'defaultList', 1, 0, NULL)`,
+    sid, DEFAULT_LIST_NAME,
   );
   return true;
 }
@@ -252,8 +269,8 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
       if (!change.sid) return invalid("sid");
       if (!claimSid(sql, "list", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
       sql.exec(
-        `INSERT INTO lists (list_id, display_name, wellknown, is_owner, is_shared) VALUES (?, ?, 'none', 1, 0)`,
-        change.sid, change.name,
+        `INSERT INTO lists (list_id, display_name, wellknown, is_owner, is_shared, order_datetime) VALUES (?, ?, 'none', 1, 0, ?)`,
+        change.sid, change.name, change.order ?? null,
       );
       return { ok: true, key: change.sid };
     }

@@ -17,6 +17,9 @@ async function index(source: "local" | "graph") {
   return core;
 }
 
+// A local index starts with its default list; these checks are about the others.
+const notDefault = (c: FeedChange) => c.kind === "list" && (c as { data?: { wellknown?: string } }).data?.wellknown !== "defaultList";
+
 function pull(core: Awaited<ReturnType<typeof index>>, cursor: string | null): { cursor: string; changes: FeedChange[] } {
   const r = core.syncChanges({ cursor, limit: 1000, scope: "all" });
   if (!r.ok) throw new Error(r.error);
@@ -30,7 +33,7 @@ describe("applyLocal: lists and groups", () => {
       ok: true,
       key: "list-example-1",
     });
-    const lists = pull(core, null).changes.filter((c) => c.kind === "list");
+    const lists = pull(core, null).changes.filter(notDefault);
     expect(lists).toHaveLength(1);
     expect(lists[0].id).toBe("list-example-1");
     expect((lists[0] as { data: { name: string } }).data.name).toBe("Example");
@@ -45,7 +48,7 @@ describe("applyLocal: lists and groups", () => {
       reason: "sid_in_use",
     });
     expect(pull(core, before.cursor).changes).toEqual([]);
-    const lists = pull(core, null).changes.filter((c) => c.kind === "list");
+    const lists = pull(core, null).changes.filter(notDefault);
     expect((lists[0] as { data: { name: string } }).data.name).toBe("Example");
   });
 

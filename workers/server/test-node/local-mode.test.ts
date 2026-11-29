@@ -208,8 +208,9 @@ describe("local mode: the Microsoft machinery is off (node)", () => {
   it("sync_status reports the source and counts, whoami the owner, with no Graph resources or /me call", async () => {
     const { core, call, fetched } = await localHarness();
     await core.applyLocal({ op: "list.create", sid: "0".repeat(31) + "1", name: "Errands" });
+    // The default list and Errands.
     const status = await call("sync_status");
-    expect(status.result).toMatchObject({ ok: true, source: "local", totals: { lists: 1, tasks: 0 } });
+    expect(status.result).toMatchObject({ ok: true, source: "local", totals: { lists: 2, tasks: 0 } });
     expect(status.result).not.toHaveProperty("resources");
     expect(status.result).not.toHaveProperty("notifications");
     const who = await call("whoami");

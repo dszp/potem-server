@@ -27,7 +27,7 @@ import { GraphClient, looksImmutable, GraphError, type TokenProvider } from "../
 import { followToTerminal, type DeltaRow } from "../graph/delta";
 import { encodeCursor, decodeCursor } from "../util/cursor";
 import { log } from "../log";
-import { applyLocalChange, LocalAbort, type LocalChange, type LocalDeps, type LocalResult } from "./local-writes";
+import { applyLocalChange, insertDefaultList, LocalAbort, type LocalChange, type LocalDeps, type LocalResult } from "./local-writes";
 import type { AlarmScheduler, AppEnv, ChangeNotifier, SqlDb, SqlValue, StateStore, Transact } from "../ports";
 import {
   SCHEMA_DDL,
@@ -350,19 +350,36 @@ export class IndexCore implements TokenProvider {
 
   #decideSyncSource(): Promise<void> {
     this.#sourceDecided ??= (async () => {
-      if ((await this.#state.get<SyncSource>(SYNC_SOURCE_KEY)) !== undefined) return;
+      const stored = await this.#state.get<SyncSource>(SYNC_SOURCE_KEY);
+      if (stored !== undefined) {
+        // A local index whose first decision stopped between storing the
+        // source and writing the default list gets the list now.
+        if (stored === "local") this.#ensureDefaultList();
+        return;
+      }
       const populated =
         this.#sql.exec("SELECT 1 FROM lists LIMIT 1").toArray().length > 0 ||
         this.#sql.exec("SELECT 1 FROM tasks LIMIT 1").toArray().length > 0 ||
         // Index-only callers (some tests, tools) build an env without KV; no KV, no tokens.
         (this.#env.TODO_CACHE ? (await loadTokens(this.#env)) !== null : false);
       const source = populated ? "graph" : parseSyncSource(this.#env.SYNC_SOURCE);
+      // The source is stored before the default list is written: a list row
+      // first would make an interrupted decision read the index as populated,
+      // and so as Graph.
       if (source) await this.#state.put(SYNC_SOURCE_KEY, source);
+      if (source === "local") this.#ensureDefaultList();
     })().catch((e) => {
       this.#sourceDecided = null;
       throw e;
     });
     return this.#sourceDecided;
+  }
+
+  // The default list of a local index (local-writes.ts insertDefaultList); a
+  // no-op once the index has any list.
+  #ensureDefaultList(): void {
+    const sid = crypto.randomUUID().replaceAll("-", "");
+    this.#transact(() => insertDefaultList(this.#sql, sid, Date.now()));
   }
 
   // stored is what the index runs as (ops use it); configured is what
