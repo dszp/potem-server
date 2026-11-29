@@ -135,9 +135,17 @@ export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Se
     return { timezone, capabilities: capabilities as Record<string, unknown> };
   }
 
+  // A pull that fails once the session has ended failed because of it: sign-out
+  // erases the storage, and every later commit rejects. Its callers ignore a
+  // SignedOutError, so the pull ends quietly instead of logging that error.
+  const pull = (from: string | null) =>
+    pullAll(fetchPage, store, storage, from).catch((e: unknown) => {
+      throw session.signedOut ? new SignedOutError() : e;
+    });
+
   function reload(): Promise<void> {
     if (cursor === null) return Promise.resolve();
-    reloading ??= pullAll(fetchPage, store, storage, cursor)
+    reloading ??= pull(cursor)
       .then((r) => {
         cursor = r.cursor;
         pulled();
@@ -151,7 +159,7 @@ export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Se
   return {
     async load() {
       info = await readInfo();
-      cursor = (await pullAll(fetchPage, store, storage, null)).cursor;
+      cursor = (await pull(null)).cursor;
       pulled();
     },
 

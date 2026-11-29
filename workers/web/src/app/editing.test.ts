@@ -383,6 +383,19 @@ describe("createEditing: sign-out", () => {
     expect((await kept.load()).outbox).toEqual([]);
   });
 
+  it("a storage write refused after sign-out's erase is not reported", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { editing, session } = setup();
+      editing.edits.rename("t1", "A");
+      session.end(); // discard() queues a drop that lands after the erase
+      await new Promise<void>((r) => setTimeout(r, 0));
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("warns when erasing the sync storage fails, and still counts", async () => {
     const boom = new Error("locked");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

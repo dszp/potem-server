@@ -13,7 +13,10 @@ export interface LiveDeps {
   doc: EventTarget & { visibilityState: string };
   /** A new push socket (the host's openSocket). */
   openSocket(): SocketLike;
-  /** A page hidden this long closes its socket; showing it again reconnects. null keeps it open. */
+  /**
+   * A page hidden this long closes its socket; showing it again reconnects.
+   * null keeps it open.
+   */
   hiddenCloseMs: number | null;
   schedule(fn: () => void, ms: number): Cancel;
   /** In [0, 1), for the reconnect jitter. */

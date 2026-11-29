@@ -218,6 +218,28 @@ describe("createLoader", () => {
     expect(store.lists().map((l) => l.id)).toEqual(["l1", "l2", "l3"]);
   });
 
+  it("a reload whose commit fails because sign-out erased the storage rejects with SignedOutError", async () => {
+    const { fn } = server();
+    const inner = memoryStorage();
+    const session = { signedOut: false };
+    let signOutBeforeCommit = false;
+    const storage = {
+      ...inner,
+      async commit(c: Parameters<typeof inner.commit>[0]) {
+        // Sign-out lands after the page arrived and before its commit.
+        if (signOutBeforeCommit) {
+          session.signedOut = true;
+          await inner.erase();
+        }
+        await inner.commit(c);
+      },
+    };
+    const loader = createLoader(fn, new MirrorStore(), session, storage);
+    await loader.load();
+    signOutBeforeCommit = true;
+    await expect(loader.reload()).rejects.toBeInstanceOf(SignedOutError);
+  });
+
   it("reload() before a load does nothing", async () => {
     const { fn, paths } = server();
     await createLoader(fn, new MirrorStore(), LIVE, memoryStorage()).reload();

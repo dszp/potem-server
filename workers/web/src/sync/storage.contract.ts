@@ -102,6 +102,15 @@ export function describeStorageContract(name: string, make: () => SyncStorage): 
       expect(await s.meta("server_id")).toBeNull();
     });
 
+    it("erase is final: a later commit or setMeta rejects and stores nothing", async () => {
+      const s = make();
+      await s.erase();
+      await expect(s.commit({ rows: [row("task", "late")], cursor: "c", putMutations: [unsent("m1")] })).rejects.toThrow();
+      await expect(s.setMeta("server_id", "srv")).rejects.toThrow();
+      expect(await s.load()).toEqual({ cursor: null, complete: false, rows: [], outbox: [] });
+      expect(await s.meta("server_id")).toBeNull();
+    });
+
     it("load returns copies: mutating the result does not change the next load", async () => {
       const s = make();
       await s.commit({ rows: [row("task", "a")], putMutations: [unsent("m1")] });

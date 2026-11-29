@@ -9,9 +9,12 @@ const APP_DIR = "workers/web/src/app";
 const SYNC_DIR = "workers/web/src/sync";
 const HOSTS_DIR = "workers/web/src/hosts";
 
+/** A module path without its file extension: "./api", "./api.ts" and "./api.js" name one module. */
+const withoutExtension = (path: string) => path.replace(/\.(tsx?|jsx?|mjs)$/, "");
+
 /** The web host. Relative to the app directory. */
 const WEB_HOST_FILES = new Set(["./api.ts", "./session.ts", "./download.ts", "./web-host.ts", "./main.tsx"]);
-const WEB_HOST_MODULES = new Set([...WEB_HOST_FILES].map((f) => `${APP_DIR}/${f.slice(2)}`));
+const WEB_HOST_MODULES = new Set([...WEB_HOST_FILES].map((f) => withoutExtension(`${APP_DIR}/${f.slice(2)}`)));
 
 const appFiles = import.meta.glob(
   [
@@ -60,10 +63,31 @@ function specifiers(sf: ts.SourceFile): (string | null)[] {
 /** The repository path a relative specifier names, without its extension; null for a bare one. */
 function resolve(dir: string, file: string, specifier: string): string | null {
   if (!specifier.startsWith(".")) return null;
-  return new URL(specifier, new URL(file, `file:///${dir}/`)).pathname.slice(1);
+  return withoutExtension(new URL(specifier, new URL(file, `file:///${dir}/`)).pathname.slice(1));
 }
 
-const TOKENS = ["/bff/", "/auth/", "localStorage", "new WebSocket"] as const;
+const TOKENS = ["/bff/", "/auth/", "localStorage"] as const;
+
+/** Whether the file constructs a WebSocket: `new WebSocket(…)` or `new <anything>.WebSocket(…)`. */
+function constructsWebSocket(sf: ts.SourceFile): boolean {
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isNewExpression(n)) {
+      const callee = n.expression;
+      if (
+        (ts.isIdentifier(callee) && callee.text === "WebSocket") ||
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === "WebSocket")
+      ) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found;
+}
 
 /** The file's code with its comments removed: a comment may name the BFF. */
 function code(sf: ts.SourceFile): string {
@@ -86,6 +110,7 @@ export function appViolations(file: string, src: string): string[] {
   }
   const text = code(sf);
   for (const t of TOKENS) if (text.includes(t)) bad.push(`contains ${t}`);
+  if (constructsWebSocket(sf)) bad.push("constructs a WebSocket");
   return bad;
 }
 
@@ -103,15 +128,32 @@ describe("host boundary checker", () => {
   const cases = (
     [
     { label: "imports api.ts", src: `import type { BffFetch } from "./api.ts";`, bad: true },
-    { label: "imports session.ts from a view", src: `import { x } from "../session.ts";`, bad: true, file: "./views/X.tsx" },
+    {
+      label: "imports session.ts from a view",
+      src: `import { x } from "../session.ts";`,
+      bad: true,
+      file: "./views/X.tsx",
+    },
     { label: "imports download.ts", src: `import { openAttachment } from "./download.ts";`, bad: true },
     { label: "imports web-host.ts", src: `import { createWebHost } from "./web-host.ts";`, bad: true },
     { label: "imports a host", src: `import x from "../hosts/cloudflare/worker.ts";`, bad: true },
     { label: "dynamic import of api.ts", src: `const m = await import("./api.ts");`, bad: true },
+    { label: "imports api without an extension", src: `import { createBffFetch } from "./api";`, bad: true },
+    { label: "imports session.js", src: `import { createSessionClient } from "./session.js";`, bad: true },
+    {
+      label: "imports web-host from a view, no extension",
+      src: `import { createWebHost } from "../web-host";`,
+      bad: true,
+      file: "./views/X.tsx",
+    },
+    { label: "imports a host without an extension", src: `import x from "../hosts/cloudflare/worker";`, bad: true },
     { label: "a /bff/ path in code", src: "const u = `/bff/api/${id}`;", bad: true },
     { label: "an /auth/ path in code", src: `const u = "/auth/login";`, bad: true },
     { label: "localStorage in code", src: `const v = localStorage.getItem("k");`, bad: true },
     { label: "new WebSocket in code", src: `const s = new WebSocket(u);`, bad: true },
+    { label: "new window.WebSocket", src: `const s = new window.WebSocket(u);`, bad: true },
+    { label: "new win.WebSocket with no arguments", src: `const s = new win.WebSocket;`, bad: true },
+    { label: "a WebSocket type only", src: `let s: WebSocket | null = null;`, bad: false },
     { label: "a /bff/ path in JSX", src: `const a = <a href="/bff/api/x">x</a>;`, bad: true },
     { label: "a /bff/ path in a line comment", src: `// GET /bff/session\nexport const x = 1;`, bad: false },
     { label: "localStorage in a block comment", src: `/** localStorage, or null */\nexport const x = 1;`, bad: false },

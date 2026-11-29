@@ -190,6 +190,8 @@ export function createEditing(deps: EditingDeps): Editing {
   const id = clientId(deps.prefs, random);
 
   const schedule = deps.schedule ?? platformSchedule;
+  // How many edits and uploads sign-out dropped; null while signed in.
+  let discarded: number | null = null;
   const outbox = createOutbox({
     send: (batch) => sendMutations(api, id, batch),
     // Not reload(): a pull already in flight may predate the server's write.
@@ -202,7 +204,11 @@ export function createEditing(deps: EditingDeps): Editing {
     isSignedOut: (err) => err instanceof SignedOutError,
     isPermanent: (err) => err instanceof MutationsHttpError && PERMANENT.has(err.status),
     storage: deps.syncStorage,
-    onStorageError: (e) => console.warn("outbox storage write failed", e),
+    // After sign-out the storage is erased and refuses every write (the drops
+    // discard() queues, a put still in flight); that refusal is expected.
+    onStorageError: (e) => {
+      if (discarded === null) console.warn("outbox storage write failed", e);
+    },
   });
 
   // The store's PendingContext. The default list is kept through a resync's
@@ -258,7 +264,6 @@ export function createEditing(deps: EditingDeps): Editing {
   // throws SignedOutError from being retried. The sync storage is erased
   // after the count: the next account must not inherit this one's rows or
   // outbox.
-  let discarded: number | null = null;
   session.onSignedOut(() => {
     discarded = outbox.discard() + uploads.drop();
     deps.syncStorage.erase().catch((e: unknown) => console.warn("sync storage erase failed", e));

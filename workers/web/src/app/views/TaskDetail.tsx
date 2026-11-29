@@ -62,10 +62,10 @@ import { CompleteButton, StarButton } from "./TaskRow.tsx";
  * as text; only http:, https: and mailto: URLs become links. `task` shows a
  * task that isn't in the store (an old search hit, loaded from the server);
  * `placeholder` stands in for it while it loads or when it didn't. Each file
- * links to `attachmentUrl(id)`. A click on a file calls `onOpenAttachment` instead of navigating, so the session can
- * be checked before the download starts; the link still works without
- * script. A click on an image calls `onPreviewAttachment` when given, and
- * its row gets a Download button. `onDeleted` runs after the task is deleted here, to close the pane.
+ * links to `attachmentUrl(id)`. A click on a file calls `onOpenAttachment`
+ * instead of navigating, so the session can be checked before the download
+ * starts; the link still works without script. A click on an image calls
+ * `onPreviewAttachment` when given, and its row gets a Download button. `onDeleted` runs after the task is deleted here, to close the pane.
  * With `edits` and `stepOrder` the steps reorder by dragging. With `edits`
  * each file can be deleted; with `uploads` too, files can be added ("Add
  * file", or dropped on the pane) and the task's uploads are listed under its

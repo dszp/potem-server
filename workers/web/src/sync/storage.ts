@@ -37,7 +37,11 @@ export interface SyncStorage {
   load(): Promise<StoredAccount>;
   /** All of it or none of it. */
   commit(c: Commit): Promise<void>;
-  /** Deletes rows, cursor, mutations and meta (sign-out). */
+  /**
+   * Deletes rows, cursor, mutations and meta (sign-out). Final: every later
+   * commit or setMeta on this instance rejects and stores nothing, so a write
+   * still in flight at sign-out can't put the account's data back.
+   */
   erase(): Promise<void>;
   /** Small per-account values (client_id, server_id); null when unset. */
   meta(key: string): Promise<string | null>;
@@ -57,6 +61,10 @@ export function memoryStorage(): SyncStorage {
   let cursor: string | null = null;
   let complete = false;
   const meta = new Map<string, string>();
+  let erased = false;
+  const refuseAfterErase = () => {
+    if (erased) throw new Error("storage: erased");
+  };
 
   return {
     async load() {
@@ -69,6 +77,7 @@ export function memoryStorage(): SyncStorage {
     },
 
     async commit(c) {
+      refuseAfterErase();
       // Stage on copies and validate everything; assign only if all of it held.
       const nextRows = c.reset ? new Map<string, FeedChange>() : new Map(rows);
       for (const r of c.rows ?? []) {
@@ -92,6 +101,7 @@ export function memoryStorage(): SyncStorage {
     },
 
     async erase() {
+      erased = true;
       rows = new Map();
       outbox = new Map();
       cursor = null;
@@ -104,6 +114,7 @@ export function memoryStorage(): SyncStorage {
     },
 
     async setMeta(key, value) {
+      refuseAfterErase();
       meta.set(key, value);
     },
   };
