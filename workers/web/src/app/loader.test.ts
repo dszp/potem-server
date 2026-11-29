@@ -633,34 +633,55 @@ describe("watchVisiblePoll", () => {
   });
 });
 
-describe("createLoader: reporting whether the server answered", () => {
+describe("createLoader: reporting what the server did", () => {
+  type Result = "ok" | "network" | "server";
   function setup(route: (path: string) => Response, session: { signedOut: boolean } = { signedOut: false }) {
     const { fn } = stub(route);
-    const reports: boolean[] = [];
-    const loader = createLoader(fn, new MirrorStore(), session, memoryStorage(), undefined, (ok) => reports.push(ok));
+    const reports: Result[] = [];
+    const loader = createLoader(fn, new MirrorStore(), session, memoryStorage(), undefined, (r) => reports.push(r));
     return { loader, reports };
   }
   const ok = (path: string) =>
     path === "sync/info" ? json({ server_id: "s", timezone: "UTC", capabilities: {} }) : json(page([list("l1", "One")], "1"));
 
-  it("reports true after a load and after a reload", async () => {
+  it("reports ok after a load and after a reload", async () => {
     const { loader, reports } = setup(ok);
     await loader.load();
     await loader.reload();
-    expect(reports).toEqual([true, true]);
+    expect(reports).toEqual(["ok", "ok"]);
   });
 
-  it("reports false when /sync/info fails, and when a pull fails", async () => {
+  it("reports server when /sync/info or a pull is answered with an error", async () => {
     const a = setup(() => json({}, 503));
     await expect(a.loader.load()).rejects.toThrow();
-    expect(a.reports).toEqual([false]);
+    expect(a.reports).toEqual(["server"]);
 
     let failing = false;
     const b = setup((path) => (failing && path !== "sync/info" ? json({}, 503) : ok(path)));
     await b.loader.load();
     failing = true;
     await expect(b.loader.reload()).rejects.toThrow();
-    expect(b.reports).toEqual([true, false]);
+    expect(b.reports).toEqual(["ok", "server"]);
+  });
+
+  it("reports network when the request never got an answer", async () => {
+    const reports: Result[] = [];
+    const down: ApiFetch = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    const loader = createLoader(down, new MirrorStore(), { signedOut: false }, memoryStorage(), undefined, (r) => reports.push(r));
+    await expect(loader.load()).rejects.toThrow("Failed to fetch");
+    expect(reports).toEqual(["network"]);
+
+    // A pull that fails after /sync/info worked.
+    const reports2: Result[] = [];
+    const half: ApiFetch = async (path) => {
+      if (path === "sync/info") return ok(path);
+      throw new DOMException("timed out", "TimeoutError");
+    };
+    const l2 = createLoader(half, new MirrorStore(), { signedOut: false }, memoryStorage(), undefined, (r) => reports2.push(r));
+    await expect(l2.load()).rejects.toThrow();
+    expect(reports2).toEqual(["network"]);
   });
 
   it("doesn't report a pull that failed because the session ended", async () => {

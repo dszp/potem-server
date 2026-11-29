@@ -467,7 +467,7 @@ describe("watchSession", () => {
     const target = new EventTarget();
     const doc = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
     const win = new EventTarget();
-    const saved: { endsAt: number; idleEnd: number }[] = [];
+    const saved: { endsAt: number; idleEnd: number; idleMs: number }[] = [];
     const stop = watchSession(client, { target, doc, win, saveDeadlines: (d) => saved.push(d) });
     const sessionChecks = () => calls.filter((c) => c.url === "/bff/session").length - 1;
     return {
@@ -734,7 +734,7 @@ describe("watchSession", () => {
   describe("saving the deadlines", () => {
     it("saves both deadlines on this device's clock when it starts", async () => {
       const { saved } = await setup(signedInInfo({ idle_minutes: 60 }));
-      expect(saved).toEqual([{ endsAt: LOCAL_START + 12 * 3600_000, idleEnd: LOCAL_START + 60 * 60_000 }]);
+      expect(saved).toEqual([{ endsAt: LOCAL_START + 12 * 3600_000, idleEnd: LOCAL_START + 60 * 60_000, idleMs: 60 * 60_000 }]);
     });
 
     it("activity saves the idle end at most once a minute", async () => {
@@ -743,7 +743,7 @@ describe("watchSession", () => {
       target.dispatchEvent(new Event("pointerdown"));
       expect(saved).toHaveLength(first + 1);
       expect(saved.at(-1)?.idleEnd).toBe(Date.now() + 60 * 60_000);
-      vi.advanceTimersByTime(30_000);
+      await vi.advanceTimersByTimeAsync(30_000); // the first report's answer lands
       target.dispatchEvent(new Event("pointerdown"));
       target.dispatchEvent(new Event("keydown"));
       await vi.advanceTimersByTimeAsync(0);
@@ -761,6 +761,23 @@ describe("watchSession", () => {
       expect(saved).toHaveLength(first + 1);
     });
 
+    it("saves at once when the session's end moved earlier, without waiting for the minute", async () => {
+      const { client, saved, answer } = await setup();
+      const n = saved.length;
+      const now = LOCAL_START / 1000;
+      answer(signedInInfo({ expires_at: now + 3600 })); // was 12 hours
+      await client.current();
+      expect(saved).toHaveLength(n + 1);
+      expect(saved.at(-1)?.endsAt).toBe(LOCAL_START + 3600_000);
+    });
+
+    it("doesn't save a later or unchanged end within the minute", async () => {
+      const { client, saved } = await setup();
+      const n = saved.length;
+      await client.current();
+      expect(saved).toHaveLength(n);
+    });
+
     it("saves nothing after the session ended", async () => {
       const { client, target, saved } = await setup();
       client.markSignedOut("expired");
@@ -769,5 +786,91 @@ describe("watchSession", () => {
       target.dispatchEvent(new Event("pointerdown"));
       expect(saved).toHaveLength(n);
     });
+  });
+});
+
+describe("a page that started offline", () => {
+  const IDLE = 60 * 60_000;
+  const seeded = { endsAt: LOCAL_START + 12 * 3600_000, idleEnd: LOCAL_START - 5 * 60_000 + IDLE, idleMs: IDLE };
+
+  function offlinePage() {
+    vi.useFakeTimers();
+    vi.setSystemTime(LOCAL_START);
+    const fn = (async () => {
+      throw new TypeError("Failed to fetch");
+    }) as typeof fetch;
+    const client = createSessionClient(fn, { store: filledStore(), locks: null, channel: null });
+    client.seedLimits(seeded);
+    const target = new EventTarget();
+    const doc = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+    const saved: { endsAt: number; idleEnd: number; idleMs: number }[] = [];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stop = watchSession(client, { target, doc, win: new EventTarget(), saveDeadlines: (d) => saved.push(d) });
+    return { client, target, saved, stop };
+  }
+
+  it("is seeded with the saved deadlines, the last activity being the saved idle end less the limit", () => {
+    const { client } = offlinePage();
+    expect(client.limits()).toMatchObject({ endsAt: seeded.endsAt, idleMs: IDLE });
+    expect(client.lastActivity).toBe(LOCAL_START - 5 * 60_000);
+  });
+
+  it("activity moves the saved idle end with no BFF answer", () => {
+    const { target, saved } = offlinePage();
+    target.dispatchEvent(new Event("pointerdown"));
+    expect(saved.at(-1)).toEqual({ endsAt: seeded.endsAt, idleEnd: LOCAL_START + IDLE, idleMs: IDLE });
+  });
+
+  it("ends as expired when it passes the saved idle end while open", async () => {
+    const { client } = offlinePage();
+    await vi.advanceTimersByTimeAsync(IDLE - 5 * 60_000 - 1);
+    expect(client.signedOut).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("ends as expired when it passes the saved absolute end while open", async () => {
+    const { client, target } = offlinePage();
+    for (let h = 0; h < 12; h++) {
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      target.dispatchEvent(new Event("pointerdown")); // keeps it from idling out
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      target.dispatchEvent(new Event("pointerdown"));
+    }
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("a real session answer replaces the seed", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(LOCAL_START);
+    const fn = (async () => json(signedInInfo({ idle_minutes: 10 }))) as typeof fetch;
+    const client = createSessionClient(fn, { store: filledStore(), locks: null, channel: null });
+    client.seedLimits(seeded);
+    await client.current();
+    expect(client.limits()?.idleMs).toBe(10 * 60_000);
+    client.seedLimits(seeded); // a late seed doesn't undo it
+    expect(client.limits()?.idleMs).toBe(10 * 60_000);
+  });
+});
+
+describe("markSignedOut", () => {
+  const posts = () => {
+    const postMessage = vi.fn();
+    return { postMessage, ch: { postMessage, addEventListener() {} } as unknown as BroadcastChannel };
+  };
+  const client = (ch: BroadcastChannel) => createSessionClient((async () => new Response(null)) as typeof fetch, { store: filledStore(), locks: null, channel: ch });
+
+  it("tells the other tabs by default", () => {
+    const { postMessage, ch } = posts();
+    client(ch).markSignedOut("expired");
+    expect(postMessage).toHaveBeenCalledWith({ type: "signed_out", reason: "expired" });
+  });
+
+  it("tells no one with broadcast: false, for a lapse guessed from this device's clock", () => {
+    const { postMessage, ch } = posts();
+    const c = client(ch);
+    c.markSignedOut("expired", { broadcast: false });
+    expect(c.signOutReason).toBe("expired");
+    expect(postMessage).not.toHaveBeenCalled();
   });
 });

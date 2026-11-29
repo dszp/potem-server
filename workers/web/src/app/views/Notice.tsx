@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { Notice, Notices } from "../editing.ts";
 import { editStatusText, noticeText, waitingText } from "../model.ts";
-import type { Connectivity } from "../offline.ts";
+import type { Connectivity, ConnectivityState } from "../offline.ts";
 import type { Outbox } from "../../sync/outbox.ts";
 import { visibleTimeout } from "../visible-timer.ts";
 import { XIcon } from "./icons.tsx";
@@ -24,12 +24,12 @@ export function EditStatus({
 }: {
   outbox: Pick<Outbox, "unsent" | "subscribe">;
   notices: Notices;
-  connectivity: Pick<Connectivity, "online" | "subscribe">;
+  connectivity: Pick<Connectivity, "state" | "subscribe">;
   /** A line the page shows once, until dismissed (edits a server switch discarded). */
   message?: string | null;
 }) {
   const unsent = useSyncExternalStore(outbox.subscribe, () => outbox.unsent().length);
-  const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
+  const state = useSyncExternalStore(connectivity.subscribe, connectivity.state);
   const items = useSyncExternalStore(notices.subscribe, notices.list);
   const [shownMessage, setShownMessage] = useState(message);
   return (
@@ -48,16 +48,16 @@ export function EditStatus({
         ))}
       </div>
       {/* Outside the live region: a screen reader shouldn't announce every save. */}
-      <StatusLine online={online} unsent={unsent} />
+      <StatusLine state={state} unsent={unsent} />
     </div>
   );
 }
 
-/** The status line: nothing, "Saving…", or the offline sentence with the count of edits waiting beside it. */
-export function StatusLine({ online, unsent }: { online: boolean; unsent: number }) {
-  const text = editStatusText(unsent > 0, online);
+/** The status line: nothing, "Saving…", or the offline or server sentence with the count of edits waiting beside it. */
+export function StatusLine({ state, unsent }: { state: ConnectivityState; unsent: number }) {
+  const text = editStatusText(unsent > 0, state);
   if (text === null) return null;
-  const waiting = online ? null : waitingText(unsent);
+  const waiting = state === "online" ? null : waitingText(unsent);
   return (
     <p className="saving">
       {text}

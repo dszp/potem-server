@@ -5,7 +5,6 @@
 
 import type { SocketLike } from "../sync/push.ts";
 import type { StoredAccount, SyncStorage } from "../sync/storage.ts";
-import type { Deadlines } from "./offline.ts";
 import type { UploadRequest } from "./uploads.ts";
 
 /**
@@ -79,12 +78,6 @@ export interface Session {
   ensureFresh(): Promise<boolean>;
   /** Runs while the app is ready (the web's idle sign-out); returns a stop function. */
   watch(): () => void;
-  /**
-   * Where watch() saves the session's deadlines for an offline start. Set once
-   * storage is open (the session runs before it exists); null stops saving.
-   * Optional: a host with no local session clock has none.
-   */
-  setDeadlineSaver?(save: ((d: Deadlines) => void) | null): void;
   /**
    * Ends the session as "expired" without the network (a saved deadline passed
    * before the page could ask): the same flow as the BFF answering signed out.

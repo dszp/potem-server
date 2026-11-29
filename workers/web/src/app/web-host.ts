@@ -7,7 +7,7 @@ import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./ap
 import { openAttachment, saveWithAnchor } from "./download.ts";
 import type { Host, OpenedStorage, Prefs } from "./host.ts";
 import { serverIdOf } from "./loader.ts";
-import type { Deadlines } from "./offline.ts";
+import { DEADLINES_META, type Deadlines, parseDeadlines } from "./offline.ts";
 import { openWebStorage } from "./open-storage.ts";
 import { createSessionClient, watchSession } from "./session.ts";
 
@@ -44,8 +44,13 @@ export function createWebHost(env: WebHostEnv): Host {
     /* no storage */
   }
   const save = saveWithAnchor(win.document);
-  // watchSession runs before storage opens; main.tsx sets this once it has.
-  let saveDeadlines: ((d: Deadlines) => void) | null = null;
+  // The open storage the session's deadlines are saved to (offline.ts); null until openStorage resolves.
+  let deadlineStorage: OpenedStorage["storage"] | null = null;
+  const saveDeadlines = (d: Deadlines) => {
+    deadlineStorage?.setMeta(DEADLINES_META, JSON.stringify(d)).catch((e: unknown) => {
+      if (!client.signedOut) console.warn("could not save the session deadlines", e);
+    });
+  };
 
   // One database per page: a second call gets the first one's answer.
   let opening: Promise<OpenedStorage> | null = null;
@@ -68,6 +73,14 @@ export function createWebHost(env: WebHostEnv): Host {
         return serverIdOf(await res.json());
       },
     });
+    deadlineStorage = opened.storage;
+    // An offline open has no BFF answer: the deadlines the last page saved stand in
+    // for it, so this page enforces them and keeps them current. An online open's
+    // answer has already set the limits, and the seed does nothing.
+    if (opened.offline) {
+      const saved = parseDeadlines(await opened.storage.meta(DEADLINES_META).catch(() => null));
+      if (saved) client.seedLimits(saved);
+    }
     // An explicit sign-out destroys the key and the database. Run after every
     // sign-out listener, editing's included (registered after this one): its
     // erase is queued first, and destroy's erase, close and delete follow it.
@@ -109,12 +122,9 @@ export function createWebHost(env: WebHostEnv): Host {
       },
       onSignedOut: (cb) => client.onSignedOut(cb),
       ensureFresh: () => client.ensureFresh(),
-      watch: () =>
-        watchSession(client, { target: win, doc: win.document, win, saveDeadlines: (d) => saveDeadlines?.(d) }),
-      setDeadlineSaver(save) {
-        saveDeadlines = save;
-      },
-      expire: () => client.markSignedOut("expired"),
+      watch: () => watchSession(client, { target: win, doc: win.document, win, saveDeadlines }),
+      // A lapse guessed from this device's clock: the other tabs have their own.
+      expire: () => client.markSignedOut("expired", { broadcast: false }),
       signIn: (returnTo) => win.location.assign(`/auth/login?${new URLSearchParams({ return_to: returnTo })}`),
       signOut: () => client.logout(),
     },

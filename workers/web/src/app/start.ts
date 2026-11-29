@@ -191,6 +191,18 @@ export function createStart(deps: StartDeps, show: (s: StartState) => void): Sta
   };
 }
 
+/**
+ * What to do when the browser reports the network is back, or the window
+ * regains focus, after a pull failed. A start that never finished runs again
+ * (it shows loading, then ready or the error page). A page whose start
+ * finished is live: it only pulls again, so a failure leaves what it shows,
+ * and open editors, alone. Never rejects.
+ */
+export function reconnect(deps: { startUnfinished: boolean; start(): void; reload(): Promise<void> }): void {
+  if (deps.startUnfinished) deps.start();
+  else deps.reload().catch((e: unknown) => console.warn("pull on reconnect failed", e));
+}
+
 /** The prefs key that carries the discarded edits' count across leaveOldServer's reload: a number, or "unknown". */
 export const DROPPED_EDITS_PREF = "potem.dropped_edits";
 

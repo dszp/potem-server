@@ -57,25 +57,32 @@ describe("copyText", () => {
 });
 
 describe("StatusLine", () => {
-  const render = (props: { online: boolean; unsent: number }) => renderToStaticMarkup(createElement(StatusLine, props));
+  const render = (props: { state: "online" | "offline" | "server"; unsent: number }) => renderToStaticMarkup(createElement(StatusLine, props));
 
   it("is empty while online with nothing unsent", () => {
-    expect(render({ online: true, unsent: 0 })).toBe("");
+    expect(render({ state: "online", unsent: 0 })).toBe("");
   });
 
   it("says Saving while online with edits unsent", () => {
-    expect(render({ online: true, unsent: 2 })).toContain("Saving…");
+    expect(render({ state: "online", unsent: 2 })).toContain("Saving…");
   });
 
   it("says edits are saved offline, with the count beside the sentence", () => {
-    const html = render({ online: false, unsent: 3 });
+    const html = render({ state: "offline", unsent: 3 });
     expect(html).toContain("Offline. Edits are saved and will be sent when you reconnect.");
     expect(html).toContain('<span class="waiting">3 waiting</span>');
   });
 
   it("says it offline with no count when nothing waits", () => {
-    const html = render({ online: false, unsent: 0 });
+    const html = render({ state: "offline", unsent: 0 });
     expect(html).toContain("Offline. Edits are saved and will be sent when you reconnect.");
     expect(html).not.toContain("waiting</span>");
+  });
+
+  it("says the server isn't answering, not offline, when the network is up", () => {
+    const html = render({ state: "server", unsent: 2 });
+    expect(html).toContain("The server isn&#x27;t answering. Edits are saved and will be sent when it does.");
+    expect(html).not.toContain("Offline");
+    expect(html).toContain('<span class="waiting">2 waiting</span>');
   });
 });

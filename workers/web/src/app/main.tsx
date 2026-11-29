@@ -8,7 +8,7 @@ import { dirtyEditors } from "./edit-session.ts";
 import { createEditing, warnOnLeave, watchOnline } from "./editing.ts";
 import type { OpenedStorage } from "./host.ts";
 import { createLoader } from "./loader.ts";
-import { DEADLINES_META, createConnectivity } from "./offline.ts";
+import { createConnectivity } from "./offline.ts";
 import { createStorageGate, leaveOldServer, readSavedStart, takeDroppedEditsText } from "./start.ts";
 import { getTheme, setTheme } from "./theme.ts";
 import { createWebHost } from "./web-host.ts";
@@ -38,7 +38,7 @@ async function start(): Promise<void> {
   // An offline open past the saved session deadlines hydrates no rows (readSavedStart).
   const { saved, outbox: savedOutbox, lapsed } = await readSavedStart(opened, Date.now());
   const connectivity = createConnectivity({ win: window });
-  const loader = createLoader(host.transport.api, store, host.session, syncStorage, saved, (ok) => connectivity.reportPull(ok));
+  const loader = createLoader(host.transport.api, store, host.session, syncStorage, saved, (r) => connectivity.reportPull(r));
   // Set before a reload the page starts itself, so the leave-page warning doesn't block it.
   let leavingOnPurpose = false;
   // The gate's handlers run only once keyCheck has settled, a microtask after
@@ -84,14 +84,6 @@ async function start(): Promise<void> {
     e.preventDefault();
     e.returnValue = "";
   });
-  // The session's deadlines go to storage, for the next offline start to check.
-  if (opened) {
-    host.session.setDeadlineSaver?.((d) => {
-      opened.storage.setMeta(DEADLINES_META, JSON.stringify(d)).catch((e: unknown) => {
-        if (!host.session.signedOut) console.warn("could not save the session deadlines", e);
-      });
-    });
-  }
   // After editing listens, so its count of kept edits is set: the lapsed screen says how many wait.
   if (lapsed) host.session.expire();
   watchOnline(editing.outbox, window);

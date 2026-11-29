@@ -393,6 +393,52 @@ describe("createWebHost: openStorage", () => {
     expect(ls.getItem("potem.server_id")).toBe("srv-w");
   });
 
+  it("saves the session's deadlines to storage while the app watches it", async () => {
+    const { host } = storageSetup();
+    const opened = await host.openStorage();
+    const stop = host.session.watch();
+    const saved = JSON.parse((await opened.storage.meta("deadlines")) ?? "null") as { endsAt: number; idleEnd: number; idleMs: number };
+    expect(saved.idleMs).toBe(60 * 60_000);
+    expect(saved.idleEnd).toBeGreaterThan(Date.now());
+    stop();
+  });
+
+  it("an offline open starts from the saved deadlines, and activity moves the saved idle end", async () => {
+    const first = storageSetup();
+    const opened1 = await first.host.openStorage();
+    const idleMs = 60 * 60_000;
+    const lastActivity = Date.now() - 20 * 60_000;
+    await opened1.storage.setMeta("deadlines", JSON.stringify({ endsAt: Date.now() + 3600_000, idleEnd: lastActivity + idleMs, idleMs }));
+    const { host, fake } = setup({
+      localStorage: () => first.ls,
+      indexedDB: () => first.idb,
+      answer: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    const opened = await host.openStorage();
+    expect(opened.offline).toBe(true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stop = host.session.watch();
+    const read = async () => (JSON.parse((await opened.storage.meta("deadlines")) ?? "null") as { idleEnd: number }).idleEnd;
+    expect(await read()).toBeLessThan(Date.now() + idleMs - 15 * 60_000); // not yet moved by this page
+    for (const fn of fake.listeners.get("pointerdown") ?? []) fn(new Event("pointerdown"));
+    await eventually(async () => (await read()) >= Date.now() + idleMs - 1000);
+    stop();
+  });
+
+  it("expire() ends the session as expired without telling the other tabs", async () => {
+    const { host } = setup();
+    const heard: unknown[] = [];
+    const other = new BroadcastChannel("potem-session");
+    other.addEventListener("message", (e) => heard.push(e.data));
+    host.session.expire();
+    await new Promise((r) => setTimeout(r, 30));
+    other.close();
+    expect(host.session.signOutReason).toBe("expired");
+    expect(heard).toEqual([]);
+  });
+
   it("rejects when /bff/session can't be reached and nothing is stored", async () => {
     const { host } = storageSetup({
       session: () => {

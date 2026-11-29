@@ -10,6 +10,8 @@
 export interface Deadlines {
   endsAt: number;
   idleEnd: number;
+  /** The idle limit, so an offline page can move idleEnd with its own activity. */
+  idleMs: number;
 }
 
 /** The storage meta name the deadlines are saved under. */
@@ -30,18 +32,30 @@ export function parseDeadlines(raw: string | null): Deadlines | null {
     return null;
   }
   if (typeof v !== "object" || v === null) return null;
-  const { endsAt, idleEnd } = v as Record<string, unknown>;
-  if (typeof endsAt !== "number" || !Number.isFinite(endsAt) || typeof idleEnd !== "number" || !Number.isFinite(idleEnd)) return null;
-  return { endsAt, idleEnd };
+  const { endsAt, idleEnd, idleMs } = v as Record<string, unknown>;
+  const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+  if (!finite(endsAt) || !finite(idleEnd) || !finite(idleMs)) return null;
+  return { endsAt, idleEnd, idleMs };
 }
 
+/**
+ * What the last read of the server said: "ok"; "network", it never answered
+ * (the fetch failed or timed out); "server", it answered with an error.
+ */
+export type PullResult = "ok" | "network" | "server";
+
+/** "offline": no network. "server": the network is up and the server isn't answering. */
+export type ConnectivityState = "online" | "offline" | "server";
+
+/** Whether files can be added, downloaded or previewed: not offline. A server that isn't answering gets uploads that retry on their own. */
+export const networkUp = (s: ConnectivityState): boolean => s !== "offline";
+
 export interface Connectivity {
-  /** The browser says it is online and the last pull wasn't refused for lack of a network. */
-  online(): boolean;
-  /** Calls `fn` when online() may have changed. Returns an unsubscribe. */
+  state(): ConnectivityState;
+  /** Calls `fn` when state() may have changed. Returns an unsubscribe. */
   subscribe(fn: () => void): () => void;
-  /** The loader says whether its last pull reached the server. */
-  reportPull(ok: boolean): void;
+  /** The loader says what its last read of the server did. */
+  reportPull(result: PullResult): void;
 }
 
 /**
@@ -52,25 +66,25 @@ export interface Connectivity {
 export function createConnectivity(env: { win: EventTarget & { navigator: { onLine: boolean } } }): Connectivity {
   const { win } = env;
   const listeners = new Set<() => void>();
-  let pullOk = true;
-  const online = () => win.navigator.onLine && pullOk;
-  let last = online();
+  let last: PullResult = "ok";
+  const state = (): ConnectivityState => (!win.navigator.onLine || last === "network" ? "offline" : last === "server" ? "server" : "online");
+  let shown = state();
   const changed = () => {
-    const now = online();
-    if (now === last) return;
-    last = now;
+    const now = state();
+    if (now === shown) return;
+    shown = now;
     for (const fn of [...listeners]) fn();
   };
   win.addEventListener("online", changed);
   win.addEventListener("offline", changed);
   return {
-    online,
+    state,
     subscribe(fn) {
       listeners.add(fn);
       return () => void listeners.delete(fn);
     },
-    reportPull(ok) {
-      pullOk = ok;
+    reportPull(result) {
+      last = result;
       changed();
     },
   };

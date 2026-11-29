@@ -23,8 +23,8 @@ import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 import type { Host } from "./host.ts";
-import type { Connectivity } from "./offline.ts";
-import { type StartState, type StorageGate, createStart } from "./start.ts";
+import { type Connectivity, networkUp } from "./offline.ts";
+import { type StartState, type StorageGate, createStart, reconnect } from "./start.ts";
 
 export interface AppDeps {
   host: Host;
@@ -70,28 +70,29 @@ export function App() {
   }, [start]);
 
   // A start that couldn't reach the server is offline for the indicator too,
-  // whatever the browser reports; the pull that succeeds says otherwise.
+  // unless the loader already said why.
   useEffect(() => {
-    if (offline) connectivity.reportPull(false);
+    if (offline && connectivity.state() === "online") connectivity.reportPull("network");
   }, [offline, connectivity]);
 
-  // Showing saved data offline: try again when the browser says the network
-  // is back, when the window gains focus, or (below) when the push socket
-  // says hello, which covers a server that was down while the browser was online.
+  // After a failed pull, try again when the browser says the network is back
+  // or the window gains focus. A start that never finished runs again;
+  // a live page only pulls (reconnect). The push socket's hello does the
+  // same for a server that was down while the browser was online.
   const offlineRef = useRef(offline);
-  // A page that lost the server after a good start (a pull failed) retries the same way.
-  const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
-  const unreachable = offline || !online;
-  offlineRef.current = unreachable;
+  offlineRef.current = offline;
+  const connection = useSyncExternalStore(connectivity.subscribe, connectivity.state);
+  const unreachable = offline || connection !== "online";
   useEffect(() => {
     if (!unreachable) return;
-    window.addEventListener("online", start);
-    window.addEventListener("focus", start);
+    const retry = () => reconnect({ startUnfinished: offlineRef.current, start, reload: () => loader.reload() });
+    window.addEventListener("online", retry);
+    window.addEventListener("focus", retry);
     return () => {
-      window.removeEventListener("online", start);
-      window.removeEventListener("focus", start);
+      window.removeEventListener("online", retry);
+      window.removeEventListener("focus", retry);
     };
-  }, [unreachable, start]);
+  }, [unreachable, start, loader]);
 
   useEffect(() => {
     if (status !== "ready") return;
@@ -202,7 +203,7 @@ function useRoute(): Route {
  */
 function Ready() {
   const { host, store, loader, editing, appearance, droppedEdits, connectivity } = useApp();
-  const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
+  const online = networkUp(useSyncExternalStore(connectivity.subscribe, connectivity.state));
   const { session, transport } = host;
   const route = useRoute();
   const today = useToday(loader);

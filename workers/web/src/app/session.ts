@@ -63,6 +63,13 @@ export interface SessionClient {
   /** Calls `cb` whenever limits() changes. Returns an unsubscribe. */
   onLimits(cb: () => void): () => void;
   /**
+   * For a page that started offline: takes the deadlines the last page saved
+   * (offline.ts) as the session's limits and last activity, so the page
+   * enforces them and keeps them current without a BFF answer. Does nothing
+   * once a real answer set the limits, which replace the seed.
+   */
+  seedLimits(d: Deadlines): void;
+  /**
    * current(), then a refresh when the access token is due. true when the
    * session is usable. Throws when the BFF can't be reached.
    */
@@ -86,8 +93,12 @@ export interface SessionClient {
   refreshOnce(opts?: { force?: boolean }): Promise<boolean>;
   /** POST /auth/logout, then the signed-out flow with reason "signed_out". Throws, still signed in, when the server refuses. */
   logout(): Promise<void>;
-  /** Runs the signed-out flow with `reason`; later calls do nothing, so the first reason wins. */
-  markSignedOut(reason?: SignOutReason): void;
+  /**
+   * Runs the signed-out flow with `reason`; later calls do nothing, so the
+   * first reason wins. The other tabs are told unless `broadcast` is false:
+   * an end guessed from this device's clock isn't theirs to share.
+   */
+  markSignedOut(reason?: SignOutReason, opts?: { broadcast?: boolean }): void;
   readonly signedOut: boolean;
   /** null while signed in. */
   readonly signOutReason: SignOutReason | null;
@@ -225,6 +236,14 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
       return () => limitListeners.delete(cb);
     },
 
+    seedLimits(d) {
+      if (limits !== null || signOutReason !== null) return;
+      // No refresh is due: refreshAt is never, since refreshing needs the BFF.
+      limits = { endsAt: d.endsAt, refreshAt: Infinity, idleMs: d.idleMs };
+      lastActivity = Math.min(Date.now(), d.idleEnd - d.idleMs);
+      for (const cb of [...limitListeners]) cb();
+    },
+
     async ensureFresh() {
       const info = await current();
       if (!info.signed_in) return false;
@@ -258,7 +277,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
       endSession(true, "signed_out");
     },
 
-    markSignedOut: (reason = "expired") => endSession(true, reason),
+    markSignedOut: (reason = "expired", opts) => endSession(opts?.broadcast !== false, reason),
 
     get signedOut() {
       return signOutReason !== null;
@@ -341,13 +360,18 @@ export function watchSession(
   let lastRefreshTry = -Infinity;
 
   let lastSave = -Infinity;
+  let lastSavedEnd = Infinity;
   const saveDeadlines = (throttled: boolean) => {
     const limits = session.limits();
     if (!env.saveDeadlines || !limits || stopped || session.signedOut) return;
     const now = Date.now();
-    if (throttled && now - lastSave < ACTIVITY_INTERVAL_MS) return;
+    // An earlier absolute end is saved at once (more than the BFF-clock
+    // rounding): waiting could lose it to an offline start.
+    const earlier = limits.endsAt < lastSavedEnd - 1000;
+    if (throttled && !earlier && now - lastSave < ACTIVITY_INTERVAL_MS) return;
     lastSave = now;
-    env.saveDeadlines({ endsAt: limits.endsAt, idleEnd: session.lastActivity + limits.idleMs });
+    lastSavedEnd = limits.endsAt;
+    env.saveDeadlines({ endsAt: limits.endsAt, idleEnd: session.lastActivity + limits.idleMs, idleMs: limits.idleMs });
   };
 
   // Trailing edge: activity inside the minute after a report waits for its

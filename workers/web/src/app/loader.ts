@@ -6,9 +6,26 @@ import { type FetchPage, pullAll } from "../sync/pull.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import type { MirrorStore } from "../sync/store.ts";
+import type { PullResult } from "./offline.ts";
 import { isServerId } from "./server-id.ts";
 import { throttle } from "./throttle.ts";
 import { type ApiFetch, type Session, SignedOutError } from "./host.ts";
+
+/** The server answered with an error status. A request that got no answer at all is a different failure (fetch rejects). */
+export class HttpAnswerError extends Error {
+  constructor(
+    what: string,
+    readonly status: number,
+  ) {
+    super(`${what} answered ${status}`);
+  }
+}
+
+/** Whether `e` means the request never got an answer (a failed or timed-out fetch), rather than an answer that was wrong. */
+function neverAnswered(e: unknown): boolean {
+  if (e instanceof HttpAnswerError) return false;
+  return e instanceof TypeError || (e instanceof Error && (e.name === "AbortError" || e.name === "TimeoutError"));
+}
 
 /** Active scope: open tasks and recent completions. 1000 is the feed's largest page. */
 const CHANGES = "sync/changes?scope=active&limit=1000";
@@ -116,7 +133,7 @@ export function changesFetchPage(api: ApiFetch, session: Pick<Session, "signedOu
     if (res.status === 410 && (body?.error === "cursor_reset" || body?.error === "cursor_expired")) {
       return { ok: false, status: 410, error: body.error };
     }
-    throw new Error(`the change feed answered ${res.status}`);
+    throw new HttpAnswerError("the change feed", res.status);
   };
 }
 
@@ -157,8 +174,9 @@ export function parseSavedInfo(text: string | null): ServerInfo | null {
 /**
  * `saved` is what storage held at start: a complete sync's rows are applied
  * to `store` here, and its info stands in for /sync/info until a load.
- * `report` hears whether each read of the server worked: true after a pull,
- * false after a failed /sync/info or pull, nothing for one the sign-out ended.
+ * `report` hears what each read of the server did: "ok" after a pull,
+ * "network" or "server" after a failed /sync/info or pull (neverAnswered),
+ * nothing for one the sign-out ended.
  */
 export function createLoader(
   api: ApiFetch,
@@ -166,7 +184,7 @@ export function createLoader(
   session: Pick<Session, "signedOut">,
   storage: SyncStorage,
   saved?: SavedSync,
-  report?: (ok: boolean) => void,
+  report?: (result: PullResult) => void,
 ): Loader {
   const fetchPage = changesFetchPage(api, session);
   let info: ServerInfo | null = parseSavedInfo(saved?.info ?? null);
@@ -191,7 +209,7 @@ export function createLoader(
 
   async function readInfo(): Promise<ServerInfo> {
     const res = await api("sync/info");
-    if (!res.ok) throw new Error(`/sync/info answered ${res.status}`);
+    if (!res.ok) throw new HttpAnswerError("/sync/info", res.status);
     const body = (await res.json()) as { server_id?: unknown; timezone?: unknown; capabilities?: unknown };
     const serverId = serverIdOf(body);
     if (serverId === null) throw new Error("/sync/info has no valid server_id");
@@ -213,12 +231,12 @@ export function createLoader(
   const pull = (from: string | null) =>
     pullAll(fetchPage, store, storage, from).then(
       (r) => {
-        report?.(true);
+        report?.("ok");
         return r;
       },
       (e: unknown) => {
         if (session.signedOut) throw new SignedOutError();
-        if (!(e instanceof SignedOutError)) report?.(false);
+        if (!(e instanceof SignedOutError)) report?.(neverAnswered(e) ? "network" : "server");
         throw e;
       },
     );
@@ -240,7 +258,7 @@ export function createLoader(
     load() {
       const run = (async () => {
         info = await readInfo().catch((e: unknown) => {
-          if (!session.signedOut && !(e instanceof SignedOutError)) report?.(false);
+          if (!session.signedOut && !(e instanceof SignedOutError)) report?.(neverAnswered(e) ? "network" : "server");
           throw e;
         });
         // Kept for an offline start's zone and capabilities; a failure only costs that.

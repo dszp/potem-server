@@ -15,6 +15,7 @@ import {
   createStorageGate,
   leaveOldServer,
   readSavedStart,
+  reconnect,
   takeDroppedEditsText,
 } from "./start.ts";
 
@@ -400,7 +401,7 @@ describe("an offline start and its saved deadlines", () => {
   }
 
   it("an offline start inside its deadlines hydrates", async () => {
-    const o = await opened({ offline: true, deadlines: { endsAt: NOW + 1000, idleEnd: NOW + 1000 } });
+    const o = await opened({ offline: true, deadlines: { endsAt: NOW + 1000, idleEnd: NOW + 1000, idleMs: 1000 } });
     const r = await readSavedStart(o, NOW);
     expect(r.lapsed).toBe(false);
     expect(r.saved?.rows).toHaveLength(1);
@@ -415,13 +416,13 @@ describe("an offline start and its saved deadlines", () => {
   });
 
   it("an online start ignores the deadlines: the BFF has just answered", async () => {
-    const r = await readSavedStart(await opened({ offline: false, deadlines: { endsAt: NOW - 1, idleEnd: NOW - 1 } }), NOW);
+    const r = await readSavedStart(await opened({ offline: false, deadlines: { endsAt: NOW - 1, idleEnd: NOW - 1, idleMs: 1000 } }), NOW);
     expect(r.lapsed).toBe(false);
     expect(r.saved?.rows).toHaveLength(1);
   });
 
   it("an offline start past its deadline shows the lapsed screen and no rows", async () => {
-    const o = await opened({ offline: true, deadlines: { endsAt: NOW + 1000, idleEnd: NOW } });
+    const o = await opened({ offline: true, deadlines: { endsAt: NOW + 1000, idleEnd: NOW, idleMs: 1000 } });
     const r = await readSavedStart(o, NOW);
     expect(r.lapsed).toBe(true);
 
@@ -448,5 +449,54 @@ describe("an offline start and its saved deadlines", () => {
     expect(editing.lapsedEdits()).toBe(1);
     expect(r.saved).toBeUndefined();
     expect(r.outbox).toHaveLength(1); // kept for the next sign-in
+  });
+});
+
+describe("reconnect", () => {
+  const list = (id: string): FeedChange => ({ kind: "list", id, seq: 1, deleted: false, data: { name: id } as never });
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+  it("a ready page that isn't hydrated stays ready when a pull fails and the window regains focus", async () => {
+    let failing = false;
+    const api: ApiFetch = async (path) => {
+      if (failing) return json({}, 503);
+      if (path === "sync/info") return json({ server_id: "s", timezone: "UTC", capabilities: {} });
+      return json({ cursor: "1", has_more: false, changes: [list("a")], backfill: { remaining: 0 } });
+    };
+    const store = new MirrorStore();
+    const loader = createLoader(api, store, { signedOut: false }, memoryStorage()); // a first session: nothing saved
+    expect(loader.hydrated()).toBe(false);
+    const states: StartState[] = [];
+    const start = createStart({ session: { signedOut: false, ensureFresh: async () => true }, loader, gate: { check: async () => "ok" } }, (s) => states.push(s));
+    await start.run();
+    expect(states.at(-1)).toEqual({ status: "ready", offline: false });
+    const shown = states.length;
+
+    failing = true;
+    await expect(loader.reload()).rejects.toThrow();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const run = vi.fn(() => void start.run());
+    reconnect({ startUnfinished: false, start: run, reload: () => loader.reload() }); // focus
+    await settle();
+    expect(run).not.toHaveBeenCalled();
+    expect(states).toHaveLength(shown); // no "loading", no error page
+    expect(store.lists().map((l) => l.id)).toEqual(["a"]);
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it("a start that never finished runs again", () => {
+    const start = vi.fn();
+    const reload = vi.fn(async () => {});
+    reconnect({ startUnfinished: true, start, reload });
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("pulls when the start finished", () => {
+    const start = vi.fn();
+    const reload = vi.fn(async () => {});
+    reconnect({ startUnfinished: false, start, reload });
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(start).not.toHaveBeenCalled();
   });
 });

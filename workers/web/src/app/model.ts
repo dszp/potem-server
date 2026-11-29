@@ -12,6 +12,7 @@ import { compareSidebarOrder as sidebarOrder, orderedSteps } from "../sync/order
 import { bodyText } from "../sync/plain-text.ts";
 import { listTasks, smartListTasks } from "../sync/smart-lists.ts";
 import type { MirrorList, MirrorStore, MirrorTask } from "../sync/store.ts";
+import type { ConnectivityState } from "./offline.ts";
 import { ID } from "./route.ts";
 
 // ---------------------------------------------------------------- dates
@@ -317,12 +318,13 @@ export function noticeText(op: Op, error: string, fields: readonly string[] = []
 }
 
 /**
- * The line beside the notices: Saving… while edits are unsent and the
- * connection is up (null when none are), and, offline, that edits are saved
- * and will go when it returns, whether or not any are waiting.
+ * The line beside the notices: Saving… while edits are unsent and the server
+ * is reachable (null when none are), and otherwise that edits are saved and
+ * will go when the connection or the server returns, whether or not any wait.
  */
-export function editStatusText(unsent: boolean, online: boolean): string | null {
-  if (!online) return "Offline. Edits are saved and will be sent when you reconnect.";
+export function editStatusText(unsent: boolean, state: ConnectivityState): string | null {
+  if (state === "offline") return "Offline. Edits are saved and will be sent when you reconnect.";
+  if (state === "server") return "The server isn't answering. Edits are saved and will be sent when it does.";
   return unsent ? "Saving…" : null;
 }
 
