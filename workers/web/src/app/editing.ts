@@ -7,11 +7,12 @@ import type { Mutation, Op, SendResult } from "../sync/mutation.ts";
 import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError, sendUpload } from "./api.ts";
+import { type BffFetch, sendUpload } from "./api.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
 import { type Loader, canArrangeLists, myDayDueToday } from "./loader.ts";
 import type { SessionClient } from "./session.ts";
 import { type Uploader, type UploaderDeps, createUploader } from "./uploads.ts";
+import { type Prefs, SignedOutError } from "./host.ts";
 
 /** localStorage key for this browser's client_id (SYNC-API §5.1). Not sensitive. */
 export const CLIENT_ID_KEY = "potem.client_id";
@@ -79,15 +80,13 @@ export interface Editing {
   discarded(): number | null;
 }
 
-type KeyValueStorage = Pick<Storage, "getItem" | "setItem">;
-
 export interface EditingDeps {
   bff: BffFetch;
   store: MirrorStore;
   loader: Pick<Loader, "pullAfter" | "today" | "info" | "onPulled">;
   session: Pick<SessionClient, "onSignedOut">;
   /** localStorage, or null when the browser has none. */
-  prefs: KeyValueStorage | null;
+  prefs: Prefs | null;
   /** Where the outbox writes each mutation's state. */
   syncStorage: SyncStorage;
   random?: () => string;
@@ -99,7 +98,7 @@ export interface EditingDeps {
 
 // The stored id, or a new one saved for next time. Storage can throw (blocked
 // site data, a full quota); the page then uses an id of its own.
-function clientId(storage: KeyValueStorage | null, random: () => string): string {
+function clientId(storage: Prefs | null, random: () => string): string {
   try {
     const kept = storage?.getItem(CLIENT_ID_KEY);
     if (kept && kept.startsWith("web-")) return kept;

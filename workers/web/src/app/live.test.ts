@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SocketLike } from "../sync/push.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { watchLive } from "./live.ts";
-import { SignedOutError } from "./api.ts";
 import { type SessionClient, createSessionClient } from "./session.ts";
+import { SignedOutError } from "./host.ts";
 
 /**
  * A socket the test drives: it records listeners and the code it was closed

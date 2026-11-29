@@ -3,8 +3,9 @@ import type { FeedChange, FeedList, FeedTask } from "../sync/feed.ts";
 import type { Mutation, SendResult } from "../sync/mutation.ts";
 import { type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError } from "./api.ts";
+import type { BffFetch } from "./api.ts";
 import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, watchOnline } from "./editing.ts";
+import { SignedOutError } from "./host.ts";
 
 function taskData(over: Partial<FeedTask> = {}): FeedTask {
   return {
@@ -41,6 +42,7 @@ function memoryStorage(initial: Record<string, string> = {}) {
     data,
     getItem: vi.fn((k: string) => data.get(k) ?? null),
     setItem: vi.fn((k: string, v: string) => void data.set(k, v)),
+    removeItem: vi.fn((k: string) => void data.delete(k)),
   };
 }
 
@@ -67,7 +69,7 @@ interface Posted {
 function setup(
   opts: {
     answer?: (body: Posted["body"]) => Response | Promise<Response>;
-    storage?: ReturnType<typeof memoryStorage> | null;
+    prefs?: ReturnType<typeof memoryStorage> | null;
     syncStorage?: SyncStorage;
     pull?: (store: MirrorStore) => void;
     upload?: (taskId: string) => Promise<Response>;
@@ -99,7 +101,7 @@ function setup(
     for (const fn of [...pulledHooks]) fn();
   };
   const session = fakeSession();
-  const storage = opts.storage === undefined ? memoryStorage() : opts.storage;
+  const storage = opts.prefs === undefined ? memoryStorage() : opts.prefs;
   let n = 0;
   const editing = createEditing({
     bff,
@@ -166,7 +168,7 @@ describe("createEditing: sync storage", () => {
 describe("createEditing: client_id", () => {
   it("is made once as web-<uuid>, kept in potem.client_id, and reused", async () => {
     const storage = memoryStorage();
-    const first = setup({ storage });
+    const first = setup({ prefs: storage });
     first.editing.edits.rename("t1", "A");
     await first.editing.outbox.flush();
     const id = first.posted[0]!.body.client_id;
@@ -174,7 +176,7 @@ describe("createEditing: client_id", () => {
     expect(storage.data.get(CLIENT_ID_KEY)).toBe(id);
     expect(storage.setItem).toHaveBeenCalledTimes(1);
 
-    const second = setup({ storage });
+    const second = setup({ prefs: storage });
     second.editing.edits.rename("t1", "B");
     await second.editing.outbox.flush();
     expect(second.posted[0]!.body.client_id).toBe(id);
@@ -183,7 +185,7 @@ describe("createEditing: client_id", () => {
 
   it("replaces a stored value that isn't a web- id", async () => {
     const storage = memoryStorage({ [CLIENT_ID_KEY]: "mac-123" });
-    const { editing, posted } = setup({ storage });
+    const { editing, posted } = setup({ prefs: storage });
     editing.edits.rename("t1", "A");
     await editing.outbox.flush();
     expect(posted[0]!.body.client_id).toMatch(/^web-/);
@@ -199,9 +201,10 @@ describe("createEditing: client_id", () => {
       setItem: vi.fn(() => {
         throw new Error("QuotaExceededError");
       }),
+      removeItem: vi.fn(),
     };
     for (const storage of [broken, null]) {
-      const { editing, posted } = setup({ storage });
+      const { editing, posted } = setup({ prefs: storage });
       editing.edits.rename("t1", "A");
       editing.edits.rename("t1", "B");
       await editing.outbox.flush();

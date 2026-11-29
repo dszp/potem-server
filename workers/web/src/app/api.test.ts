@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
-import { SignedOutError, UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
+import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
 import { createSessionClient } from "./session.ts";
+import { SignedOutError } from "./host.ts";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });

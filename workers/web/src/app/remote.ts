@@ -3,7 +3,8 @@
 // aborts the one before it, and an abandoned request answers null, so a slow
 // stale response can never replace a newer one.
 
-import { type BffFetch, SignedOutError } from "./api.ts";
+import type { BffFetch } from "./api.ts";
+import { SignedOutError } from "./host.ts";
 
 export type Remote<T> = { ok: true; data: T } | { ok: false; status: number | null };
 

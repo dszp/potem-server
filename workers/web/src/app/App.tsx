@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError } from "./api.ts";
+import type { BffFetch } from "./api.ts";
 import { type Loader, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
 import { type TaskView, unsavedEditsText } from "./model.ts";
@@ -24,6 +24,7 @@ import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx"
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
+import { SignedOutError } from "./host.ts";
 
 export interface AppDeps {
   store: MirrorStore;

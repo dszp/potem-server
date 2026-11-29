@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError, createBffFetch } from "./api.ts";
+import { type BffFetch, createBffFetch } from "./api.ts";
 import { createSessionClient } from "./session.ts";
 import { canUploadAttachments, changesFetchPage, createLoader, myDayDueToday, myDayOn, todayIn, watchFocus, watchVisiblePoll } from "./loader.ts";
+import { SignedOutError } from "./host.ts";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });

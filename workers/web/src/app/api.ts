@@ -9,6 +9,7 @@
 // session_refresh_needed, or signed_out at any point, ends the session. It
 // never loops beyond that.
 
+import { SignedOutError } from "./host.ts";
 import type { SessionClient } from "./session.ts";
 
 /**
@@ -31,14 +32,6 @@ function requestInit(init: Parameters<BffFetch>[1]): RequestInit | undefined {
     if (init.body !== undefined) out.body = init.body;
   }
   return Object.keys(out).length > 0 ? out : undefined;
-}
-
-/** The session ended; the signed-out flow has already run. */
-export class SignedOutError extends Error {
-  constructor() {
-    super("signed out");
-    this.name = "SignedOutError";
-  }
 }
 
 async function errorOf(res: Response): Promise<string | null> {

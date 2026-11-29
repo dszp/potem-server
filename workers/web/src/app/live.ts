@@ -4,9 +4,9 @@
 // (which has no socket), or when the relay or the server is down.
 
 import { type Cancel, type PushState, type SocketLike, createPush } from "../sync/push.ts";
-import { SignedOutError } from "./api.ts";
 import { type Loader, watchVisiblePoll } from "./loader.ts";
 import type { SessionClient } from "./session.ts";
+import { SignedOutError } from "./host.ts";
 
 /** A page hidden this long closes its socket; showing it again reconnects. */
 const HIDDEN_CLOSE_MS = 5 * 60_000;

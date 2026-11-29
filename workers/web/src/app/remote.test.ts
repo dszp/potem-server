@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { SignedOutError } from "./api.ts";
 import { createLatest, loadRemote } from "./remote.ts";
 import { debounce } from "./throttle.ts";
+import { SignedOutError } from "./host.ts";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const parseNumber = (v: unknown) => (typeof v === "number" ? v : null);

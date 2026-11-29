@@ -6,9 +6,10 @@ import { type FetchPage, pullAll } from "../sync/pull.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import type { FeedPage } from "../sync/feed.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError } from "./api.ts";
+import type { BffFetch } from "./api.ts";
 import type { SessionClient } from "./session.ts";
 import { throttle } from "./throttle.ts";
+import { SignedOutError } from "./host.ts";
 
 /** Active scope: open tasks and recent completions. 1000 is the feed's largest page. */
 const CHANGES = "sync/changes?scope=active&limit=1000";
