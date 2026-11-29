@@ -10,7 +10,7 @@ import {
 import type { MirrorStore } from "../sync/store.ts";
 import { type Loader, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
-import { type TaskView, lapsedEditsText, unsavedEditsText } from "./model.ts";
+import { type TaskView, droppedUploadsText, lapsedEditsText, unsavedEditsText } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { type Editing, flushWithin } from "./editing.ts";
 import { useToday } from "./use-today.ts";
@@ -137,12 +137,14 @@ function SignedOut() {
   const returnTo = window.location.pathname + window.location.search;
   // An explicit sign-out drops edits the server hadn't received; an expired
   // session keeps them for the next sign-in (editing.ts).
-  const count = editing.discarded();
-  const unsaved = editing.lapsed() ? lapsedEditsText(count ?? 0) : unsavedEditsText(count);
+  const lines =
+    host.session.signOutReason === "expired"
+      ? [lapsedEditsText(editing.lapsedEdits()), droppedUploadsText(editing.droppedUploads())]
+      : [unsavedEditsText(editing.discarded())];
   return (
     <main className="status-page">
       <h1>Potem</h1>
-      {unsaved && <p>{unsaved}</p>}
+      {lines.map((line) => line && <p key={line}>{line}</p>)}
       <button type="button" className="text-button link" onClick={() => host.session.signIn(returnTo)}>
         Sign in
       </button>

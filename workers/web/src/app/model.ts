@@ -350,6 +350,12 @@ export function unsavedEditsText(count: number | null): string | null {
   return count === 1 ? "1 change wasn't saved." : `${count} changes weren't saved.`;
 }
 
+/** The signed-out screen's line for uploads an expired session lost (they aren't stored); null when none. */
+export function droppedUploadsText(count: number): string | null {
+  if (count <= 0) return null;
+  return count === 1 ? "1 file wasn't uploaded." : `${count} files weren't uploaded.`;
+}
+
 /** The signed-out screen's line for an expired session whose unsent edits are kept. */
 export function lapsedEditsText(count: number): string | null {
   if (count <= 0) return null;

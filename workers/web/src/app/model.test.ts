@@ -32,6 +32,7 @@ import {
   searchText,
   sidebarTree,
   taskRows,
+  droppedUploadsText,
   lapsedEditsText,
   unsavedEditsText,
 } from "./model.ts";
@@ -715,6 +716,17 @@ describe("moveTargets", () => {
   it("leaves out a group whose only list is the task's own", () => {
     const only = storeOf(group("G", { name: "G", sort_key: null }), list("A", { name: "A", group_id: "G" }), list("B", { name: "B" }));
     expect(moveTargets(sidebarTree(only), "A")).toEqual([{ kind: "list", id: "B", label: "B" }]);
+  });
+});
+
+describe("droppedUploadsText", () => {
+  it("counts the uploads that were lost, singular for one", () => {
+    expect(droppedUploadsText(1)).toBe("1 file wasn't uploaded.");
+    expect(droppedUploadsText(2)).toBe("2 files weren't uploaded.");
+  });
+
+  it("is null when none were", () => {
+    expect(droppedUploadsText(0)).toBeNull();
   });
 });
 

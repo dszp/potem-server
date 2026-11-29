@@ -121,6 +121,9 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
   const inflight = new Map<boolean, Promise<boolean>>();
   const limitListeners = new Set<() => void>();
   let signOutReason: SignOutReason | null = null;
+  // A logout is in flight: any end of the session meanwhile is the person's
+  // own sign-out, whichever request noticed it first.
+  let loggingOut = false;
   let limits: SessionLimits | null = null;
   let lastActivity = Date.now();
   let lastBroadcast = 0;
@@ -130,6 +133,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
 
   function endSession(broadcast: boolean, reason: SignOutReason): void {
     if (signOutReason !== null) return;
+    if (loggingOut) reason = "signed_out";
     signOutReason = reason;
     store.clear();
     store.seal();
@@ -230,8 +234,14 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     },
 
     async logout() {
-      const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER });
-      if (!res.ok) throw new Error(`sign-out failed: ${res.status}`);
+      loggingOut = true;
+      try {
+        const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER });
+        if (!res.ok) throw new Error(`sign-out failed: ${res.status}`);
+      } catch (e) {
+        loggingOut = false;
+        throw e;
+      }
       endSession(true, "signed_out");
     },
 

@@ -312,6 +312,36 @@ describe("createSessionClient", () => {
     expect(client.signOutReason).toBe("signed_out");
   });
 
+  it("a signed_out answer that lands while a logout is pending still ends it as signed_out", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const { fn } = stubFetch(async (c) => {
+      if (c.url === "/auth/logout") {
+        await gate;
+        return new Response(null, { status: 204 });
+      }
+      return json({ signed_in: false });
+    });
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    const loggingOut = client.logout();
+    await client.current(); // the BFF already answers signed out
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveBeenCalledWith("signed_out");
+    release();
+    await loggingOut;
+    expect(client.signOutReason).toBe("signed_out");
+  });
+
+  it("a logout the server refuses doesn't leave later expiries counted as signed_out", async () => {
+    const { fn } = stubFetch((c) => (c.url === "/auth/logout" ? new Response(null, { status: 500 }) : json({ signed_in: false })));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await expect(client.logout()).rejects.toThrow();
+    await client.current();
+    expect(client.signOutReason).toBe("expired");
+  });
+
   it("a signed_out answer from the BFF ends it as expired", async () => {
     const { fn } = stubFetch(() => json({ error: "signed_out" }, 401));
     const client = createSessionClient(fn, { store, locks: null, channel: null });

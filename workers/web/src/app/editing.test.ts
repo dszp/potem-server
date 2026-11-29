@@ -480,14 +480,41 @@ describe("createEditing: an expired session", () => {
     expect(editing.lapsed()).toBe(false);
   });
 
-  it("counts unsent uploads with the edits and drops them", () => {
+  it("drops unsent uploads and counts them apart from the kept edits", () => {
     const { editing, session } = setup();
     editing.edits.rename("t1", "A");
     editing.uploads.add("t1", new File(["made-up"], "a.txt"));
+    editing.uploads.add("t1", new File(["made-up"], "b.txt"));
     session.end("expired");
-    expect(editing.discarded()).toBe(2);
     expect(editing.uploads.pending()).toEqual([]);
+    expect(editing.lapsedEdits()).toBe(1);
+    expect(editing.droppedUploads()).toBe(2);
+    expect(editing.discarded()).toBe(3);
     expect(editing.lapsed()).toBe(true);
+  });
+
+  it("is not lapsed when only uploads were unsent: nothing will be sent", () => {
+    const { editing, session } = setup();
+    editing.uploads.add("t1", new File(["made-up"], "a.txt"));
+    session.end("expired");
+    expect(editing.lapsedEdits()).toBe(0);
+    expect(editing.droppedUploads()).toBe(1);
+    expect(editing.lapsed()).toBe(false);
+  });
+
+  it("still warns about a failed write after expiry: nothing was erased, so no refusal is expected", async () => {
+    const boom = new Error("disk full");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const inner = memorySyncStorage();
+      const { editing, session } = setup({ syncStorage: { ...inner, commit: (c) => (c.putMutations ? Promise.reject(boom) : inner.commit(c)) } });
+      editing.edits.rename("t1", "A");
+      session.end("expired");
+      await tick();
+      expect(warn).toHaveBeenCalledWith("outbox storage write failed", boom);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("is not lapsed when nothing was unsent", () => {

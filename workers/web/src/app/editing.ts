@@ -111,6 +111,10 @@ export interface Editing {
   discarded(): number | null;
   /** true when the session expired with unsent edits: they stay stored and send after the next sign-in. */
   lapsed(): boolean;
+  /** How many unsent edits the expired session kept in storage; 0 otherwise. */
+  lapsedEdits(): number;
+  /** How many unsent uploads the expired session lost (uploads aren't stored); 0 otherwise. */
+  droppedUploads(): number;
 }
 
 export interface EditingDeps {
@@ -226,7 +230,12 @@ export function createEditing(deps: EditingDeps): Editing {
   const schedule = deps.schedule ?? platformSchedule;
   // How many edits and uploads the end of the session left unsent; null while signed in.
   let discarded: number | null = null;
-  let lapsed = false;
+  let lapsedEdits = 0;
+  let droppedUploads = 0;
+  // Set only by an explicit sign-out, which erases the storage: from then on
+  // it refuses every write. After an expiry nothing is erased, so a failed
+  // put is a real failure (an unsent edit's only copy).
+  let erased = false;
   const outbox = createOutbox({
     send: (batch) => sendMutations(api, id, batch),
     // Not reload(): a pull already in flight may predate the server's write.
@@ -242,7 +251,7 @@ export function createEditing(deps: EditingDeps): Editing {
     // After sign-out the storage is erased and refuses every write (the drops
     // discard() queues, a put still in flight); that refusal is expected.
     onStorageError: (e) => {
-      if (discarded === null) console.warn("outbox storage write failed", e);
+      if (!erased) console.warn("outbox storage write failed", e);
     },
   });
 
@@ -305,11 +314,15 @@ export function createEditing(deps: EditingDeps): Editing {
   session.onSignedOut((reason) => {
     if (reason === "signed_out") {
       discarded = outbox.discard() + uploads.drop();
+      erased = true;
       deps.syncStorage.erase().catch((e: unknown) => console.warn("sync storage erase failed", e));
       return;
     }
-    discarded = outbox.halt() + uploads.drop();
-    lapsed = discarded > 0;
+    lapsedEdits = outbox.halt();
+    droppedUploads = uploads.drop();
+    discarded = lapsedEdits + droppedUploads;
+    // Safe against a put still in flight landing after it: reset deletes only
+    // rows, never mutations (storage.ts Commit), so the stored edits survive.
     deps.syncStorage.commit({ reset: true, rows: [] }).catch((e: unknown) => console.warn("sync storage reset failed", e));
   });
   // After sign-out an edit has nowhere to go (the store is sealed and the
@@ -341,6 +354,8 @@ export function createEditing(deps: EditingDeps): Editing {
     notices,
     refreshContext,
     discarded: () => discarded,
-    lapsed: () => lapsed,
+    lapsed: () => lapsedEdits > 0,
+    lapsedEdits: () => lapsedEdits,
+    droppedUploads: () => droppedUploads,
   };
 }
