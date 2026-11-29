@@ -4,7 +4,7 @@ import type { Mutation, SendResult } from "../sync/mutation.ts";
 import { type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, watchOnline } from "./editing.ts";
-import { type ApiFetch, SignedOutError } from "./host.ts";
+import { type ApiFetch, type SignOutReason, SignedOutError } from "./host.ts";
 
 function taskData(over: Partial<FeedTask> = {}): FeedTask {
   return {
@@ -45,16 +45,16 @@ function memoryStorage(initial: Record<string, string> = {}) {
   };
 }
 
-/** A session stand-in: markSignedOut runs the listeners, as endSession does. */
+/** A session stand-in: end(reason) runs the listeners, as endSession does. */
 function fakeSession() {
-  const listeners: Array<() => void> = [];
+  const listeners: Array<(reason: SignOutReason) => void> = [];
   return {
-    onSignedOut(cb: () => void) {
+    onSignedOut(cb: (reason: SignOutReason) => void) {
       listeners.push(cb);
       return () => void listeners.splice(listeners.indexOf(cb), 1);
     },
-    end() {
-      for (const cb of [...listeners]) cb();
+    end(reason: SignOutReason) {
+      for (const cb of [...listeners]) cb(reason);
     },
   };
 }
@@ -350,7 +350,7 @@ describe("createEditing: sign-out", () => {
     expect(editing.discarded()).toBeNull();
     editing.edits.rename("t1", "A");
     editing.edits.setImportant("t1", true);
-    session.end();
+    session.end("signed_out");
     expect(editing.outbox.pending()).toEqual([]);
     expect(editing.discarded()).toBe(2);
   });
@@ -360,13 +360,13 @@ describe("createEditing: sign-out", () => {
     editing.edits.rename("t1", "A");
     let seen: number | null = null;
     session.onSignedOut(() => (seen = editing.discarded()));
-    session.end();
+    session.end("signed_out");
     expect(seen).toBe(1);
   });
 
   it("ignores edits made after sign-out: nothing is queued or sent", async () => {
     const { editing, session, posted } = setup();
-    session.end();
+    session.end("signed_out");
     editing.edits.rename("t1", "A");
     editing.edits.setMyDay("t1", true);
     expect(editing.outbox.pending()).toEqual([]);
@@ -389,7 +389,7 @@ describe("createEditing: sign-out", () => {
     editing.edits.rename("t1", "A");
     editing.uploads.add("t1", new File(["made-up"], "a.txt"));
     editing.uploads.add("t1", new File(["made-up"], "b.txt"));
-    session.end();
+    session.end("signed_out");
     expect(editing.uploads.pending()).toEqual([]);
     expect(editing.discarded()).toBe(3);
     expect(editing.uploads.add("t1", new File(["x"], "c.txt"))).toEqual({ refused: "stopped" });
@@ -404,7 +404,7 @@ describe("createEditing: sign-out", () => {
     editing.edits.rename("t1", "A");
     await new Promise<void>((r) => setTimeout(r, 0));
     expect((await kept.load()).outbox).toHaveLength(1);
-    session.end();
+    session.end("signed_out");
     expect(countAtErase).toEqual([1]);
     await new Promise<void>((r) => setTimeout(r, 0));
     expect((await kept.load()).outbox).toEqual([]);
@@ -415,7 +415,7 @@ describe("createEditing: sign-out", () => {
     try {
       const { editing, session } = setup();
       editing.edits.rename("t1", "A");
-      session.end(); // discard() queues a drop that lands after the erase
+      session.end("signed_out"); // discard() queues a drop that lands after the erase
       await new Promise<void>((r) => setTimeout(r, 0));
       expect(warn).not.toHaveBeenCalled();
     } finally {
@@ -429,7 +429,7 @@ describe("createEditing: sign-out", () => {
     try {
       const { editing, session } = setup({ syncStorage: { ...memorySyncStorage(), erase: () => Promise.reject(boom) } });
       editing.edits.rename("t1", "A");
-      session.end();
+      session.end("signed_out");
       expect(editing.discarded()).toBe(1);
       await new Promise<void>((r) => setTimeout(r, 0));
       expect(warn).toHaveBeenCalledWith("sync storage erase failed", boom);
@@ -440,8 +440,90 @@ describe("createEditing: sign-out", () => {
 
   it("counts zero when nothing was pending", () => {
     const { editing, session } = setup();
-    session.end();
+    session.end("signed_out");
     expect(editing.discarded()).toBe(0);
+  });
+});
+
+describe("createEditing: an expired session", () => {
+  const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
+  it("an expired session keeps the stored outbox and erases only the rows", async () => {
+    const kept = memorySyncStorage();
+    const { editing, session } = setup({ syncStorage: kept });
+    await kept.commit({ rows: [list("L9")], cursor: "c1", complete: true });
+    editing.edits.rename("t1", "A");
+    await tick();
+    expect((await kept.load()).rows).toHaveLength(1);
+    session.end("expired");
+    await tick();
+    const after = await kept.load();
+    expect(after.rows).toEqual([]);
+    expect(after.outbox.map((m) => m.state)).toEqual(["unsent"]);
+    expect(editing.outbox.pending()).toEqual([]);
+    expect(editing.discarded()).toBe(1);
+    expect(editing.lapsed()).toBe(true);
+  });
+
+  it("an explicit sign-out discards and erases everything", async () => {
+    const kept = memorySyncStorage();
+    const { editing, session } = setup({ syncStorage: kept });
+    await kept.commit({ rows: [list("L9")] });
+    editing.edits.rename("t1", "A");
+    await tick();
+    session.end("signed_out");
+    await tick();
+    const after = await kept.load();
+    expect(after.rows).toEqual([]);
+    expect(after.outbox).toEqual([]);
+    expect(editing.discarded()).toBe(1);
+    expect(editing.lapsed()).toBe(false);
+  });
+
+  it("counts unsent uploads with the edits and drops them", () => {
+    const { editing, session } = setup();
+    editing.edits.rename("t1", "A");
+    editing.uploads.add("t1", new File(["made-up"], "a.txt"));
+    session.end("expired");
+    expect(editing.discarded()).toBe(2);
+    expect(editing.uploads.pending()).toEqual([]);
+    expect(editing.lapsed()).toBe(true);
+  });
+
+  it("is not lapsed when nothing was unsent", () => {
+    const { editing, session } = setup();
+    expect(editing.lapsed()).toBe(false);
+    session.end("expired");
+    expect(editing.discarded()).toBe(0);
+    expect(editing.lapsed()).toBe(false);
+  });
+
+  it("ignores edits made after expiry and sends nothing", async () => {
+    const { editing, session, posted } = setup();
+    session.end("expired");
+    editing.edits.rename("t1", "A");
+    await editing.outbox.flush();
+    expect(posted).toEqual([]);
+    expect(editing.discarded()).toBe(0);
+  });
+
+  it("warns when resetting the rows fails, and still counts", async () => {
+    const boom = new Error("locked");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const inner = memorySyncStorage();
+      const { editing, session } = setup({
+        syncStorage: { ...inner, commit: (c) => (c.reset ? Promise.reject(boom) : inner.commit(c)) },
+      });
+      editing.edits.rename("t1", "A");
+      await tick();
+      session.end("expired");
+      expect(editing.discarded()).toBe(1);
+      await tick();
+      expect(warn).toHaveBeenCalledWith("sync storage reset failed", boom);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -688,7 +770,7 @@ describe("flushWithin (sign-out)", () => {
     const { editing, session } = setup();
     editing.edits.rename("t1", "A");
     await flushWithin(editing.outbox, 3000, () => () => {});
-    session.end();
+    session.end("signed_out");
     expect(editing.discarded()).toBe(0);
   });
 });

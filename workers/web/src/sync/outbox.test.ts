@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Mutation, MutationResult, SendResult } from "./mutation";
 import { type OutboxDeps, createOutbox } from "./outbox";
 import { type Commit, type SyncStorage, memoryStorage } from "./storage";
@@ -688,6 +688,28 @@ describe("outbox", () => {
     expect(rejected).toEqual([]);
     expect(clock.waiting()).toEqual([]);
     expect(outbox.pending()).toEqual([]);
+  });
+});
+
+describe("outbox halt", () => {
+  it("halt stops the outbox and writes nothing", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    h.outbox.enqueue(edit("t1"));
+    h.outbox.enqueue(edit("t2"));
+    await settle();
+    const commitsBefore = r.commits.length;
+    const notified = vi.fn();
+    h.outbox.subscribe(notified);
+    expect(h.outbox.halt()).toBe(2);
+    expect(h.outbox.pending()).toEqual([]);
+    expect(h.outbox.unsent()).toEqual([]);
+    expect(notified).toHaveBeenCalled();
+    await h.clock.tick(120_000);
+    await h.outbox.flush();
+    expect(h.sent).toEqual([]);
+    expect(r.commits).toHaveLength(commitsBefore);
+    expect((await r.inner.load()).outbox).toHaveLength(2);
   });
 });
 

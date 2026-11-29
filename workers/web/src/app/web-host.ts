@@ -66,6 +66,9 @@ export function createWebHost(env: WebHostEnv): Host {
       get signedOut() {
         return client.signedOut;
       },
+      get signOutReason() {
+        return client.signOutReason;
+      },
       onSignedOut: (cb) => client.onSignedOut(cb),
       ensureFresh: () => client.ensureFresh(),
       watch: () => watchSession(client, { target: win, doc: win.document, win }),

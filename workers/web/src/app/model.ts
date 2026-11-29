@@ -350,6 +350,12 @@ export function unsavedEditsText(count: number | null): string | null {
   return count === 1 ? "1 change wasn't saved." : `${count} changes weren't saved.`;
 }
 
+/** The signed-out screen's line for an expired session whose unsent edits are kept. */
+export function lapsedEditsText(count: number): string | null {
+  if (count <= 0) return null;
+  return count === 1 ? "Sign in to send 1 edit." : `Sign in to send ${count} edits.`;
+}
+
 // ---------------------------------------------------------------- sidebar
 
 /** To Do's theme colour names the app knows (potem-apple ThemeColor). Others show no theme. */

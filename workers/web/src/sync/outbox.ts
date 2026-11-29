@@ -48,6 +48,12 @@ export interface Outbox {
   flush(): Promise<void>;
   /** Drops everything; returns how many edits were unsent. */
   discard(): number;
+  /**
+   * Stops the outbox for good and clears its memory without touching storage,
+   * so the stored edits survive to be restored later; returns how many edits
+   * were unsent. Fires no onRejected.
+   */
+  halt(): number;
   onRejected(fn: (m: Mutation, rejection: Rejection) => void): () => void;
   /** An applied edit some of whose fields the server skipped, because a newer edit had set them (§6). */
   onSuperseded(fn: (m: Mutation, fields: string[]) => void): () => void;
@@ -122,7 +128,7 @@ function utf8Bytes(s: string): number {
 //   A thrown send doesn't pull: the edits stay unsent and the retry's answer
 //   pulls.
 // - A signed-out error (from send or pull) stops the outbox for good. The
-//   unsent edits stay until discard(), so sign-out can say how many were lost.
+//   unsent edits stay until discard() or halt(), so the session's end can say how many were unsent.
 // - onRejected and onSuperseded fire only for mutations not discarded; a
 //   discard during a request silences the answer for what it dropped.
 // - flush() sends now, skipping any window or backoff timer. Called during a
@@ -463,6 +469,19 @@ export function createOutbox(deps: OutboxDeps): Outbox {
       failedAnswers.clear();
       epoch += 1;
       forget([...landed, ...queue].map((m) => m.id));
+      queue = [];
+      landed = [];
+      if (had > 0) changed();
+      return n;
+    },
+    halt() {
+      const n = queue.length;
+      const had = n + landed.length;
+      stop();
+      failures = 0;
+      pullFailures = 0;
+      failedAnswers.clear();
+      epoch += 1;
       queue = [];
       landed = [];
       if (had > 0) changed();

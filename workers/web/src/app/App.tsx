@@ -10,7 +10,7 @@ import {
 import type { MirrorStore } from "../sync/store.ts";
 import { type Loader, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
-import { type TaskView, unsavedEditsText } from "./model.ts";
+import { type TaskView, lapsedEditsText, unsavedEditsText } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { type Editing, flushWithin } from "./editing.ts";
 import { useToday } from "./use-today.ts";
@@ -135,8 +135,10 @@ function LoadFailed({ onRetry, onSignOut }: { onRetry: () => void; onSignOut: ()
 function SignedOut() {
   const { host, editing } = useApp();
   const returnTo = window.location.pathname + window.location.search;
-  // Sign-out drops edits the server hadn't received (editing.ts).
-  const unsaved = unsavedEditsText(editing.discarded());
+  // An explicit sign-out drops edits the server hadn't received; an expired
+  // session keeps them for the next sign-in (editing.ts).
+  const count = editing.discarded();
+  const unsaved = editing.lapsed() ? lapsedEditsText(count ?? 0) : unsavedEditsText(count);
   return (
     <main className="status-page">
       <h1>Potem</h1>

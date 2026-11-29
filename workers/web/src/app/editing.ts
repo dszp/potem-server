@@ -1,8 +1,9 @@
 // Wires the edit path together, once per page: the outbox posts to the sync
 // API's mutations route and the uploader sends through the host's transport,
-// the store shows what is pending, sign-out drops the unsent edits and uploads
-// and erases the sync storage, and refused edits become notices for the UI to
-// show.
+// the store shows what is pending, an explicit sign-out drops the unsent edits
+// and uploads and erases the sync storage, an expired session stops the outbox
+// and resets only the stored rows (the stored edits wait for the next
+// sign-in), and refused edits become notices for the UI to show.
 
 import type { Mutation, Op, SendResult } from "../sync/mutation.ts";
 import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
@@ -106,8 +107,10 @@ export interface Editing {
   notices: Notices;
   /** Gives the store today's date again; the app calls it when its today changes (midnight, a wake). */
   refreshContext(): void;
-  /** How many edits and uploads sign-out dropped unsent; null while signed in. */
+  /** How many edits and uploads the end of the session left unsent; null while signed in. */
   discarded(): number | null;
+  /** true when the session expired with unsent edits: they stay stored and send after the next sign-in. */
+  lapsed(): boolean;
 }
 
 export interface EditingDeps {
@@ -117,7 +120,7 @@ export interface EditingDeps {
   session: Pick<Session, "onSignedOut">;
   /** The host's prefs, or null when it has none. */
   prefs: Prefs | null;
-  /** Where the outbox writes each mutation's state; erased on sign-out. */
+  /** Where the outbox writes each mutation's state; erased on an explicit sign-out, its rows reset when the session expires. */
   syncStorage: SyncStorage;
   random?: () => string;
   now?: () => Date;
@@ -221,8 +224,9 @@ export function createEditing(deps: EditingDeps): Editing {
   const id = clientId(deps.prefs, random);
 
   const schedule = deps.schedule ?? platformSchedule;
-  // How many edits and uploads sign-out dropped; null while signed in.
+  // How many edits and uploads the end of the session left unsent; null while signed in.
   let discarded: number | null = null;
+  let lapsed = false;
   const outbox = createOutbox({
     send: (batch) => sendMutations(api, id, batch),
     // Not reload(): a pull already in flight may predate the server's write.
@@ -292,12 +296,21 @@ export function createEditing(deps: EditingDeps): Editing {
   // signed-out screen reads it. endSession has already cleared and sealed the
   // store, and seal() drops the overlay, so discarding after it shows nothing
   // different on screen. Dropping the uploads also stops an upload whose send
-  // throws SignedOutError from being retried. The sync storage is erased
-  // after the count: the next account must not inherit this one's rows or
-  // outbox.
-  session.onSignedOut(() => {
-    discarded = outbox.discard() + uploads.drop();
-    deps.syncStorage.erase().catch((e: unknown) => console.warn("sync storage erase failed", e));
+  // throws SignedOutError from being retried.
+  // An explicit sign-out discards the edits and erases the sync storage after
+  // the count: the next account must not inherit this one's rows or outbox.
+  // An expired session is the same account's to resume: the outbox stops
+  // without a storage write, so its stored edits wait for the next sign-in,
+  // and only the rows are reset, so a reload before then can't show them.
+  session.onSignedOut((reason) => {
+    if (reason === "signed_out") {
+      discarded = outbox.discard() + uploads.drop();
+      deps.syncStorage.erase().catch((e: unknown) => console.warn("sync storage erase failed", e));
+      return;
+    }
+    discarded = outbox.halt() + uploads.drop();
+    lapsed = discarded > 0;
+    deps.syncStorage.commit({ reset: true, rows: [] }).catch((e: unknown) => console.warn("sync storage reset failed", e));
   });
   // After sign-out an edit has nowhere to go (the store is sealed and the
   // outbox stopped); queuing it would only miscount what was lost.
@@ -328,5 +341,6 @@ export function createEditing(deps: EditingDeps): Editing {
     notices,
     refreshContext,
     discarded: () => discarded,
+    lapsed: () => lapsed,
   };
 }

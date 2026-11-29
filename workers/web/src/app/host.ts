@@ -7,6 +7,14 @@ import type { SocketLike } from "../sync/push.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import type { UploadRequest } from "./uploads.ts";
 
+/**
+ * Why the session ended. "signed_out" is the person's own sign-out (this tab's
+ * button or another tab's): unsent edits are discarded and storage is erased.
+ * "expired" is every other end (the BFF's answer, the page's idle or absolute
+ * deadline): unsent edits stay in storage for the next sign-in.
+ */
+export type SignOutReason = "signed_out" | "expired";
+
 /** The session ended; the signed-out flow has already run. */
 export class SignedOutError extends Error {
   constructor() {
@@ -48,28 +56,31 @@ export interface Transport {
 }
 
 /**
- * Signed out is final for this page. `signedOut` never goes back to false,
- * the MirrorStore stays sealed, the outbox stays stopped and storage.erase()
- * can't be undone, so signIn() must end in a fresh page load (on a desktop, a
- * fresh app state with new instances of all of these).
+ * Signed out is final for this page, whatever the reason. `signedOut` never
+ * goes back to false, the MirrorStore stays sealed, the outbox stays stopped
+ * and, after a "signed_out" end, storage.erase() can't be undone, so signIn()
+ * must end in a fresh page load (on a desktop, a fresh app state with new
+ * instances of all of these).
  */
 export interface Session {
   readonly signedOut: boolean;
+  /** null while signed in; the reason the session ended, fixed once set (the first one wins). */
+  readonly signOutReason: SignOutReason | null;
   /**
-   * Runs `cb` once the session ends. Before any listener runs, the host has
+   * Runs `cb` with the reason once the session ends. Before any listener runs, the host has
    * cleared and sealed the MirrorStore (store.clear(), then store.seal()), so a
    * page still in flight can't repopulate it; editing's sign-out handling
    * relies on that. The store is the host's to seal: the web host does it in
    * session.ts endSession.
    */
-  onSignedOut(cb: () => void): () => void;
+  onSignedOut(cb: (reason: SignOutReason) => void): () => void;
   /** true when requests can go out, refreshing first if due; false after the signed-out flow ran. Throws when unreachable. */
   ensureFresh(): Promise<boolean>;
   /** Runs while the app is ready (the web's idle sign-out); returns a stop function. */
   watch(): () => void;
   /** Starts sign-in, returning to `returnTo` (a path and query) afterwards. */
   signIn(returnTo: string): void;
-  /** Ends the session; throws, still signed in, when the server refuses. */
+  /** Ends the session with reason "signed_out"; throws, still signed in, when the server refuses. */
   signOut(): Promise<void>;
 }
 

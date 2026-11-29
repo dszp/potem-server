@@ -32,6 +32,7 @@ import {
   searchText,
   sidebarTree,
   taskRows,
+  lapsedEditsText,
   unsavedEditsText,
 } from "./model.ts";
 import { LinkedText } from "./views/LinkedText.tsx";
@@ -714,6 +715,17 @@ describe("moveTargets", () => {
   it("leaves out a group whose only list is the task's own", () => {
     const only = storeOf(group("G", { name: "G", sort_key: null }), list("A", { name: "A", group_id: "G" }), list("B", { name: "B" }));
     expect(moveTargets(sidebarTree(only), "A")).toEqual([{ kind: "list", id: "B", label: "B" }]);
+  });
+});
+
+describe("lapsedEditsText", () => {
+  it("tells the person to sign in to send the edits, singular for one", () => {
+    expect(lapsedEditsText(1)).toBe("Sign in to send 1 edit.");
+    expect(lapsedEditsText(3)).toBe("Sign in to send 3 edits.");
+  });
+
+  it("is null when nothing is waiting", () => {
+    expect(lapsedEditsText(0)).toBeNull();
   });
 });
 

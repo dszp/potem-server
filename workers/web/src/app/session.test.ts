@@ -298,7 +298,79 @@ describe("createSessionClient", () => {
     expect(otherSeen).toHaveBeenCalledTimes(1);
     expect(otherStore.lists()).toHaveLength(0);
     expect(other.signedOut).toBe(true);
-    await vi.waitFor(() => expect(messages).toEqual([{ type: "signed_out" }]));
+    await vi.waitFor(() => expect(messages).toEqual([{ type: "signed_out", reason: "expired" }]));
+  });
+
+  it("logout ends the session with reason signed_out", async () => {
+    const { fn } = stubFetch(() => new Response(null, { status: 204 }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    expect(client.signOutReason).toBeNull();
+    await client.logout();
+    expect(seen).toHaveBeenCalledWith("signed_out");
+    expect(client.signOutReason).toBe("signed_out");
+  });
+
+  it("a signed_out answer from the BFF ends it as expired", async () => {
+    const { fn } = stubFetch(() => json({ error: "signed_out" }, 401));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    await client.refreshOnce();
+    expect(seen).toHaveBeenCalledWith("expired");
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("current() saying signed out ends it as expired", async () => {
+    const { fn } = stubFetch(() => json({ signed_in: false }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.current();
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("markSignedOut() defaults to expired, and the first reason wins", () => {
+    const { fn } = stubFetch(() => json({}));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    client.markSignedOut("signed_out");
+    client.markSignedOut("expired");
+    expect(client.signOutReason).toBe("signed_out");
+    const other = createSessionClient(fn, { store: filledStore(), locks: null, channel: null });
+    other.markSignedOut();
+    expect(other.signOutReason).toBe("expired");
+  });
+
+  it("another tab's broadcast carries its reason", async () => {
+    const { fn } = stubFetch(() => new Response(null, { status: 204 }));
+    const other = createSessionClient(fn, { store: filledStore(), locks: null, channel: channel() });
+    const seen = vi.fn();
+    other.onSignedOut(seen);
+    const listener = channel();
+    const messages: unknown[] = [];
+    listener.onmessage = (e) => messages.push(e.data);
+    const client = createSessionClient(fn, { store, locks: null, channel: channel() });
+    await client.logout();
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith("signed_out"));
+    expect(other.signOutReason).toBe("signed_out");
+    await vi.waitFor(() => expect(messages).toEqual([{ type: "signed_out", reason: "signed_out" }]));
+  });
+
+  it("a broadcast without a reason counts as expired", async () => {
+    const { fn } = stubFetch(() => json({}));
+    const client = createSessionClient(fn, { store, locks: null, channel: channel() });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    channel().postMessage({ type: "signed_out" });
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith("expired"));
+  });
+
+  it("a broadcast with an unknown reason counts as expired", async () => {
+    const { fn } = stubFetch(() => json({}));
+    const client = createSessionClient(fn, { store, locks: null, channel: channel() });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    channel().postMessage({ type: "signed_out", reason: "bogus" });
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith("expired"));
   });
 
   it("ignores other messages on the channel", async () => {
@@ -424,6 +496,15 @@ describe("watchSession", () => {
     expect(client.signedOut).toBe(false);
     await vi.advanceTimersByTimeAsync(seconds(60));
     expect(client.signedOut).toBe(true);
+  });
+
+  it("the idle deadline ends it as expired", async () => {
+    const { client } = await setup(signedInInfo({ idle_minutes: 10 }));
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    await vi.advanceTimersByTimeAsync(seconds(10 * 60));
+    expect(seen).toHaveBeenCalledWith("expired");
+    expect(client.signOutReason).toBe("expired");
   });
 
   it("signs out after idle_minutes without activity, and activity moves the deadline", async () => {

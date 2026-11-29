@@ -243,6 +243,19 @@ describe("createWebHost", () => {
     expect(host.session.signedOut).toBe(true);
   });
 
+  it("session.signOutReason is null while signed in, signed_out after signOut, expired when the BFF ends it", async () => {
+    const out = setup();
+    expect(out.host.session.signOutReason).toBeNull();
+    const seen = vi.fn();
+    out.host.session.onSignedOut(seen);
+    await out.host.session.signOut();
+    expect(out.host.session.signOutReason).toBe("signed_out");
+    expect(seen).toHaveBeenCalledWith("signed_out");
+    const over = setup({ answer: () => json({ signed_in: false }) });
+    await over.host.session.ensureFresh();
+    expect(over.host.session.signOutReason).toBe("expired");
+  });
+
   it("session.signOut throws, still signed in, when the server refuses", async () => {
     const { host } = setup({ answer: () => json({ error: "nope" }, 500) });
     await expect(host.session.signOut()).rejects.toThrow();

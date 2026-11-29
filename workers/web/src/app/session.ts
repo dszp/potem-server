@@ -19,12 +19,16 @@
 //
 // Signing out happens once per page: the mirror is cleared and sealed (no
 // later page applies), the other tabs are
-// told on BroadcastChannel("potem-session"), and the listeners run. A tab that
+// told on BroadcastChannel("potem-session"), and the listeners run. The end
+// carries a reason: "signed_out" only for the person's own sign-out (logout(),
+// here or in another tab), "expired" for everything else, which keeps unsent
+// edits in storage. A tab that
 // hears it from another does the same without posting again. A page that
 // signed out stays signed out: signing in again is a navigation to
 // /auth/login, which loads a fresh page.
 
 import type { MirrorStore } from "../sync/store.ts";
+import type { SignOutReason } from "./host.ts";
 
 /** GET /bff/session. Times are epoch seconds on the BFF's clock; `now` is that clock when it answered. */
 export type SessionInfo =
@@ -74,12 +78,14 @@ export interface SessionClient {
    * a network error) throws: the session may still be fine.
    */
   refreshOnce(opts?: { force?: boolean }): Promise<boolean>;
-  /** POST /auth/logout, then the signed-out flow. Throws, still signed in, when the server refuses. */
+  /** POST /auth/logout, then the signed-out flow with reason "signed_out". Throws, still signed in, when the server refuses. */
   logout(): Promise<void>;
-  /** Runs the signed-out flow; later calls do nothing. */
-  markSignedOut(): void;
+  /** Runs the signed-out flow with `reason`; later calls do nothing, so the first reason wins. */
+  markSignedOut(reason?: SignOutReason): void;
   readonly signedOut: boolean;
-  onSignedOut(cb: () => void): () => void;
+  /** null while signed in. */
+  readonly signOutReason: SignOutReason | null;
+  onSignedOut(cb: (reason: SignOutReason) => void): () => void;
 }
 
 export interface SessionOptions {
@@ -90,7 +96,7 @@ export interface SessionOptions {
   channel?: BroadcastChannel | null;
 }
 
-const SIGNED_OUT_MESSAGE = { type: "signed_out" } as const;
+const SIGNED_OUT = "signed_out";
 const ACTIVITY_MESSAGE = { type: "activity" } as const;
 /** Activity is told to the other tabs at most this often. */
 const ACTIVITY_BROADCAST_MS = 5_000;
@@ -111,10 +117,10 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
   const { store } = opts;
   const locks = opts.locks === undefined ? defaultLocks() : opts.locks;
   const channel = opts.channel === undefined ? defaultChannel() : opts.channel;
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(reason: SignOutReason) => void>();
   const inflight = new Map<boolean, Promise<boolean>>();
   const limitListeners = new Set<() => void>();
-  let signedOut = false;
+  let signOutReason: SignOutReason | null = null;
   let limits: SessionLimits | null = null;
   let lastActivity = Date.now();
   let lastBroadcast = 0;
@@ -122,19 +128,20 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
 
   const underLock = <T,>(cb: () => Promise<T>): Promise<T> => (locks ? locks.request(LOCK, cb) : cb());
 
-  function endSession(broadcast: boolean): void {
-    if (signedOut) return;
-    signedOut = true;
+  function endSession(broadcast: boolean, reason: SignOutReason): void {
+    if (signOutReason !== null) return;
+    signOutReason = reason;
     store.clear();
     store.seal();
-    if (broadcast) channel?.postMessage(SIGNED_OUT_MESSAGE);
-    for (const cb of [...listeners]) cb();
+    if (broadcast) channel?.postMessage({ type: SIGNED_OUT, reason });
+    for (const cb of [...listeners]) cb(reason);
   }
 
   channel?.addEventListener("message", (e: MessageEvent) => {
-    const data = e.data as { type?: unknown } | null;
+    const data = e.data as { type?: unknown; reason?: unknown } | null;
     if (typeof data !== "object" || data === null) return;
-    if (data.type === SIGNED_OUT_MESSAGE.type) endSession(false);
+    // A message without a valid reason is an expiry: it can't discard another tab's edits.
+    if (data.type === SIGNED_OUT) endSession(false, data.reason === "signed_out" ? "signed_out" : "expired");
     else if (data.type === ACTIVITY_MESSAGE.type) lastActivity = Date.now();
   });
 
@@ -159,7 +166,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     }
     const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
     if (res.status === 401 && body?.error === "signed_out") {
-      endSession(true);
+      endSession(true, "expired");
       return false;
     }
     throw new Error(`session refresh failed: ${res.status}${typeof body?.error === "string" ? ` ${body.error}` : ""}`);
@@ -172,7 +179,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     if (!res.ok) throw new Error(`session check failed: ${res.status}`);
     const info = (await res.json()) as SessionInfo;
     if (info.signed_in !== true) {
-      endSession(true);
+      endSession(true, "expired");
       return { signed_in: false };
     }
     lastContact = Date.now();
@@ -181,10 +188,10 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
   }
 
   function refreshOnce({ force = false } = {}): Promise<boolean> {
-    if (signedOut) return Promise.resolve(false);
+    if (signOutReason !== null) return Promise.resolve(false);
     let p = inflight.get(force);
     if (!p) {
-      p = underLock(() => (signedOut ? Promise.resolve(false) : post(force))).finally(() => inflight.delete(force));
+      p = underLock(() => (signOutReason !== null ? Promise.resolve(false) : post(force))).finally(() => inflight.delete(force));
       inflight.set(force, p);
     }
     return p;
@@ -225,13 +232,17 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     async logout() {
       const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER });
       if (!res.ok) throw new Error(`sign-out failed: ${res.status}`);
-      endSession(true);
+      endSession(true, "signed_out");
     },
 
-    markSignedOut: () => endSession(true),
+    markSignedOut: (reason = "expired") => endSession(true, reason),
 
     get signedOut() {
-      return signedOut;
+      return signOutReason !== null;
+    },
+
+    get signOutReason() {
+      return signOutReason;
     },
 
     onSignedOut(cb) {
@@ -325,7 +336,7 @@ export function watchSession(
     if (!limits) return;
     const now = Date.now();
     if (now >= limits.endsAt || now - session.lastActivity >= limits.idleMs) {
-      session.markSignedOut();
+      session.markSignedOut("expired");
       return;
     }
     // Without activity since the last contact, no refresh: the next activity
