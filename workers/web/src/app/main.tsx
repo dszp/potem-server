@@ -5,10 +5,10 @@ import { MirrorStore } from "../sync/store.ts";
 import { App, AppContext, type AppDeps } from "./App.tsx";
 import { blockStrayFileDrops } from "./drag.ts";
 import { dirtyEditors } from "./edit-session.ts";
-import { createEditing, watchOnline } from "./editing.ts";
+import { createEditing, warnOnLeave, watchOnline } from "./editing.ts";
 import type { OpenedStorage } from "./host.ts";
-import { createLoader } from "./loader.ts";
-import { createStorageGate } from "./start.ts";
+import { INFO_META, createLoader } from "./loader.ts";
+import { createStorageGate, leaveOldServer, takeDroppedEditsText } from "./start.ts";
 import { getTheme, setTheme } from "./theme.ts";
 import { createWebHost } from "./web-host.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
@@ -35,29 +35,32 @@ async function start(): Promise<void> {
   const opened = await openSaved();
   const syncStorage = opened?.storage ?? memoryStorage();
   const saved = opened?.saved;
-  if (saved && saved.rows.length > 0) store.applyPage(saved.rows);
+  // The last /sync/info, so an offline page has the owner's zone and the capabilities.
+  const savedInfo = opened ? await opened.storage.meta(INFO_META).catch(() => null) : null;
   const loader = createLoader(
     host.transport.api,
     store,
     host.session,
     syncStorage,
-    saved && { cursor: saved.cursor, complete: saved.complete },
+    saved && { cursor: saved.cursor, complete: saved.complete, rows: saved.rows, info: savedInfo },
   );
+  // Set before a reload the page starts itself, so the leave-page warning doesn't block it.
+  let leavingOnPurpose = false;
   // The gate's handlers run only once keyCheck has settled, a microtask after
   // this synchronous run at the earliest, so `editing` is set by then.
   const gate = createStorageGate({
     opened,
     online: window,
     onRekeyed: () => loader.discardSaved(),
-    onServerChanged() {
-      // The saved rows and edits were the other server's: drop them from
-      // memory before ending the refusal of writes, then start over on the new
-      // server's database, which may hold rows of its own from an earlier visit.
-      editing.outbox.halt();
-      editing.uploads.drop();
-      store.clear();
-      opened?.acknowledgeWrongServer();
-      window.location.reload();
+    onServerChanged(unsent) {
+      // The reload starts over on the new server's database, which may hold
+      // rows of its own from an earlier visit.
+      if (!opened) return;
+      const reload = () => {
+        leavingOnPurpose = true;
+        window.location.reload();
+      };
+      leaveOldServer({ outbox: editing.outbox, uploads: editing.uploads, store, opened, prefs: host.prefs, reload }, unsent);
     },
   });
   // Created before the app renders: its sign-out listener must run before the
@@ -73,13 +76,16 @@ async function start(): Promise<void> {
     initial: saved?.outbox,
     ready: () => gate.ready(),
   });
-  // Closing or reloading the tab asks first while an edit box holds a change
-  // it hasn't saved (unloading doesn't unmount the boxes, so they can't
-  // save) or an upload waits (uploads live in memory only). Unsent edits are
-  // in storage and send on the next start, unless the page has no storage.
   window.addEventListener("beforeunload", (e) => {
-    const unsavedEdits = opened === null && editing.outbox.unsent().length > 0;
-    if (!dirtyEditors.any() && editing.uploads.unsent() === 0 && !unsavedEdits) return;
+    const leave = {
+      editorDirty: dirtyEditors.any(),
+      unsentUploads: editing.uploads.unsent(),
+      unsentEdits: editing.outbox.unsent().length,
+      unsavedEdits: editing.unsaved(),
+      storageKeepsEdits: opened !== null,
+      leavingOnPurpose,
+    };
+    if (!warnOnLeave(leave)) return;
     e.preventDefault();
     e.returnValue = "";
   });
@@ -90,7 +96,7 @@ async function start(): Promise<void> {
     get: () => getTheme({ storage: host.prefs }),
     set: (theme: Parameters<typeof setTheme>[0]) => setTheme(theme, { storage: host.prefs, root: document.documentElement }),
   };
-  const deps: AppDeps = { host, store, loader, editing, appearance, gate };
+  const deps: AppDeps = { host, store, loader, editing, appearance, gate, droppedEdits: takeDroppedEditsText(host.prefs) };
 
   createRoot(document.getElementById("root")!).render(
     <ErrorBoundary onSignOut={() => host.session.signOut()} onReload={() => window.location.reload()}>

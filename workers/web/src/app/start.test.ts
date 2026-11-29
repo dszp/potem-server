@@ -1,10 +1,20 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { type ApiFetch, type KeyCheck, SignedOutError } from "./host.ts";
 import { createLoader } from "./loader.ts";
-import { type StartState, type Verdict, createStart, createStorageGate } from "./start.ts";
+import {
+  DROPPED_EDITS_PREF,
+  type StartState,
+  type Verdict,
+  createStart,
+  createStorageGate,
+  leaveOldServer,
+  takeDroppedEditsText,
+} from "./start.ts";
+
+afterEach(() => vi.restoreAllMocks());
 
 const settle = () => new Promise<void>((r) => setTimeout(r, 0));
 
@@ -113,6 +123,7 @@ describe("createStorageGate", () => {
     expect(await g.gate.check()).toBe("switching");
     await settle();
     expect(g.onServerChanged).toHaveBeenCalledTimes(1);
+    expect(g.onServerChanged).toHaveBeenCalledWith(2);
     expect(isReady()).toBe(false);
   });
 
@@ -263,8 +274,7 @@ describe("a start from saved data, end to end", () => {
   it("an online start whose check matched pulls from the saved cursor", async () => {
     const { api, paths } = server();
     const store = new MirrorStore();
-    store.applyPage([list("saved")]);
-    const loader = createLoader(api, store, { signedOut: false }, memoryStorage(), { cursor: "7", complete: true });
+    const loader = createLoader(api, store, { signedOut: false }, memoryStorage(), { cursor: "7", complete: true, rows: [list("saved")], info: null });
     const opened = fakeOpened();
     opened.settle({ status: "same" });
     const gate = createStorageGate({ opened, online: new EventTarget(), onRekeyed: () => loader.discardSaved(), onServerChanged: () => {} });
@@ -281,12 +291,90 @@ describe("a start from saved data, end to end", () => {
   it("an offline start whose check comes back re-keyed empties the mirror and pulls in full", async () => {
     const { api, paths } = server();
     const store = new MirrorStore();
-    store.applyPage([list("saved")]);
-    const loader = createLoader(api, store, { signedOut: false }, memoryStorage(), { cursor: "7", complete: true });
+    const loader = createLoader(api, store, { signedOut: false }, memoryStorage(), { cursor: "7", complete: true, rows: [list("saved")], info: null });
     const opened = fakeOpened(() => ({ status: "rekeyed" }));
     const gate = createStorageGate({ opened, online: new EventTarget(), onRekeyed: () => loader.discardSaved(), onServerChanged: () => {} });
     await createStart({ session: { signedOut: false, ensureFresh: async () => true }, loader, gate }, () => {}).run();
     expect(paths).toEqual(["sync/info", "sync/changes?scope=active&limit=1000"]);
     expect(store.lists().map((l) => l.id)).toEqual(["new"]);
+  });
+});
+
+function prefsStub(initial: Record<string, string> = {}) {
+  const data = new Map(Object.entries(initial));
+  return {
+    data,
+    getItem: (k: string) => data.get(k) ?? null,
+    setItem: (k: string, v: string) => void data.set(k, v),
+    removeItem: (k: string) => void data.delete(k),
+  };
+}
+
+describe("leaveOldServer", () => {
+  function recorder() {
+    const calls: string[] = [];
+    const prefs = prefsStub();
+    const deps = {
+      outbox: { halt: () => (calls.push("halt"), 0) },
+      uploads: { drop: () => (calls.push("drop uploads"), 0) },
+      store: { clear: () => void calls.push("clear store") },
+      opened: { acknowledgeWrongServer: () => void calls.push("acknowledge") },
+      prefs: {
+        ...prefs,
+        setItem: (k: string, v: string) => {
+          calls.push(`remember ${v}`);
+          prefs.setItem(k, v);
+        },
+      },
+      reload: () => void calls.push("reload"),
+    };
+    return { calls, deps, prefs };
+  }
+
+  it("drops the old server's state from memory before acknowledging, then reloads", () => {
+    const r = recorder();
+    leaveOldServer(r.deps, 3);
+    expect(r.calls).toEqual(["halt", "drop uploads", "clear store", "remember 3", "acknowledge", "reload"]);
+    expect(r.prefs.data.get(DROPPED_EDITS_PREF)).toBe("3");
+  });
+
+  it("remembers an unknown count as unknown, and nothing for none", () => {
+    const unknown = recorder();
+    leaveOldServer(unknown.deps, null);
+    expect(unknown.prefs.data.get(DROPPED_EDITS_PREF)).toBe("unknown");
+    const none = recorder();
+    leaveOldServer(none.deps, 0);
+    expect(none.prefs.data.has(DROPPED_EDITS_PREF)).toBe(false);
+  });
+
+  it("still reloads when prefs throw", () => {
+    const r = recorder();
+    r.deps.prefs.setItem = () => {
+      throw new Error("blocked");
+    };
+    leaveOldServer(r.deps, 1);
+    expect(r.calls.at(-1)).toBe("reload");
+  });
+});
+
+describe("takeDroppedEditsText", () => {
+  it("says how many edits were discarded, once", () => {
+    const prefs = prefsStub({ [DROPPED_EDITS_PREF]: "2" });
+    expect(takeDroppedEditsText(prefs)).toBe("2 changes weren't saved.");
+    expect(takeDroppedEditsText(prefs)).toBeNull();
+  });
+
+  it("says they were discarded when the count is unknown", () => {
+    expect(takeDroppedEditsText(prefsStub({ [DROPPED_EDITS_PREF]: "unknown" }))).toBe("Unsent edits from another server were discarded.");
+  });
+
+  it("is null with nothing remembered, no prefs, prefs that throw, or a value it can't read", () => {
+    expect(takeDroppedEditsText(prefsStub())).toBeNull();
+    expect(takeDroppedEditsText(null)).toBeNull();
+    const throwing = { getItem: () => { throw new Error("blocked"); }, setItem: () => {}, removeItem: () => {} };
+    expect(takeDroppedEditsText(throwing)).toBeNull();
+    const odd = prefsStub({ [DROPPED_EDITS_PREF]: "lots" });
+    expect(takeDroppedEditsText(odd)).toBeNull();
+    expect(odd.data.has(DROPPED_EDITS_PREF)).toBe(false);
   });
 });

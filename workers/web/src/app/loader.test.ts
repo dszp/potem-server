@@ -24,6 +24,14 @@ const page = (changes: FeedChange[], cursor: string, has_more = false): FeedPage
   backfill: { remaining: 0 },
 });
 
+/** What storage saved: one list row by default, and no server info. */
+const saved = (cursor: string | null, complete: boolean, rows: FeedChange[] = [list("l9", "Saved")], info: string | null = null) => ({
+  cursor,
+  complete,
+  rows,
+  info,
+});
+
 /** A session that stays signed in. */
 const LIVE = { signedOut: false };
 
@@ -152,8 +160,7 @@ describe("createLoader", () => {
   it("a saved complete cursor pulls incrementally", async () => {
     const { fn, paths } = server();
     const store = new MirrorStore();
-    store.applyPage([list("l9", "Saved")]);
-    const loader = createLoader(fn, store, LIVE, memoryStorage(), { cursor: "2", complete: true });
+    const loader = createLoader(fn, store, LIVE, memoryStorage(), saved("2", true));
     expect(loader.hydrated()).toBe(true);
     await loader.load();
     expect(paths).toEqual(["sync/info", "sync/changes?scope=active&limit=1000&cursor=2"]);
@@ -164,8 +171,7 @@ describe("createLoader", () => {
   it("a saved incomplete sync restarts from null", async () => {
     const { fn, paths } = server();
     const store = new MirrorStore();
-    store.applyPage([list("l9", "Saved")]);
-    const loader = createLoader(fn, store, LIVE, memoryStorage(), { cursor: "1", complete: false });
+    const loader = createLoader(fn, store, LIVE, memoryStorage(), saved("1", false));
     await loader.load();
     expect(paths).toEqual([
       "sync/info",
@@ -176,17 +182,51 @@ describe("createLoader", () => {
     expect(ids(store)).toEqual(["l1", "l2"]);
   });
 
-  it("is hydrated only when the mirror holds saved rows at creation", () => {
+  it("applies saved rows and is hydrated only for a complete saved sync with rows", () => {
     const { fn } = server();
     expect(createLoader(fn, new MirrorStore(), LIVE, memoryStorage()).hydrated()).toBe(false);
-    expect(createLoader(fn, new MirrorStore(), LIVE, memoryStorage(), { cursor: "2", complete: true }).hydrated()).toBe(false);
+    expect(createLoader(fn, new MirrorStore(), LIVE, memoryStorage(), saved("2", true, [])).hydrated()).toBe(false);
+    const store = new MirrorStore();
+    expect(createLoader(fn, store, LIVE, memoryStorage(), saved("2", true)).hydrated()).toBe(true);
+    expect(ids(store)).toEqual(["l9"]);
+  });
+
+  it("an incomplete saved sync is not hydrated, and its rows aren't shown", () => {
+    const { fn } = server();
+    const store = new MirrorStore();
+    const loader = createLoader(fn, store, LIVE, memoryStorage(), saved("1", false));
+    expect(loader.hydrated()).toBe(false);
+    expect(store.lists()).toEqual([]);
+  });
+
+  it("info() returns the saved server info until a live read replaces it", async () => {
+    const { fn } = server();
+    const kept = JSON.stringify({ serverId: "s", timezone: "Asia/Tokyo", capabilities: { attachment_upload: true } });
+    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage(), saved("2", true, undefined, kept));
+    expect(loader.info()).toEqual({ serverId: "s", timezone: "Asia/Tokyo", capabilities: { attachment_upload: true } });
+    expect(loader.today(new Date("2026-12-31T15:00:00Z"))).toBe("2027-01-01");
+    await loader.load();
+    expect(loader.info()?.timezone).toBe("America/New_York");
+  });
+
+  it("ignores saved info that isn't a valid server info", () => {
+    const { fn } = server();
+    for (const bad of ["not json", "null", JSON.stringify({ serverId: "bad id!", timezone: "UTC", capabilities: {} }), JSON.stringify({ serverId: "s", timezone: "Nowhere/Else", capabilities: {} })]) {
+      expect(createLoader(fn, new MirrorStore(), LIVE, memoryStorage(), saved("2", true, undefined, bad)).info(), bad).toBeNull();
+    }
+  });
+
+  it("saves each live server info read to storage meta", async () => {
+    const { fn } = server();
+    const storage = memoryStorage();
+    await createLoader(fn, new MirrorStore(), LIVE, storage).load();
+    expect(JSON.parse((await storage.meta("info"))!)).toEqual({ serverId: "s", timezone: "America/New_York", capabilities });
   });
 
   it("discardSaved() empties the mirror and makes the next load a full sync", async () => {
     const { fn, paths } = server();
     const store = new MirrorStore();
-    store.applyPage([list("l9", "Saved")]);
-    const loader = createLoader(fn, store, LIVE, memoryStorage(), { cursor: "2", complete: true });
+    const loader = createLoader(fn, store, LIVE, memoryStorage(), saved("2", true));
     loader.discardSaved();
     expect(store.lists()).toEqual([]);
     expect(loader.hydrated()).toBe(false);
@@ -198,8 +238,7 @@ describe("createLoader", () => {
   it("a second load after the saved cursor was used pulls in full, as before", async () => {
     const { fn, paths } = server();
     const store = new MirrorStore();
-    store.applyPage([list("l9", "Saved")]);
-    const loader = createLoader(fn, store, LIVE, memoryStorage(), { cursor: "2", complete: true });
+    const loader = createLoader(fn, store, LIVE, memoryStorage(), saved("2", true));
     await loader.load();
     paths.length = 0;
     await loader.load();
@@ -214,8 +253,7 @@ describe("createLoader", () => {
       return up(path, init);
     };
     const store = new MirrorStore();
-    store.applyPage([list("l9", "Saved")]);
-    const loader = createLoader(fn, store, LIVE, memoryStorage(), { cursor: "2", complete: true });
+    const loader = createLoader(fn, store, LIVE, memoryStorage(), saved("2", true));
     await expect(loader.load()).rejects.toThrow("offline");
     down = false;
     paths.length = 0;
@@ -463,7 +501,7 @@ describe("pullAfter", () => {
 
   it("waits for a first load in flight, then pulls after it", async () => {
     const { fn, paths, gates } = gatedServer();
-    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage(), { cursor: "0", complete: true });
+    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage(), saved("0", true));
     const loading = loader.load();
     await tick();
     let done = false;

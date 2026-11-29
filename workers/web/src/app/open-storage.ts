@@ -332,7 +332,7 @@ function openAccount(
           const unsent = await inner
             .load()
             .then((a) => a.outbox.filter((m) => m.state === "unsent").length)
-            .catch(() => 0);
+            .catch(() => null);
           switched = await switchTo(answered, next);
           return settle({ status: "wrong_server", from, to: answered, unsent, switched });
         }

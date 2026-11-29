@@ -32,6 +32,8 @@ export interface AppDeps {
   appearance: Appearance;
   /** The check that the saved data is this server's; the first pull waits for it. */
   gate: StorageGate;
+  /** The line about edits a switch to another server discarded on the last page; null when none. */
+  droppedEdits: string | null;
 }
 
 export const AppContext = createContext<AppDeps | null>(null);
@@ -181,7 +183,7 @@ function useRoute(): Route {
  * because the server didn't answer its start.
  */
 function Ready({ offline }: { offline: boolean }) {
-  const { host, store, loader, editing, appearance } = useApp();
+  const { host, store, loader, editing, appearance, droppedEdits } = useApp();
   const { session, transport } = host;
   const route = useRoute();
   const today = useToday(loader);
@@ -335,7 +337,7 @@ function Ready({ offline }: { offline: boolean }) {
           onClose={() => setPreview(null)}
         />
       )}
-      <EditStatus outbox={editing.outbox} notices={editing.notices} savedOffline={offline} />
+      <EditStatus outbox={editing.outbox} notices={editing.notices} savedOffline={offline} message={droppedEdits} />
     </div>
   );
 }

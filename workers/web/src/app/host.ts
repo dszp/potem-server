@@ -149,15 +149,15 @@ export type KeyCheck =
   | { status: "rekeyed" }
   /**
    * The database belonged to server `from`, the session to `to`. It was never
-   * re-keyed: it was destroyed with its `unsent` edits and, when `switched`,
-   * potem-<to> opened in its place. Writes are refused until
+   * re-keyed: it was destroyed with its `unsent` edits (null when they
+   * couldn't be counted) and, when `switched`, potem-<to> opened in its place. Writes are refused until
    * acknowledgeWrongServer(). `switched: false` means no database could be
    * opened, the person signed out meanwhile, or potem-<from> could be neither
    * erased nor deleted (it is kept, with its remembered id, for a sign-out or
    * the next start to remove): storage is unusable, and the page should show
    * its load-failure screen or reload.
    */
-  | { status: "wrong_server"; from: string; to: string; unsent: number; switched: boolean }
+  | { status: "wrong_server"; from: string; to: string; unsent: number | null; switched: boolean }
   /**
    * The check failed (a data_key that won't import, a rekey that failed). The
    * old key and ciphertexts are kept for the next start to try again; this

@@ -7,8 +7,12 @@
 // before that: the first pull waits for check() in createStart, and the
 // outbox's and uploader's sends wait for ready().
 
-import { type KeyCheck, type OpenedStorage, type Session, SignedOutError } from "./host.ts";
+import type { Outbox } from "../sync/outbox.ts";
+import type { MirrorStore } from "../sync/store.ts";
+import { type KeyCheck, type OpenedStorage, type Prefs, type Session, SignedOutError } from "./host.ts";
 import type { Loader } from "./loader.ts";
+import { unsavedEditsText } from "./model.ts";
+import type { Uploader } from "./uploads.ts";
 
 /**
  * What the key check means for this page. "ok": the saved data is this
@@ -33,11 +37,12 @@ export interface StorageGateDeps {
   /** The re-key dropped the saved rows from storage; the mirror must drop them too. Called once. */
   onRekeyed(): void;
   /**
-   * The database was another server's and potem-<new id> replaced it: drop
-   * everything shown or queued from the old server, acknowledge, and start
-   * again from the new database. Called once.
+   * The database was another server's and potem-<new id> replaced it, with
+   * `unsent` of the old server's edits (null: not counted). Drop everything
+   * shown or queued from the old server, acknowledge, and start again from
+   * the new database (leaveOldServer). Called once.
    */
-  onServerChanged(): void;
+  onServerChanged(unsent: number | null): void;
 }
 
 const never = new Promise<never>(() => {});
@@ -59,7 +64,7 @@ export function createStorageGate(deps: StorageGateDeps): StorageGate {
         return "ok";
       case "wrong_server":
         if (!c.switched) return "failed";
-        deps.onServerChanged();
+        deps.onServerChanged(c.unsent);
         return "switching";
       default:
         // "failed"; keyCheck never settles "unchecked".
@@ -156,4 +161,53 @@ export function createStart(deps: StartDeps, show: (s: StartState) => void): Sta
       return running;
     },
   };
+}
+
+/** The prefs key that carries the discarded edits' count across leaveOldServer's reload: a number, or "unknown". */
+export const DROPPED_EDITS_PREF = "potem.dropped_edits";
+
+export interface LeaveOldServerDeps {
+  outbox: Pick<Outbox, "halt">;
+  uploads: Pick<Uploader, "drop">;
+  store: Pick<MirrorStore, "clear">;
+  opened: Pick<OpenedStorage, "acknowledgeWrongServer">;
+  prefs: Prefs | null;
+  /** Loads the page again; it then opens the new server's database. */
+  reload(): void;
+}
+
+/**
+ * After a switch to another server's database: drops the old server's edits,
+ * uploads and rows from memory, remembers how many edits were discarded for
+ * the next page to say, and only then ends storage's refusal of writes and
+ * reloads. In that order, nothing queued for the old server can be written to
+ * the new database.
+ */
+export function leaveOldServer(deps: LeaveOldServerDeps, unsent: number | null): void {
+  deps.outbox.halt();
+  deps.uploads.drop();
+  deps.store.clear();
+  if (unsent !== 0) {
+    try {
+      deps.prefs?.setItem(DROPPED_EDITS_PREF, unsent === null ? "unknown" : String(unsent));
+    } catch (e) {
+      console.warn("could not remember the discarded edits", e);
+    }
+  }
+  deps.opened.acknowledgeWrongServer();
+  deps.reload();
+}
+
+/** The line about edits a server switch discarded, once: it forgets the count as it reads it. Null when there is none. */
+export function takeDroppedEditsText(prefs: Prefs | null): string | null {
+  let value: string | null;
+  try {
+    value = prefs?.getItem(DROPPED_EDITS_PREF) ?? null;
+    if (value !== null) prefs?.removeItem(DROPPED_EDITS_PREF);
+  } catch {
+    return null;
+  }
+  if (value === null) return null;
+  if (value === "unknown") return "Unsent edits from another server were discarded.";
+  return /^[1-9][0-9]*$/.test(value) ? unsavedEditsText(Number(value)) : null;
 }

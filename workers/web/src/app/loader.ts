@@ -4,7 +4,7 @@
 
 import { type FetchPage, pullAll } from "../sync/pull.ts";
 import type { SyncStorage } from "../sync/storage.ts";
-import type { FeedPage } from "../sync/feed.ts";
+import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { isServerId } from "./server-id.ts";
 import { throttle } from "./throttle.ts";
@@ -22,12 +22,18 @@ export interface ServerInfo {
   capabilities: Record<string, unknown>;
 }
 
-/** Where the saved data left off (StoredAccount's cursor and complete flag). */
+/** What storage saved for the loader: StoredAccount's rows, cursor and complete flag, and the server info. */
 export interface SavedSync {
   cursor: string | null;
-  /** false while a full sync was still paging: its cursor can't resume it. */
+  /** false while a full sync was still paging: its cursor can't resume it, and its rows aren't the whole mirror. */
   complete: boolean;
+  rows: readonly FeedChange[];
+  /** The last /sync/info read, as saved under meta INFO_META; null when there is none. */
+  info: string | null;
 }
+
+/** The storage meta name the last /sync/info read is saved under. */
+export const INFO_META = "info";
 
 export interface Loader {
   /**
@@ -36,7 +42,11 @@ export interface Loader {
    * load keeps the saved cursor for the next one.
    */
   load(): Promise<void>;
-  /** Whether the page applied saved rows to the mirror before creating the loader: it can show them before the network answers. */
+  /**
+   * Whether the mirror holds saved rows from a complete sync, so the page can
+   * show them before the network answers. A saved sync that hadn't finished
+   * isn't applied: it would show part of the mirror as all of it.
+   */
   hydrated(): boolean;
   /** The saved rows are gone from storage (a re-key dropped them): empties the mirror, and the next load pulls in full. */
   discardSaved(): void;
@@ -53,7 +63,7 @@ export interface Loader {
   pullAfter(): Promise<void>;
   /** Runs `fn` after each pull that succeeds: load, reload or pullAfter, whoever started it. Returns a function that stops it. */
   onPulled(fn: () => void): () => void;
-  /** What /sync/info said, once loaded. */
+  /** What /sync/info said: the saved read until a load reads it live. */
   info(): ServerInfo | null;
   /** Today in the server's zone, as YYYY-MM-DD. */
   today(now?: Date): string;
@@ -128,9 +138,25 @@ function isZone(timeZone: string): boolean {
   }
 }
 
+/** The saved info when it is a valid ServerInfo, else null. */
+export function parseSavedInfo(text: string | null): ServerInfo | null {
+  if (text === null) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const { serverId, timezone, capabilities } = v as Record<string, unknown>;
+  if (!isServerId(serverId) || typeof timezone !== "string" || !isZone(timezone)) return null;
+  if (typeof capabilities !== "object" || capabilities === null || Array.isArray(capabilities)) return null;
+  return { serverId, timezone, capabilities: capabilities as Record<string, unknown> };
+}
+
 /**
- * `saved` is where the stored data left off; the page has already applied the
- * stored rows to `store` (hydrated() is whether there were any).
+ * `saved` is what storage held at start: a complete sync's rows are applied
+ * to `store` here, and its info stands in for /sync/info until a load.
  */
 export function createLoader(
   api: ApiFetch,
@@ -140,11 +166,11 @@ export function createLoader(
   saved?: SavedSync,
 ): Loader {
   const fetchPage = changesFetchPage(api, session);
-  let info: ServerInfo | null = null;
+  let info: ServerInfo | null = parseSavedInfo(saved?.info ?? null);
   let cursor: string | null = null;
   // The cursor the first load resumes from; null once used or discarded.
   let resume = saved?.complete ? saved.cursor : null;
-  let hydrated = saved !== undefined && (store.baseLists().length > 0 || store.baseTasks().length > 0);
+  let hydrated = saved?.complete === true && saved.rows.length > 0 && store.applyPage(saved.rows);
   let reloading: Promise<void> | null = null;
   // The load in flight, until it ends.
   let loading: Promise<void> | null = null;
@@ -203,6 +229,10 @@ export function createLoader(
     load() {
       const run = (async () => {
         info = await readInfo();
+        // Kept for an offline start's zone and capabilities; a failure only costs that.
+        storage.setMeta(INFO_META, JSON.stringify(info)).catch((e: unknown) => {
+          if (!session.signedOut) console.warn("could not save the server info", e);
+        });
         cursor = (await pull(resume)).cursor;
         resume = null;
         pulled();

@@ -27,19 +27,31 @@ export function EditStatus({
   outbox,
   notices,
   savedOffline = false,
+  message = null,
 }: {
   outbox: Pick<Outbox, "unsent" | "subscribe">;
   notices: Notices;
   /** The page shows saved data because the server didn't answer its start (start.ts). */
   savedOffline?: boolean;
+  /** A line the page shows once, until dismissed (edits a server switch discarded). */
+  message?: string | null;
 }) {
   const unsent = useSyncExternalStore(outbox.subscribe, () => outbox.unsent().length > 0);
   const online = useSyncExternalStore(subscribeOnline, () => navigator.onLine);
   const items = useSyncExternalStore(notices.subscribe, notices.list);
   const status = editStatusText(unsent, online, savedOffline);
+  const [shownMessage, setShownMessage] = useState(message);
   return (
     <div className="edit-status">
       <div className="notices" role="status" aria-live="polite">
+        {shownMessage && (
+          <p className="notice">
+            <span>{shownMessage}</span>
+            <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setShownMessage(null)}>
+              <XIcon />
+            </button>
+          </p>
+        )}
         {items.map((n) => (
           <NoticeItem key={n.id} notice={n} onDismiss={() => notices.dismiss(n.id)} />
         ))}
