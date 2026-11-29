@@ -268,17 +268,31 @@ function openAccount(
     setMeta: (name, value) => enqueue("write", () => inner.setMeta(name, value)),
   };
 
-  /** Destroys the other server's database and opens potem-<to> under `next`. false when that fails (writes stay refused). */
+  /**
+   * Destroys the other server's database and opens potem-<to> under `next`.
+   * false when that fails (writes stay refused). When neither the erase nor
+   * the delete went through, potem-<from> may still hold its rows, outbox and
+   * key record: the switch stops there, keeping the server id and its pref, so
+   * a sign-out's destroy() deletes it again and the next start finds it and
+   * switches again. A blocked delete after a good erase leaves only an empty
+   * database, which the pending delete removes once the other connection closes.
+   */
   async function switchTo(to: string, next: DataKey): Promise<boolean> {
     const from = serverId;
     try {
-      await inner.erase().catch((e: unknown) => console.warn("could not erase the other server's database", e));
+      let erased = true;
+      await inner.erase().catch((e: unknown) => {
+        erased = false;
+        console.warn("could not erase the other server's database", e);
+      });
       db.close();
+      let deleted = true;
+      await deleteDatabase(env.idb, `potem-${from}`).catch((e: unknown) => {
+        deleted = false;
+        console.warn("could not delete the other server's database", e);
+      });
+      if (!erased && !deleted) return false;
       forgetPref(env.prefs, from);
-      // A blocked delete is left to finish when the other connection closes.
-      await deleteDatabase(env.idb, `potem-${from}`).catch((e: unknown) =>
-        console.warn("could not delete the other server's database", e),
-      );
       if (destroyed) return false;
       const fresh = await openKeyed(env, to, next);
       if (destroyed) {

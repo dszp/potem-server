@@ -453,12 +453,122 @@ describe("server switch edge cases", () => {
       opened.acknowledgeWrongServer();
       await opened.storage.commit({ putMutations: [unsent("p1")] });
       expect((await inspect(idb, "b", KEY_B)).account?.outbox.map((m) => m.mutation.id)).toEqual(["p1"]);
+      // What the blocked delete leaves until it finishes is empty: no key record, no rows, no outbox.
+      expect(await recordCounts(stuck)).toEqual({ key: 0, meta: 0, outbox: 0, rows: 0 });
     } finally {
       stuck.close();
       warn.mockRestore();
     }
   });
+
+  it("an erase that fails and a delete that is blocked keep the old server, and a later destroy removes it", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A, { rows: [task("t1")], putMutations: [unsent("m1")] });
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let stuck: IDBDatabase | null = null;
+    try {
+      const opened = await openWebStorage(makeEnv({ idb, prefs, session: { dataKey: never } }));
+      // Another page upgrades potem-a: the page's connection closes on
+      // versionchange, so its erase fails, and the other page's connection,
+      // which never closes, blocks the delete.
+      stuck = await new Promise<IDBDatabase>((resolve, reject) => {
+        const r = idb.open("potem-a", 1000);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+      const result = await verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" });
+      expect(result).toMatchObject({ status: "wrong_server", from: "a", to: "b", switched: false });
+      expect(opened.account.serverId).toBe("a");
+      expect(prefs.getItem(SERVER_PREF)).toBe("a");
+      expect(await databaseNames(idb)).toEqual(["potem-a"]);
+      expect(await recordCounts(stuck)).toMatchObject({ key: 1, rows: 1, outbox: 1 });
+      opened.acknowledgeWrongServer();
+      await expect(opened.storage.commit({ putMutations: [unsent("p1")] })).rejects.toThrow(/another server/);
+      stuck.close();
+      stuck = null;
+      await opened.account.destroy();
+      expect(prefs.getItem(SERVER_PREF)).toBeNull();
+      expect(await databaseNames(idb)).toEqual([]);
+    } finally {
+      stuck?.close();
+      warn.mockRestore();
+    }
+  });
+
+  it("a sign-out before the new database is opened never creates potem-b", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A, { putMutations: [unsent("m1")] });
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    const opens = recordOpens(idb);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const opened = await openWebStorage(makeEnv({ idb, prefs, session: { dataKey: never } }));
+      await opened.account.destroy();
+      const result = await verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" });
+      expect(result).toMatchObject({ status: "wrong_server", switched: false });
+      expect(opens).not.toContain("potem-b");
+      expect(await databaseNames(idb)).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a sign-out while the new database opens deletes potem-b and never remembers b", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A, { putMutations: [unsent("m1")] });
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    const written: string[] = [];
+    const setItem = prefs.setItem;
+    prefs.setItem = (k, v) => {
+      written.push(v);
+      setItem(k, v);
+    };
+    const opened = await openWebStorage(makeEnv({ idb, prefs, session: { dataKey: never } }));
+    // Signs out when potem-b's open is requested: after the switch's first guard.
+    let destroyed: Promise<void> | null = null;
+    const realOpen = idb.open.bind(idb);
+    idb.open = ((name: string, version?: number) => {
+      if (name === "potem-b" && !destroyed) destroyed = opened.account.destroy();
+      return realOpen(name, version);
+    }) as typeof idb.open;
+    const result = await verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" });
+    expect(destroyed).not.toBeNull();
+    await destroyed;
+    expect(result).toMatchObject({ status: "wrong_server", switched: false });
+    expect(written).not.toContain("b");
+    expect(prefs.getItem(SERVER_PREF)).toBeNull();
+    expect(await databaseNames(idb)).toEqual([]);
+  });
 });
+
+/** How many records each store of an open potem-* connection holds. */
+async function recordCounts(db: IDBDatabase): Promise<Record<string, number>> {
+  const names = [...db.objectStoreNames];
+  const tx = db.transaction(names, "readonly");
+  const counts = await Promise.all(
+    names.map(
+      (n) =>
+        new Promise<[string, number]>((resolve, reject) => {
+          const r = tx.objectStore(n).count();
+          r.onsuccess = () => resolve([n, r.result]);
+          r.onerror = () => reject(r.error);
+        }),
+    ),
+  );
+  return Object.fromEntries(counts);
+}
+
+/** Records the name of every database opened through `idb` from now on. */
+function recordOpens(idb: IDBFactory): string[] {
+  const opens: string[] = [];
+  const realOpen = idb.open.bind(idb);
+  idb.open = ((name: string, version?: number) => {
+    opens.push(name);
+    return realOpen(name, version);
+  }) as typeof idb.open;
+  return opens;
+}
 
 describe("destroy (explicit sign-out)", () => {
   it("erases the database after writes already issued, forgets the server id and deletes potem-<id>", async () => {

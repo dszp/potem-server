@@ -152,8 +152,10 @@ export type KeyCheck =
    * re-keyed: it was destroyed with its `unsent` edits and, when `switched`,
    * potem-<to> opened in its place. Writes are refused until
    * acknowledgeWrongServer(). `switched: false` means no database could be
-   * opened (or the person signed out meanwhile): storage is unusable, and the
-   * page should show its load-failure screen or reload.
+   * opened, the person signed out meanwhile, or potem-<from> could be neither
+   * erased nor deleted (it is kept, with its remembered id, for a sign-out or
+   * the next start to remove): storage is unusable, and the page should show
+   * its load-failure screen or reload.
    */
   | { status: "wrong_server"; from: string; to: string; unsent: number; switched: boolean }
   /**
