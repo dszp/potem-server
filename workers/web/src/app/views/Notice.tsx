@@ -71,7 +71,11 @@ export function NoticeItem({ notice, onDismiss }: { notice: Notice; onDismiss: (
   }, [notice.id]);
   return (
     <p className="notice">
-      <span>{noticeText(notice.op, notice.error, notice.fields)}</span>
+      <span>
+        {noticeText(notice.op, notice.error, notice.fields)}
+        {/* Selectable, so it can be copied and looked up in the server's mutation log. */}
+        {notice.mutationId !== undefined && <span className="notice-ref">Edit ID {notice.mutationId}</span>}
+      </span>
       {recover !== undefined && (
         <button
           type="button"

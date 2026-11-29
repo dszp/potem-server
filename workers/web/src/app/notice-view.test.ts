@@ -25,6 +25,25 @@ describe("NoticeItem", () => {
   });
 });
 
+describe("NoticeItem edit id", () => {
+  it("shows the edit's id, so it can be matched with the server's log", () => {
+    const html = renderToStaticMarkup(
+      createElement(NoticeItem, {
+        notice: { id: 1, op: "task.update", sid: "t1", error: "deleted", mutationId: "0b5f-e1" },
+        onDismiss: () => {},
+      }),
+    );
+    expect(html).toContain('<span class="notice-ref">Edit ID 0b5f-e1</span>');
+  });
+
+  it("shows no id for a notice the page made itself", () => {
+    const html = renderToStaticMarkup(
+      createElement(NoticeItem, { notice: { id: 1, op: "task.create", sid: "t1", error: "no_default_list" }, onDismiss: () => {} }),
+    );
+    expect(html).not.toContain("Edit ID");
+  });
+});
+
 describe("copyText", () => {
   it("is false, without throwing, when the browser has no clipboard", async () => {
     await expect(copyText("x", undefined)).resolves.toBe(false);

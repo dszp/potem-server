@@ -219,7 +219,7 @@ describe("createEditing: errors", () => {
     await editing.outbox.flush();
     expect(editing.outbox.pending()).toEqual([]);
     expect(editing.notices.list()).toEqual([
-      { id: expect.any(Number), op: "task.update", sid: "t1", error: "refused" },
+      { id: expect.any(Number), op: "task.update", sid: "t1", error: "refused", mutationId: expect.any(String) },
     ]);
   });
 
@@ -248,6 +248,33 @@ describe("createEditing: errors", () => {
     const err = await sendMutations(api, "web-1", []).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(MutationsHttpError);
     expect((err as MutationsHttpError).status).toBe(413);
+  });
+
+  it("sendMutations logs each sent edit's id, op and the server's answer", async () => {
+    const batch = [
+      { id: "m1", at: "2026-11-29T00:00:00.000Z", op: "task.update", sid: "t1", fields: { title: "A" } },
+      { id: "m2", at: "2026-11-29T00:00:00.000Z", op: "task.delete", sid: "t2" },
+      { id: "m3", at: "2026-11-29T00:00:00.000Z", op: "task.delete", sid: "t3" },
+    ] as unknown as Parameters<typeof sendMutations>[2];
+    const api: ApiFetch = async () =>
+      json({ cursor: "c", results: [{ id: "m1", status: "applied" }, { id: "m2", status: "rejected", error: "deleted" }] });
+    const log = vi.fn();
+    await sendMutations(api, "web-1", batch, log);
+    expect(log).toHaveBeenCalledWith("Potem sync: sent 3 edits", [
+      "m1 task.update applied",
+      "m2 task.delete rejected deleted",
+      "m3 task.delete no answer",
+    ]);
+  });
+
+  it("sendMutations logs the HTTP status when the batch is refused", async () => {
+    const batch = [{ id: "m1", at: "2026-11-29T00:00:00.000Z", op: "task.delete", sid: "t1" }] as unknown as Parameters<
+      typeof sendMutations
+    >[2];
+    const api: ApiFetch = async () => json({ error: "too big" }, 413);
+    const log = vi.fn();
+    await sendMutations(api, "web-1", batch, log).catch(() => {});
+    expect(log).toHaveBeenCalledWith("Potem sync: sent 1 edit", ["m1 task.delete HTTP 413"]);
   });
 
   it("sendMutations returns the §5.3 body of an OK answer", async () => {
@@ -547,7 +574,7 @@ describe("createEditing: notices", () => {
     editing.edits.remove("t1");
     await editing.outbox.flush();
     const [n] = editing.notices.list();
-    expect(n).toEqual({ id: expect.any(Number), op: "task.delete", sid: "t1", error: "deleted" });
+    expect(n).toEqual({ id: expect.any(Number), op: "task.delete", sid: "t1", error: "deleted", mutationId: expect.any(String) });
     expect(seen).toHaveBeenCalledTimes(1);
     editing.notices.dismiss(n!.id);
     expect(editing.notices.list()).toEqual([]);
@@ -564,7 +591,7 @@ describe("createEditing: superseded and refused notes", () => {
     editing.edits.rename("t1", "A");
     await editing.outbox.flush();
     expect(editing.notices.list()).toEqual([
-      { id: expect.any(Number), op: "task.update", sid: "t1", error: "superseded", fields: ["title"] },
+      { id: expect.any(Number), op: "task.update", sid: "t1", error: "superseded", fields: ["title"], mutationId: expect.any(String) },
     ]);
   });
 
@@ -575,7 +602,7 @@ describe("createEditing: superseded and refused notes", () => {
     editing.edits.setNotes("t1", "Line one\nLine two");
     await editing.outbox.flush();
     expect(editing.notices.list()).toEqual([
-      { id: expect.any(Number), op: "task.update", sid: "t1", error: "invalid_field:body", recoverText: "Line one\nLine two" },
+      { id: expect.any(Number), op: "task.update", sid: "t1", error: "invalid_field:body", recoverText: "Line one\nLine two", mutationId: expect.any(String) },
     ]);
   });
 
@@ -585,7 +612,7 @@ describe("createEditing: superseded and refused notes", () => {
     editing.edits.setNotes("t1", big);
     await editing.outbox.flush();
     expect(editing.notices.list()).toEqual([
-      { id: expect.any(Number), op: "task.update", sid: "t1", error: "too_large", recoverText: big },
+      { id: expect.any(Number), op: "task.update", sid: "t1", error: "too_large", recoverText: big, mutationId: expect.any(String) },
     ]);
   });
 
