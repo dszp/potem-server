@@ -33,11 +33,40 @@ export class MutationsHttpError extends Error {
 // it throws a TimeoutError and the outbox retries it.
 const PERMANENT = new Set([400, 403, 413, 415]);
 
-/** Posts one batch. Resolves with the §5.3 body; throws on any other answer. */
-export async function sendMutations(api: ApiFetch, clientId: string, batch: readonly Mutation[]): Promise<SendResult> {
+/** Where sendMutations reports what it sent: the console unless a test passes its own. */
+export type SendLog = (message: string, lines: string[]) => void;
+const consoleLog: SendLog = (message, lines) => console.info(message, lines);
+
+/**
+ * Posts one batch. Resolves with the §5.3 body; throws on any other answer.
+ * Logs one line per edit (its id, op and the answer, never its fields), so an
+ * edit can be matched with the server's per-mutation log by its id. A request
+ * that never answered isn't logged: the outbox sends the same ids again.
+ */
+export async function sendMutations(
+  api: ApiFetch,
+  clientId: string,
+  batch: readonly Mutation[],
+  log: SendLog = consoleLog,
+): Promise<SendResult> {
   const res = await api("sync/mutations", { method: "POST", body: JSON.stringify({ client_id: clientId, mutations: batch }) });
-  if (!res.ok) throw new MutationsHttpError(res.status);
-  return (await res.json()) as SendResult;
+  const summary = `Potem sync: sent ${batch.length} ${batch.length === 1 ? "edit" : "edits"}`;
+  if (!res.ok) {
+    log(summary, batch.map((m) => `${m.id} ${m.op} HTTP ${res.status}`));
+    throw new MutationsHttpError(res.status);
+  }
+  const body = (await res.json()) as SendResult;
+  const results = new Map((Array.isArray(body?.results) ? body.results : []).map((r) => [r.id, r]));
+  log(
+    summary,
+    batch.map((m) => {
+      const r = results.get(m.id);
+      if (!r) return `${m.id} ${m.op} no answer`;
+      const error = "error" in r && typeof r.error === "string" ? ` ${r.error}` : "";
+      return `${m.id} ${m.op} ${r.status}${error}`;
+    }),
+  );
+  return body;
 }
 
 /** An edit the server refused or partly skipped, or that could never be sent. */
@@ -54,6 +83,8 @@ export interface Notice {
   error: string;
   /** For "superseded": the fields that weren't kept. */
   fields?: string[];
+  /** The edit's mutation id, for an edit the server answered, so it can be found in the server's log. */
+  mutationId?: string;
   /** A refused note's text, so the notice can offer to copy it: the edit is gone, the words needn't be. */
   recoverText?: string;
 }
@@ -280,9 +311,9 @@ export function createEditing(deps: EditingDeps): Editing {
     // The task will never reach the server, so neither will its uploads.
     if (m.op === "task.create") uploads.abandon(m.sid);
     const body = m.op === "task.update" ? (m.fields?.["body"] as { content?: unknown } | null | undefined) : undefined;
-    notices.add({ op: m.op, sid: m.sid, error: r.error, ...recover(body?.content) });
+    notices.add({ op: m.op, sid: m.sid, error: r.error, mutationId: m.id, ...recover(body?.content) });
   });
-  outbox.onSuperseded((m, fields) => notices.add({ op: m.op, sid: m.sid, error: "superseded", fields }));
+  outbox.onSuperseded((m, fields) => notices.add({ op: m.op, sid: m.sid, error: "superseded", fields, mutationId: m.id }));
 
   return {
     outbox,

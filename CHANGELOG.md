@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Web client: the browser console logs each batch of edits sent, one line per edit with its mutation id, op
+  and the server's answer (no field values), and a notice for a refused or partly skipped edit shows its
+  Edit ID, so an edit can be matched with the server's per-mutation log.
+
+### Added
 - **The server logs each sync mutation.** `POST /api/v1/sync/mutations` writes one `mutation`
   log line per mutation with its `op`, `mutation_id`, `sid`, `status` and `error`, so what a
   client sent can be read back from the Workers logs. It logs no field values and not who
