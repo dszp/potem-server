@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
-import { type LockRequester, type SessionClient, type SessionInfo, createSessionClient, watchSession } from "./session.ts";
+import { type LockRequester, type SessionClient, type SessionInfo, createSessionClient, logoutOutcome, watchSession } from "./session.ts";
 
-type Call = { url: string; method: string; headers: Headers };
+type Call = { url: string; method: string; headers: Headers; redirect: RequestRedirect | undefined };
 
 /** A fetch stub that records calls and answers from a handler. */
 function stubFetch(handler: (c: Call) => Response | Promise<Response>) {
   const calls: Call[] = [];
   const fn = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
-    const c = { url: String(input), method: init.method ?? "GET", headers: new Headers(init.headers) };
+    const c = { url: String(input), method: init.method ?? "GET", headers: new Headers(init.headers), redirect: init.redirect };
     calls.push(c);
     return handler(c);
   });
@@ -324,6 +324,54 @@ describe("createSessionClient", () => {
     expect(client.signOutReason).toBe("signed_out");
     expect(seen).toHaveBeenCalledWith("signed_out");
     expect(store.lists()).toHaveLength(0);
+    expect(client.signedOutLocally).toBe(true);
+  });
+
+  it("logoutOutcome reads each answer to POST /auth/logout", async () => {
+    const opaque = { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as unknown as Response;
+    const cases: [string, Response, string][] = [
+      ["204", new Response(null, { status: 204 }), "confirmed"],
+      ["401 signed_out", json({ error: "signed_out" }, 401), "confirmed"],
+      ["401 other error", json({ error: "unauthorized" }, 401), "refused"],
+      ["401 not JSON", new Response("<html></html>", { status: 401, headers: { "content-type": "text/html" } }), "refused"],
+      ["403", new Response(null, { status: 403 }), "refused"],
+      ["503", new Response(null, { status: 503 }), "refused"],
+      ["302", new Response(null, { status: 302, headers: { location: "/x" } }), "unconfirmed"],
+      ["opaqueredirect", opaque, "unconfirmed"],
+      ["200 page", new Response("<html></html>", { status: 200 }), "unconfirmed"],
+    ];
+    for (const [label, res, want] of cases) expect(await logoutOutcome(res), label).toBe(want);
+  });
+
+  it("logout() doesn't follow a redirect, so one can't pass for the BFF's answer", async () => {
+    const { fn, calls } = stubFetch(() => new Response(null, { status: 204 }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.logout();
+    expect(calls[0]?.redirect).toBe("manual");
+  });
+
+  it("logout() answered 401 signed_out is a confirmed sign-out", async () => {
+    const { fn } = stubFetch(() => json({ error: "signed_out" }, 401));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.logout();
+    expect(client.signOutReason).toBe("signed_out");
+    expect(client.signedOutLocally).toBe(false);
+  });
+
+  it("logout() answered by a redirect signs out on this device only", async () => {
+    const redirect = { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as unknown as Response;
+    const { fn } = stubFetch(() => redirect);
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.logout();
+    expect(client.signOutReason).toBe("signed_out");
+    expect(client.signedOutLocally).toBe(true);
+  });
+
+  it("logout() answered 200 by something that isn't the BFF signs out on this device only", async () => {
+    const { fn } = stubFetch(() => new Response("<html></html>", { status: 200 }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.logout();
+    expect(client.signOutReason).toBe("signed_out");
     expect(client.signedOutLocally).toBe(true);
   });
 

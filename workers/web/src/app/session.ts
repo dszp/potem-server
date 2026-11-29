@@ -44,6 +44,25 @@ export interface LockRequester {
   request<T>(name: string, cb: () => Promise<T>): Promise<T>;
 }
 
+/**
+ * What an answer to POST /auth/logout means. handleLogout (src/bff/auth.ts)
+ * answers 204 with the cookie cleared, and a 401 {"error":"signed_out"} means
+ * no session was left: both are "confirmed". Any other 4xx or 5xx is the BFF
+ * refusing ("refused"): the session goes on. A redirect (the request is sent
+ * with `redirect: "manual"`, so it arrives as an opaqueredirect) or a 2xx
+ * other than 204 isn't the BFF's answer, for instance Cloudflare Access in
+ * front of it ("unconfirmed"), and counts like no answer at all.
+ */
+export async function logoutOutcome(res: Response): Promise<"confirmed" | "refused" | "unconfirmed"> {
+  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) return "unconfirmed";
+  if (res.status === 204) return "confirmed";
+  if (res.status === 401) {
+    const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+    return body?.error === "signed_out" ? "confirmed" : "refused";
+  }
+  return res.ok ? "unconfirmed" : "refused";
+}
+
 export interface SessionClient {
   /**
    * GET /bff/session, under the same cross-tab lock as a refresh: the BFF can
@@ -285,10 +304,15 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     async logout() {
       loggingOut = true;
       try {
-        const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER }).catch((e: unknown) => {
-          throw noAnswer(e);
-        });
-        if (!res.ok) throw new Error(`sign-out failed: ${res.status}`);
+        const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER, redirect: "manual" }).catch(
+          (e: unknown) => {
+            throw noAnswer(e);
+          },
+        );
+        const outcome = await logoutOutcome(res);
+        if (outcome === "refused") throw new Error(`sign-out failed: ${res.status}`);
+        // Not the BFF's answer: like no answer, the server's session may go on.
+        if (outcome === "unconfirmed") throw new NetworkError(new Error(`sign-out not confirmed: ${res.type === "opaqueredirect" ? "redirect" : res.status}`));
       } catch (e) {
         // No answer (offline): the person asked to sign out, so this device
         // keeps nothing; the server's session ends at its own deadline, or at
