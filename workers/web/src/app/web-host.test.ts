@@ -2,6 +2,7 @@ import { IDBFactory } from "fake-indexeddb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
 import { UPLOAD_TIMEOUT_MS, REQUEST_TIMEOUT_MS } from "./api.ts";
+import { readSavedStart } from "./start.ts";
 import { createWebHost } from "./web-host.ts";
 
 const json = (body: unknown, status = 200) =>
@@ -464,6 +465,41 @@ describe("createWebHost: openStorage", () => {
     for (const fn of fake.listeners.get("pointerdown") ?? []) fn(new Event("pointerdown"));
     await eventually(async () => (await read()) >= Date.now() + idleMs - 1000);
     stop();
+  });
+
+  it("a start whose saved deadlines passed but whose session answers signed in is not lapsed, and its outbox is re-keyed", async () => {
+    const first = storageSetup();
+    const opened1 = await first.host.openStorage();
+    const mutation = { id: "m1", at: "2026-11-29T09:00:00.000Z", op: "task.update", sid: "t1", fields: { title: "Kept" } } as never;
+    await opened1.storage.commit({ rows: [{ kind: "list", id: "l1", seq: 1, deleted: false, data: { name: "L" } } as never], cursor: "c1", complete: true, putMutations: [{ mutation, state: "unsent" }] });
+    const past = Date.now() - 1000;
+    await opened1.storage.setMeta("deadlines", JSON.stringify({ endsAt: past, idleEnd: past, idleMs: 60_000 }));
+
+    // The next page: the person signed in again, so the session carries a new data_key.
+    const NEW_KEY = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+    const { host } = setup({
+      localStorage: () => first.ls,
+      indexedDB: () => first.idb,
+      answer: (url) => {
+        const now = Math.floor(Date.now() / 1000);
+        if (url === "/bff/session") return json({ signed_in: true, expires_at: now + 3600, idle_minutes: 60, refresh_at: now + 1800, now, data_key: NEW_KEY });
+        if (url === "/bff/api/sync/info") return json({ server_id: "srv-w", timezone: "UTC", capabilities: {} });
+        return json({});
+      },
+    });
+    const opened = await host.openStorage();
+    expect(opened.offline).toBe(true);
+    const start = await readSavedStart(opened, Date.now());
+    expect(start.lapsed).toBe(false);
+    expect(start.saved).toBeUndefined();
+    expect(start.outbox?.map((m) => m.mutation.id)).toEqual(["m1"]);
+    expect(host.session.signOutReason).toBeNull();
+    expect(await opened.keyCheck).toEqual({ status: "rekeyed" });
+    // Readable under the new key, without the rows or the earlier sign-in's deadlines.
+    const stored = await opened.storage.load();
+    expect(stored.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
+    expect(stored.rows).toEqual([]);
+    expect(await opened.storage.meta("deadlines")).toBeNull();
   });
 
   it("expire() ends the session as expired without telling the other tabs", async () => {

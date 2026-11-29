@@ -49,11 +49,14 @@ function memoryStorage(initial: Record<string, string> = {}) {
 function fakeSession() {
   const listeners: Array<(reason: SignOutReason) => void> = [];
   return {
+    signOutReason: null as SignOutReason | null,
     onSignedOut(cb: (reason: SignOutReason) => void) {
       listeners.push(cb);
       return () => void listeners.splice(listeners.indexOf(cb), 1);
     },
     end(reason: SignOutReason) {
+      if (this.signOutReason !== null) return;
+      this.signOutReason = reason;
       for (const cb of [...listeners]) cb(reason);
     },
   };
@@ -74,6 +77,8 @@ function setup(
     upload?: (taskId: string) => Promise<Response>;
     initial?: readonly StoredMutation[];
     ready?: () => Promise<void>;
+    /** The session ended before editing was created. */
+    endedBefore?: SignOutReason;
   } = {},
 ) {
   const store = new MirrorStore();
@@ -102,6 +107,7 @@ function setup(
     for (const fn of [...pulledHooks]) fn();
   };
   const session = fakeSession();
+  if (opts.endedBefore) session.end(opts.endedBefore);
   const storage = opts.prefs === undefined ? memoryStorage() : opts.prefs;
   let n = 0;
   const editing = createEditing({
@@ -555,6 +561,31 @@ describe("createEditing: an expired session", () => {
     expect(editing.outbox.pending()).toEqual([]);
     expect(editing.discarded()).toBe(1);
     expect(editing.lapsed()).toBe(true);
+  });
+
+  it("a session that expired before editing was created still resets the rows and counts the kept edits", async () => {
+    const kept = memorySyncStorage();
+    const saved: StoredMutation = { mutation: { id: "m1", at: "2026-11-27T09:00:00.000Z", op: "task.update", sid: "t1", fields: { title: "A" } }, state: "unsent" };
+    await kept.commit({ rows: [list("L9")], cursor: "c1", complete: true, putMutations: [saved] });
+    const { editing, posted } = setup({ syncStorage: kept, initial: [saved], endedBefore: "expired" });
+    await tick();
+    const after = await kept.load();
+    expect(after.rows).toEqual([]);
+    expect(after.complete).toBe(false);
+    expect(after.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
+    expect(editing.lapsedEdits()).toBe(1);
+    expect(editing.discarded()).toBe(1);
+    await editing.outbox.flush().catch(() => undefined);
+    expect(posted).toEqual([]);
+  });
+
+  it("a session signed out before editing was created still erases the storage", async () => {
+    const kept = memorySyncStorage();
+    await kept.commit({ rows: [list("L9")], cursor: "c1", complete: true });
+    const { editing } = setup({ syncStorage: kept, endedBefore: "signed_out" });
+    await tick();
+    expect(await kept.load()).toEqual({ cursor: null, complete: false, rows: [], outbox: [] });
+    expect(editing.discarded()).toBe(0);
   });
 
   it("an expired session marks the sync incomplete, so the next start pulls in full instead of from the kept cursor", async () => {

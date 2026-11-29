@@ -52,6 +52,11 @@ function useApp(): AppDeps {
 
 type State = StartState | { status: "signed_out" };
 
+/** What the page shows until its tasks are there: also main.tsx's, while storage opens. */
+export function LoadingPage() {
+  return <p className="status-page">Loading your tasks…</p>;
+}
+
 export function App() {
   const { host, loader, gate, connectivity } = useApp();
   const { session } = host;
@@ -123,7 +128,7 @@ export function App() {
 
   switch (status) {
     case "loading":
-      return <p className="status-page">Loading your tasks…</p>;
+      return <LoadingPage />;
     case "signed_out":
       return <SignedOut />;
     case "error":

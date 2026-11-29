@@ -1,6 +1,10 @@
 // Offline state, and the session deadlines the page saves for an offline start.
 // Design: docs/superpowers/specs/2026-11-29-web-m5-offline-design.md,
 // "A lapsed session" and "Offline in the UI".
+//
+// The rule for the saved deadlines: they only decide whether saved rows may
+// show before the network answers. Only the BFF ends the session, or no answer
+// at all once they have passed (or none were saved).
 
 /**
  * When this session ends, in epoch milliseconds on this device's clock: the
@@ -22,7 +26,7 @@ export function lapsedAt(d: Deadlines, now: number): boolean {
   return now >= d.endsAt || now >= d.idleEnd;
 }
 
-/** The saved deadlines, or null for a missing or malformed value (which doesn't lapse a session). */
+/** The saved deadlines, or null for a missing or malformed value (which an offline start treats as passed). */
 export function parseDeadlines(raw: string | null): Deadlines | null {
   if (raw === null) return null;
   let v: unknown;

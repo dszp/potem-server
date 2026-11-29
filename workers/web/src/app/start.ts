@@ -114,29 +114,39 @@ export function createStorageGate(deps: StorageGateDeps): StorageGate {
 }
 
 /**
- * What the loader and the outbox start from. An offline open past a saved
- * session deadline (offline.ts) has no live session to ask, so it is lapsed:
- * the rows are left out (`saved` is undefined), so none reach the mirror,
- * while the outbox is still returned, to be counted and kept for the next
- * sign-in. The caller then ends the session as "expired", once editing is
- * listening for it.
+ * What the loader and the outbox start from. An offline open shows its saved
+ * rows before the network answers only while the saved session deadlines
+ * (offline.ts) say the session is live; missing or unreadable deadlines say
+ * nothing, so they count as passed. Past them, the start asks the network
+ * (opened.recheck()) before deciding:
+ *
+ * - The session answered with a key ("same" or "rekeyed"): not lapsed. The
+ *   rows are still left out (`saved` is undefined), so the loader pulls in
+ *   full and resets the stored rows.
+ * - Any other answer, or none: lapsed. The rows are left out, the outbox is
+ *   returned, to be counted and kept for the next sign-in, and the caller ends
+ *   the session as "expired", once editing is listening for it.
+ *
+ * The caller shows a loading state while this runs: the recheck can wait on
+ * the network.
  */
 export async function readSavedStart(
-  opened: Pick<OpenedStorage, "storage" | "saved" | "offline"> | null,
+  opened: Pick<OpenedStorage, "storage" | "saved" | "offline" | "recheck"> | null,
   now: number,
 ): Promise<{ saved: SavedSync | undefined; outbox: readonly StoredMutation[] | undefined; lapsed: boolean }> {
   if (!opened) return { saved: undefined, outbox: undefined, lapsed: false };
   const { outbox } = opened.saved;
-  let lapsed = false;
   if (opened.offline) {
     const deadlines = parseDeadlines(await opened.storage.meta(DEADLINES_META).catch(() => null));
-    lapsed = deadlines !== null && lapsedAt(deadlines, now);
+    if (deadlines === null || lapsedAt(deadlines, now)) {
+      const c = await opened.recheck().catch((): KeyCheck => ({ status: "failed" }));
+      return { saved: undefined, outbox, lapsed: c.status !== "same" && c.status !== "rekeyed" };
+    }
   }
-  if (lapsed) return { saved: undefined, outbox, lapsed };
   // The last /sync/info, so an offline page has the owner's zone and the capabilities.
   const info = await opened.storage.meta(INFO_META).catch(() => null);
   const { cursor, complete, rows } = opened.saved;
-  return { saved: { cursor, complete, rows, info }, outbox, lapsed };
+  return { saved: { cursor, complete, rows, info }, outbox, lapsed: false };
 }
 
 /** What the page shows while it starts. The signed-out state comes from the session's own listener. */

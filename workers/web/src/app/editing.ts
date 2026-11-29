@@ -12,7 +12,7 @@ import type { MirrorStore } from "../sync/store.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
 import { type Loader, canArrangeLists, myDayDueToday } from "./loader.ts";
 import { type Uploader, createUploader } from "./uploads.ts";
-import { type ApiFetch, type Prefs, type Session, SignedOutError, type Transport } from "./host.ts";
+import { type ApiFetch, type Prefs, type Session, type SignOutReason, SignedOutError, type Transport } from "./host.ts";
 
 /** The prefs key for this install's client_id (SYNC-API §5.1). Not sensitive. */
 export const CLIENT_ID_KEY = "potem.client_id";
@@ -130,7 +130,8 @@ export interface EditingDeps {
   api: ApiFetch;
   store: MirrorStore;
   loader: Pick<Loader, "pullAfter" | "today" | "info" | "onPulled">;
-  session: Pick<Session, "onSignedOut">;
+  /** A session that has already ended (its answer came before editing existed) is handled as soon as editing is created. */
+  session: Pick<Session, "onSignedOut" | "signOutReason">;
   /** The host's prefs, or null when it has none. */
   prefs: Prefs | null;
   /** Where the outbox writes each mutation's state; erased on an explicit sign-out, its rows reset when the session expires. */
@@ -362,7 +363,7 @@ export function createEditing(deps: EditingDeps): Editing {
   // An expired session is the same account's to resume: the outbox stops
   // without a storage write, so its stored edits wait for the next sign-in,
   // and only the rows are reset, so a reload before then can't show them.
-  const stopListening = session.onSignedOut((reason) => {
+  const onEnded = (reason: SignOutReason) => {
     if (reason === "signed_out") {
       discarded = outbox.discard() + uploads.drop();
       erased = true;
@@ -377,7 +378,11 @@ export function createEditing(deps: EditingDeps): Editing {
     // complete: false, because a kept cursor over no rows would make the next
     // start pull incrementally into an empty mirror; it does a full sync instead.
     deps.syncStorage.commit({ reset: true, rows: [], complete: false }).catch((e: unknown) => console.warn("sync storage reset failed", e));
-  });
+  };
+  const stopListening = session.onSignedOut(onEnded);
+  // An end that came before this listener (a signed-out answer while storage
+  // opened) has already run the other listeners: run this one now.
+  if (session.signOutReason !== null) onEnded(session.signOutReason);
   // After sign-out an edit has nowhere to go (the store is sealed and the
   // outbox stopped); queuing it would only miscount what was lost.
   const guarded = { enqueue: (m: Parameters<Outbox["enqueue"]>[0]) => (discarded === null ? outbox.enqueue(m) : null) };

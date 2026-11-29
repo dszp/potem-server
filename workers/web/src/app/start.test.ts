@@ -429,7 +429,7 @@ describe("an offline start and its saved deadlines", () => {
   const mutation: Mutation = { id: "m1", at: "2026-11-26T09:00:00.000Z", op: "task.update", sid: "t1", fields: { title: "Saved" } };
   const NOW = Date.parse("2026-11-29T12:00:00Z");
 
-  async function opened(over: { offline: boolean; deadlines?: unknown }) {
+  async function opened(over: { offline: boolean; deadlines?: unknown; network?: KeyCheck }) {
     const storage = memoryStorage();
     if (over.deadlines !== undefined) await storage.setMeta("deadlines", JSON.stringify(over.deadlines));
     await storage.setMeta("info", JSON.stringify({ serverId: "s", timezone: "UTC", capabilities: {} }));
@@ -437,6 +437,8 @@ describe("an offline start and its saved deadlines", () => {
       storage,
       offline: over.offline,
       saved: { cursor: "7", complete: true, rows: [list("saved")], outbox: [{ mutation, state: "unsent" as const }] },
+      // What the network says when the start asks: by default, nothing.
+      recheck: vi.fn(async (): Promise<KeyCheck> => over.network ?? { status: "unchecked", cause: "network" }),
     };
   }
 
@@ -449,11 +451,44 @@ describe("an offline start and its saved deadlines", () => {
     expect(r.outbox).toHaveLength(1);
   });
 
-  it("an offline start with no saved deadlines hydrates (nothing says it lapsed)", async () => {
-    const r = await readSavedStart(await opened({ offline: true }), NOW);
-    expect(r.lapsed).toBe(false);
-    expect(r.saved?.rows).toHaveLength(1);
+  it("an offline start with no saved deadlines and no answer is lapsed: nothing says the session is live", async () => {
+    const o = await opened({ offline: true });
+    const r = await readSavedStart(o, NOW);
+    expect(o.recheck).toHaveBeenCalled();
+    expect(r.lapsed).toBe(true);
+    expect(r.saved).toBeUndefined();
+    expect(r.outbox).toHaveLength(1);
   });
+
+  it("an offline start with unreadable deadlines is lapsed too", async () => {
+    const r = await readSavedStart(await opened({ offline: true, deadlines: "soon" }), NOW);
+    expect(r.lapsed).toBe(true);
+    expect(r.saved).toBeUndefined();
+  });
+
+  it("an offline start inside its deadlines doesn't ask the network before it shows the rows", async () => {
+    const o = await opened({ offline: true, deadlines: { endsAt: NOW + 1000, idleEnd: NOW + 1000, idleMs: 1000 } });
+    await readSavedStart(o, NOW);
+    expect(o.recheck).not.toHaveBeenCalled();
+  });
+
+  for (const status of ["same", "rekeyed"] as const) {
+    it(`a start past its deadlines whose session answers (${status}) is not lapsed, and starts without the rows`, async () => {
+      const o = await opened({ offline: true, deadlines: { endsAt: NOW - 1, idleEnd: NOW - 1, idleMs: 1000 }, network: { status } });
+      const r = await readSavedStart(o, NOW);
+      expect(r.lapsed).toBe(false);
+      // Not shown before the network: the loader pulls in full and resets the stored rows.
+      expect(r.saved).toBeUndefined();
+      expect(r.outbox).toHaveLength(1);
+    });
+  }
+
+  for (const network of [{ status: "unchecked", cause: "server" }, { status: "failed" }, { status: "wrong_server", from: "a", to: "b", unsent: 0, switched: true }] as KeyCheck[]) {
+    it(`a start past its deadlines is lapsed when the check says ${network.status}${"cause" in network ? ` (${network.cause})` : ""}`, async () => {
+      const o = await opened({ offline: true, deadlines: { endsAt: NOW - 1, idleEnd: NOW - 1, idleMs: 1000 }, network });
+      expect((await readSavedStart(o, NOW)).lapsed).toBe(true);
+    });
+  }
 
   it("an online start ignores the deadlines: the BFF has just answered", async () => {
     const r = await readSavedStart(await opened({ offline: false, deadlines: { endsAt: NOW - 1, idleEnd: NOW - 1, idleMs: 1000 } }), NOW);

@@ -4,7 +4,7 @@ import "./styles.css";
 import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { createActiveTab, stepAside } from "./active-tab.ts";
-import { App, AppContext, type AppDeps } from "./App.tsx";
+import { App, AppContext, type AppDeps, LoadingPage } from "./App.tsx";
 import { blockStrayFileDrops } from "./drag.ts";
 import { dirtyEditors } from "./edit-session.ts";
 import { createEditing, flushWithin, mayReloadSilently, warnOnLeave, watchOnline } from "./editing.ts";
@@ -76,11 +76,15 @@ async function start(): Promise<void> {
     showElsewhere();
     return;
   }
+  // Shown while storage opens: without a stored key that waits on the network,
+  // and so does a saved session whose deadlines passed (readSavedStart).
+  root.render(<LoadingPage />);
   const store = new MirrorStore();
   const host = createWebHost({ win: window, store });
   const opened = await openSaved(host);
   const syncStorage = opened?.storage ?? memoryStorage();
-  // An offline open past the saved session deadlines hydrates no rows (readSavedStart).
+  // An offline open past the saved session deadlines hydrates no rows, and is
+  // lapsed unless the session answers (readSavedStart).
   const { saved, outbox: savedOutbox, lapsed } = await readSavedStart(opened, Date.now());
   const connectivity = createConnectivity({ win: window });
   const loader = createLoader(host.transport.api, store, host.session, syncStorage, saved, (r) => connectivity.reportPull(r));
@@ -123,7 +127,9 @@ async function start(): Promise<void> {
     e.preventDefault();
     e.returnValue = "";
   });
-  // After editing listens, so its count of kept edits is set: the lapsed screen says how many wait.
+  // After editing listens, so its count of kept edits is set: the lapsed screen
+  // says how many wait. A session the recheck found signed out has ended
+  // already, and editing handled that when it was created.
   if (lapsed) host.session.expire();
   watchOnline(editing.outbox, window);
   blockStrayFileDrops(window);
