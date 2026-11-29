@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { FeedChange, FeedList, FeedTask } from "../sync/feed.ts";
 import type { Mutation, SendResult } from "../sync/mutation.ts";
+import { type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError } from "./api.ts";
 import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, watchOnline } from "./editing.ts";
@@ -67,6 +68,7 @@ function setup(
   opts: {
     answer?: (body: Posted["body"]) => Response | Promise<Response>;
     storage?: ReturnType<typeof memoryStorage> | null;
+    syncStorage?: SyncStorage;
     pull?: (store: MirrorStore) => void;
     upload?: (taskId: string) => Promise<Response>;
   } = {},
@@ -104,7 +106,8 @@ function setup(
     store,
     loader,
     session,
-    storage,
+    prefs: storage,
+    syncStorage: opts.syncStorage ?? memorySyncStorage(),
     random: () => `u${++n}`,
     now: () => new Date("2026-11-27T12:00:00.000Z"),
     schedule: () => () => {}, // timers never fire; tests flush
@@ -133,6 +136,28 @@ describe("createEditing: send", () => {
     editing.edits.rename("t1", "New");
     await editing.outbox.flush();
     expect(loader.pullAfter).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("createEditing: sync storage", () => {
+  it("writes each edit to the sync storage, and warns and still sends when a write fails", async () => {
+    const kept = memorySyncStorage();
+    const first = setup({ syncStorage: kept });
+    first.editing.edits.rename("t1", "A");
+    await new Promise<void>((r) => setTimeout(r, 0));
+    expect((await kept.load()).outbox.map((m) => m.state)).toEqual(["unsent"]);
+
+    const boom = new Error("disk full");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { editing, posted } = setup({ syncStorage: { ...memorySyncStorage(), commit: () => Promise.reject(boom) } });
+      editing.edits.rename("t1", "B");
+      await editing.outbox.flush();
+      expect(posted).toHaveLength(1);
+      expect(warn).toHaveBeenCalledWith("outbox storage write failed", boom);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -275,7 +300,8 @@ describe("createEditing: overlay", () => {
       store,
       loader: { today: () => "2026-11-26", pullAfter: async () => {}, info: () => null, onPulled: () => () => {} },
       session: fakeSession(),
-      storage: null,
+      prefs: null,
+      syncStorage: memorySyncStorage(),
       random: () => "u",
       now: () => new Date(),
       schedule: () => () => {},

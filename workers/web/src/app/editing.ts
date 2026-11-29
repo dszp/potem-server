@@ -5,6 +5,7 @@
 
 import type { Mutation, Op, SendResult } from "../sync/mutation.ts";
 import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
+import type { SyncStorage } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError, sendUpload } from "./api.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
@@ -86,7 +87,9 @@ export interface EditingDeps {
   loader: Pick<Loader, "pullAfter" | "today" | "info" | "onPulled">;
   session: Pick<SessionClient, "onSignedOut">;
   /** localStorage, or null when the browser has none. */
-  storage: KeyValueStorage | null;
+  prefs: KeyValueStorage | null;
+  /** Where the outbox writes each mutation's state. */
+  syncStorage: SyncStorage;
   random?: () => string;
   now?: () => Date;
   schedule?: (fn: () => void, ms: number) => Cancel;
@@ -186,7 +189,7 @@ const platformSchedule = (fn: () => void, ms: number): Cancel => {
 export function createEditing(deps: EditingDeps): Editing {
   const { bff, store, loader, session } = deps;
   const random = deps.random ?? (() => crypto.randomUUID());
-  const id = clientId(deps.storage, random);
+  const id = clientId(deps.prefs, random);
 
   const schedule = deps.schedule ?? platformSchedule;
   const outbox = createOutbox({
@@ -200,6 +203,8 @@ export function createEditing(deps: EditingDeps): Editing {
     schedule,
     isSignedOut: (err) => err instanceof SignedOutError,
     isPermanent: (err) => err instanceof MutationsHttpError && PERMANENT.has(err.status),
+    storage: deps.syncStorage,
+    onStorageError: (e) => console.warn("outbox storage write failed", e),
   });
 
   // The store's PendingContext. The default list is kept through a resync's

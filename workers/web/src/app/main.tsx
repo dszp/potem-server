@@ -35,7 +35,15 @@ try {
 const uploadBff = createBffFetch(withTimeout((input, init) => fetch(input, init), UPLOAD_TIMEOUT_MS), session);
 // Created before the app renders: its sign-out listener must run before the
 // app's, so the signed-out screen can show how many edits were not sent.
-const editing = createEditing({ bff, store, loader, session, storage, upload: (req) => sendUpload(uploadBff, req) });
+const editing = createEditing({
+  bff,
+  store,
+  loader,
+  session,
+  prefs: storage,
+  syncStorage,
+  upload: (req) => sendUpload(uploadBff, req),
+});
 // Closing or reloading the tab while edits or uploads wait to be sent, or
 // while an edit box holds a change it hasn't saved, asks first: the outbox
 // and the uploader live in memory only, and unloading doesn't unmount the
