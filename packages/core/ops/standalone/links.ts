@@ -1,10 +1,10 @@
-// Local forms of ops/links.ts: the same names and signatures, writing the index
+// Standalone forms of ops/links.ts: the same names and signatures, writing the index
 // alone. A link keeps its url, title, application name and external id.
 import type { LinkedResource } from "../../graph/types";
 import type { OpsContext } from "../context";
 import type { LinkResult } from "../links";
 import { err, ok, type ToolResult } from "../result";
-import { applyLocal, mintSid } from "./common";
+import { applyStandalone, mintSid } from "./common";
 import { rowToLink } from "./reads";
 
 async function storedLink(ctx: OpsContext, task_id: string, link_id: string): Promise<LinkedResource | null> {
@@ -34,7 +34,7 @@ export function createLink(
   return ctx.writes.run(async () => {
     const task = await ctx.index.getTaskRow(task_id);
     if (!task || task.list_id !== list_id) return err("task_not_found", { list_id, task_id });
-    const r = await applyLocal(ctx, {
+    const r = await applyStandalone(ctx, {
       op: "link.create", sid: input.sid ?? mintSid(), task: task_id, url: input.web_url ?? "", title: input.display_name ?? "",
       application_name: input.application_name,
       ...(input.external_id !== undefined ? { external_id: input.external_id } : {}),
@@ -61,7 +61,7 @@ export function updateLink(
   const { list_id, task_id, resource_id } = input;
   return ctx.writes.run(async () => {
     if (!(await linkIn(ctx, list_id, task_id, resource_id))) return err("linked_resource_not_found", { list_id, task_id, resource_id });
-    const r = await applyLocal(ctx, {
+    const r = await applyStandalone(ctx, {
       op: "link.update",
       link: resource_id,
       ...(input.web_url !== undefined ? { url: input.web_url ?? "" } : {}),
@@ -81,7 +81,7 @@ export function deleteLink(
   const { list_id, task_id, resource_id } = input;
   return ctx.writes.run(async () => {
     if (!(await linkIn(ctx, list_id, task_id, resource_id))) return err("linked_resource_not_found", { list_id, task_id, resource_id });
-    const r = await applyLocal(ctx, { op: "link.delete", link: resource_id });
+    const r = await applyStandalone(ctx, { op: "link.delete", link: resource_id });
     return r.ok ? ok({ list_id, task_id, resource_id }) : err("linked_resource_not_found", { list_id, task_id, resource_id });
   });
 }

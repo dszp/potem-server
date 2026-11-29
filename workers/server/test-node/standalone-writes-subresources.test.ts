@@ -1,4 +1,4 @@
-// applyLocal for steps, links, My Day and attachments (local mode): each change
+// applyStandalone for steps, links, My Day and attachments (standalone mode): each change
 // goes through the real triggers, and the assertions read the change feed.
 import { describe, it, expect } from "vitest";
 import { openDatabase } from "../src/hosts/node/sqlite-db";
@@ -10,14 +10,14 @@ const vars = {
   MS_CLIENT_ID: "client",
   MS_CLIENT_SECRET: "test-secret",
   OWNER_EMAIL: "owner@example.com",
-  SYNC_SOURCE: "local",
+  SYNC_SOURCE: "standalone",
 };
 const NOW = Date.UTC(2026, 10, 28, 15, 0, 0);
 
 async function index() {
   const { core } = await prepareNodeEnv(openDatabase(":memory:"), vars);
-  await core.applyLocal({ op: "list.create", sid: "list-example-1", name: "Example" });
-  await core.applyLocal({
+  await core.applyStandalone({ op: "list.create", sid: "list-example-1", name: "Example" });
+  await core.applyStandalone({
     op: "task.create", sid: "task-example-1", list: "list-example-1",
     fields: { title: "Write report" }, order: "2026-11-28T10:00:00Z", now_ms: NOW,
   });
@@ -36,9 +36,9 @@ const feedTask = (core: Core, sid = "task-example-1"): FeedTask => {
   return (c as { data: FeedTask }).data;
 };
 const addStep = (core: Core, sid: string, title = "Draft", checked = false, now = NOW) =>
-  core.applyLocal({ op: "step.create", sid, task: "task-example-1", title, checked, now_ms: now });
+  core.applyStandalone({ op: "step.create", sid, task: "task-example-1", title, checked, now_ms: now });
 
-describe("applyLocal: steps", () => {
+describe("applyStandalone: steps", () => {
   it("step create, check, rename, delete reach the feed", async () => {
     const core = await index();
     const c0 = pull(core, null).cursor;
@@ -50,18 +50,18 @@ describe("applyLocal: steps", () => {
     });
 
     const later = NOW + 60_000;
-    await core.applyLocal({ op: "step.update", step: "step-example-1", checked: true, now_ms: later });
+    await core.applyStandalone({ op: "step.update", step: "step-example-1", checked: true, now_ms: later });
     expect(feedTask(core).steps[0]).toMatchObject({ checked: true, checked_at: new Date(later).toISOString() });
-    await core.applyLocal({ op: "step.update", step: "step-example-1", title: "Draft v2", now_ms: later });
+    await core.applyStandalone({ op: "step.update", step: "step-example-1", title: "Draft v2", now_ms: later });
     expect(feedTask(core).steps[0]).toMatchObject({ title: "Draft v2", checked: true });
-    await core.applyLocal({ op: "step.update", step: "step-example-1", checked: false, now_ms: later });
+    await core.applyStandalone({ op: "step.update", step: "step-example-1", checked: false, now_ms: later });
     expect(feedTask(core).steps[0]).toMatchObject({ checked: false, checked_at: null });
 
-    await core.applyLocal({ op: "step.order", step: "step-example-1", order: "2026-11-28T11:00:00Z" });
+    await core.applyStandalone({ op: "step.order", step: "step-example-1", order: "2026-11-28T11:00:00Z" });
     expect(feedTask(core).steps[0].order).toBe("2026-11-28T11:00:00Z");
 
     const c1 = pull(core, null).cursor;
-    expect(await core.applyLocal({ op: "step.delete", step: "step-example-1" })).toEqual({ ok: true, key: "step-example-1" });
+    expect(await core.applyStandalone({ op: "step.delete", step: "step-example-1" })).toEqual({ ok: true, key: "step-example-1" });
     expect(feedTask(core).steps).toEqual([]);
     expect(pull(core, c1).changes.map((c) => c.id)).toContain("task-example-1");
   });
@@ -70,13 +70,13 @@ describe("applyLocal: steps", () => {
     const core = await index();
     await addStep(core, "step-example-1");
     await addStep(core, "step-example-2", "Review");
-    await core.applyLocal({ op: "step.delete", step: "step-example-1" });
+    await core.applyStandalone({ op: "step.delete", step: "step-example-1" });
     expect(feedTask(core).steps).toHaveLength(1);
-    await core.applyLocal({ op: "step.delete", step: "step-example-2" });
+    await core.applyStandalone({ op: "step.delete", step: "step-example-2" });
     expect(feedTask(core).steps).toHaveLength(0);
-    expect(await core.applyLocal({ op: "step.update", step: "nope", title: "x", now_ms: NOW })).toMatchObject({ ok: false, reason: "not_found" });
-    expect(await core.applyLocal({ op: "step.delete", step: "nope" })).toMatchObject({ ok: false, reason: "not_found" });
-    expect(await core.applyLocal({ op: "step.create", sid: "s", task: "nope", title: "x", checked: false, now_ms: NOW })).toMatchObject({ ok: false, reason: "not_found" });
+    expect(await core.applyStandalone({ op: "step.update", step: "nope", title: "x", now_ms: NOW })).toMatchObject({ ok: false, reason: "not_found" });
+    expect(await core.applyStandalone({ op: "step.delete", step: "nope" })).toMatchObject({ ok: false, reason: "not_found" });
+    expect(await core.applyStandalone({ op: "step.create", sid: "s", task: "nope", title: "x", checked: false, now_ms: NOW })).toMatchObject({ ok: false, reason: "not_found" });
     expect(await addStep(core, "step-example-3")).toMatchObject({ ok: true });
     expect(await addStep(core, "step-example-3")).toEqual({ ok: false, reason: "sid_in_use" });
   });
@@ -84,7 +84,7 @@ describe("applyLocal: steps", () => {
   it("a completed task keeps its steps", async () => {
     const core = await index();
     await addStep(core, "step-example-1");
-    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW });
+    await core.applyStandalone({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW });
     expect(feedTask(core)).toMatchObject({ status: "completed", steps: [{ id: "step-example-1", title: "Draft" }] });
   });
 
@@ -95,44 +95,44 @@ describe("applyLocal: steps", () => {
   });
 });
 
-describe("applyLocal: My Day", () => {
+describe("applyStandalone: My Day", () => {
   it("myday writes only the keys given", async () => {
     const core = await index();
-    await core.applyLocal({ op: "myday", task: "task-example-1", committed_order: "2026-11-28T05:58:49Z" });
+    await core.applyStandalone({ op: "myday", task: "task-example-1", committed_order: "2026-11-28T05:58:49Z" });
     expect(feedTask(core).my_day).toEqual({ committed_day: null, committed_order: "2026-11-28T05:58:49Z", postponed_day: null });
-    await core.applyLocal({ op: "myday", task: "task-example-1", committed_day: "2026-11-28" });
+    await core.applyStandalone({ op: "myday", task: "task-example-1", committed_day: "2026-11-28" });
     expect(feedTask(core).my_day).toEqual({ committed_day: "2026-11-28", committed_order: "2026-11-28T05:58:49Z", postponed_day: null });
-    await core.applyLocal({ op: "myday", task: "task-example-1", committed_day: null, postponed_day: "2026-11-28" });
+    await core.applyStandalone({ op: "myday", task: "task-example-1", committed_day: null, postponed_day: "2026-11-28" });
     expect(feedTask(core).my_day).toEqual({ committed_day: null, committed_order: "2026-11-28T05:58:49Z", postponed_day: "2026-11-28" });
-    expect(await core.applyLocal({ op: "myday", task: "nope" })).toMatchObject({ ok: false, reason: "not_found" });
+    expect(await core.applyStandalone({ op: "myday", task: "nope" })).toMatchObject({ ok: false, reason: "not_found" });
   });
 });
 
-describe("applyLocal: links", () => {
+describe("applyStandalone: links", () => {
   it("link create/update/delete", async () => {
     const core = await index();
-    expect(await core.applyLocal({ op: "link.create", sid: "link-example-1", task: "task-example-1", url: "https://example.com/a", title: "Spec" }))
+    expect(await core.applyStandalone({ op: "link.create", sid: "link-example-1", task: "task-example-1", url: "https://example.com/a", title: "Spec" }))
       .toEqual({ ok: true, key: "link-example-1" });
     expect(feedTask(core).links).toMatchObject([{ id: "link-example-1", url: "https://example.com/a", title: "Spec" }]);
-    await core.applyLocal({ op: "link.update", link: "link-example-1", title: "Spec v2" });
+    await core.applyStandalone({ op: "link.update", link: "link-example-1", title: "Spec v2" });
     expect(feedTask(core).links[0]).toMatchObject({ url: "https://example.com/a", title: "Spec v2" });
-    await core.applyLocal({ op: "link.update", link: "link-example-1", url: "https://example.com/b" });
+    await core.applyStandalone({ op: "link.update", link: "link-example-1", url: "https://example.com/b" });
     expect(feedTask(core).links[0]).toMatchObject({ url: "https://example.com/b", title: "Spec v2" });
-    await core.applyLocal({ op: "link.delete", link: "link-example-1" });
+    await core.applyStandalone({ op: "link.delete", link: "link-example-1" });
     expect(feedTask(core).links).toEqual([]);
-    expect(await core.applyLocal({ op: "link.delete", link: "link-example-1" })).toMatchObject({ ok: false, reason: "not_found" });
-    expect(await core.applyLocal({ op: "link.create", sid: "l", task: "nope", url: "https://example.com", title: "t" })).toMatchObject({ ok: false, reason: "not_found" });
+    expect(await core.applyStandalone({ op: "link.delete", link: "link-example-1" })).toMatchObject({ ok: false, reason: "not_found" });
+    expect(await core.applyStandalone({ op: "link.create", sid: "l", task: "nope", url: "https://example.com", title: "t" })).toMatchObject({ ok: false, reason: "not_found" });
   });
 });
 
-describe("applyLocal: attachments", () => {
+describe("applyStandalone: attachments", () => {
   it("attachment.create shows in the task's attachments", async () => {
     const core = await index();
-    expect(await core.applyLocal({ op: "attachment.create", sid: "att-example-1", task: "task-example-1", name: "notes.txt", size: 12, content_type: "text/plain" }))
+    expect(await core.applyStandalone({ op: "attachment.create", sid: "att-example-1", task: "task-example-1", name: "notes.txt", size: 12, content_type: "text/plain" }))
       .toEqual({ ok: true, key: "att-example-1" });
     expect(feedTask(core).attachments).toEqual([{ id: "att-example-1", name: "notes.txt", size: 12, content_type: "text/plain" }]);
-    expect(await core.applyLocal({ op: "attachment.delete", attachment: "att-example-1" })).toEqual({ ok: true, key: "att-example-1" });
+    expect(await core.applyStandalone({ op: "attachment.delete", attachment: "att-example-1" })).toEqual({ ok: true, key: "att-example-1" });
     expect(feedTask(core).attachments).toEqual([]);
-    expect(await core.applyLocal({ op: "attachment.delete", attachment: "att-example-1" })).toMatchObject({ ok: false, reason: "not_found" });
+    expect(await core.applyStandalone({ op: "attachment.delete", attachment: "att-example-1" })).toMatchObject({ ok: false, reason: "not_found" });
   });
 });

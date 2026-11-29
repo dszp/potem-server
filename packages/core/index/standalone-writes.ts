@@ -1,5 +1,5 @@
-// Local mode writes (the index is the source of truth, no Microsoft calls).
-// applyLocalChange is a plain SQL function: IndexCore.applyLocal runs it inside
+// Standalone mode writes (the index is the source of truth, no Microsoft calls).
+// applyStandaloneChange is a plain SQL function: IndexCore.applyStandalone runs it inside
 // one #transact, so a change is either wholly in the feed or not at all. The
 // sync_log rows come from the existing triggers; this file only writes the
 // tables. Later tasks add task, step, link, My Day and attachment ops as more
@@ -8,7 +8,7 @@ import type { SqlDb } from "../ports";
 import type { UpdateTaskInput } from "../ops/tasks";
 import { toGraphDate, toGraphDateTime, zonedWallTimeToUtc } from "../util/dates";
 import type { PatternedRecurrence } from "../graph/types";
-import { nextOccurrence } from "../local/recurrence";
+import { nextOccurrence } from "../standalone/recurrence";
 import { bareDate } from "./change-feed";
 
 // What a client may set on a task: the update input without its addressing.
@@ -19,8 +19,8 @@ type RuleLink = { sid: string; url: string; title: string; application_name?: st
 // Graph mode (entity_map.graph_id holds the key either way).
 export type RowKey = string;
 
-export type LocalChange =
-  // order: the list's sidebar position. A local list always has one; only the
+export type StandaloneChange =
+  // order: the list's sidebar position. A standalone list always has one; only the
   // default list goes without (its null sort_key marks it, SYNC-API 10.4).
   | { op: "list.create"; sid: string; name: string; order?: string }
   | { op: "list.rename"; list: RowKey; name: string }
@@ -46,11 +46,11 @@ export type LocalChange =
   | { op: "attachment.create"; sid: string; task: RowKey; name: string; size: number; content_type: string }
   | { op: "attachment.delete"; attachment: RowKey };
 
-export type LocalResult =
+export type StandaloneResult =
   | { ok: true; key: RowKey }
-  | { ok: false; reason: "not_found" | "sid_in_use" | "not_local" | "invalid"; field?: string };
+  | { ok: false; reason: "not_found" | "sid_in_use" | "not_standalone" | "invalid"; field?: string };
 
-export interface LocalDeps {
+export interface StandaloneDeps {
   // Mints a sid for a row the op creates on its own (tasks, steps: Task 4).
   mintSid: () => string;
   nowMs?: number;
@@ -59,15 +59,15 @@ export interface LocalDeps {
 }
 
 // Thrown from inside a change to abort it after it has already written: the
-// transaction rolls back, and IndexCore.applyLocal turns this into the result.
-export class LocalAbort extends Error {
-  constructor(readonly result: LocalResult) {
-    super(`local change aborted: ${result.ok ? "ok" : result.reason}`);
+// transaction rolls back, and IndexCore.applyStandalone turns this into the result.
+export class StandaloneAbort extends Error {
+  constructor(readonly result: StandaloneResult) {
+    super(`standalone change aborted: ${result.ok ? "ok" : result.reason}`);
   }
 }
 
-const notFound = (field?: string): LocalResult => (field ? { ok: false, reason: "not_found", field } : { ok: false, reason: "not_found" });
-const invalid = (field: string): LocalResult => ({ ok: false, reason: "invalid", field });
+const notFound = (field?: string): StandaloneResult => (field ? { ok: false, reason: "not_found", field } : { ok: false, reason: "not_found" });
+const invalid = (field: string): StandaloneResult => ({ ok: false, reason: "invalid", field });
 
 const exists = (sql: SqlDb, table: string, col: string, key: string): boolean =>
   sql.exec(`SELECT 1 FROM ${table} WHERE ${col} = ?`, key).toArray().length > 0;
@@ -87,9 +87,9 @@ function claimSid(sql: SqlDb, kind: string, sid: string, nowMs: number): boolean
   return true;
 }
 
-// The default list a local index starts with: the apps and the web client
+// The default list a standalone index starts with: the apps and the web client
 // assume one exists (smart views add tasks to it). Keyed by its sid like every
-// local row, with no order (the default list's marker), written through the
+// standalone row, with no order (the default list's marker), written through the
 // same triggers so the feed carries it. A no-op when the index has any list.
 export const DEFAULT_LIST_NAME = "Tasks";
 export function insertDefaultList(sql: SqlDb, sid: string, nowMs: number): boolean {
@@ -204,7 +204,7 @@ function shiftReminder(ms: number, days: number, timeZone: string): number {
 // links and attachments do not. A sid the minter hands out twice aborts the
 // whole change, completion included.
 function insertNextInstance(
-  sql: SqlDb, deps: LocalDeps,
+  sql: SqlDb, deps: StandaloneDeps,
   done: { taskId: string; listId: string; order: string | null; cols: TaskColumns; nowMs: number },
 ): void {
   const c = done.cols;
@@ -216,7 +216,7 @@ function insertNextInstance(
   const dueMs = Date.parse(`${next.due}T00:00:00Z`);
   const days = Math.round((dueMs - Date.parse(`${base}T00:00:00Z`)) / 86_400_000);
   const sid = deps.mintSid();
-  if (!claimSid(sql, "task", sid, done.nowMs)) throw new LocalAbort({ ok: false, reason: "sid_in_use" });
+  if (!claimSid(sql, "task", sid, done.nowMs)) throw new StandaloneAbort({ ok: false, reason: "sid_in_use" });
   const cols: TaskColumns = {
     ...c,
     status: "notStarted", completed_at: null, start_at: null,
@@ -236,7 +236,7 @@ function insertNextInstance(
   // One ms apart: the feed orders steps by created_at, and minted sids are random.
   for (const [i, step] of steps.entries()) {
     const stepSid = deps.mintSid();
-    if (!claimSid(sql, "step", stepSid, done.nowMs)) throw new LocalAbort({ ok: false, reason: "sid_in_use" });
+    if (!claimSid(sql, "step", stepSid, done.nowMs)) throw new StandaloneAbort({ ok: false, reason: "sid_in_use" });
     sql.exec(
       "INSERT INTO checklist_items (item_id, task_id, list_id, display_name, is_checked, created_at, checked_at) VALUES (?, ?, ?, ?, 0, ?, NULL)",
       stepSid, sid, done.listId, step.display_name, done.nowMs + i,
@@ -262,7 +262,7 @@ type StepRow = { task_id: string; is_checked: number; checked_at: number | null 
 const stepRow = (sql: SqlDb, step: string): StepRow | undefined =>
   sql.exec<StepRow>("SELECT task_id, is_checked, checked_at FROM checklist_items WHERE item_id = ?", step).toArray()[0];
 
-export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDeps): LocalResult {
+export function applyStandaloneChange(sql: SqlDb, change: StandaloneChange, deps: StandaloneDeps): StandaloneResult {
   const nowMs = deps.nowMs ?? Date.now();
   switch (change.op) {
     case "list.create": {
@@ -338,7 +338,7 @@ export function applyLocalChange(sql: SqlDb, change: LocalChange, deps: LocalDep
       if (!claimSid(sql, "task", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
       const c = made.cols;
       // checklist_synced_at marks the steps, links and attachments as known:
-      // in local mode the index is the only copy.
+      // in standalone mode the index is the only copy.
       sql.exec(
         `INSERT INTO tasks (task_id, list_id, ${TASK_WRITE_COLUMNS.join(", ")}, created_at, modified_at,
            has_checklist, has_attachments, order_datetime, checklist_synced_at)

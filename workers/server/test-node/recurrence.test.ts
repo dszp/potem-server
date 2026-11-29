@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { nextOccurrence } from "@potem/core/local/recurrence";
+import { nextOccurrence } from "@potem/core/standalone/recurrence";
 import type { PatternedRecurrence } from "@potem/core/graph/types";
 
 const noEnd = { type: "noEnd", startDate: "2026-01-01" };

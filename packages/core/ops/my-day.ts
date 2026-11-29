@@ -4,7 +4,7 @@ import { findMyDayRowById, isIncompleteRow, myDaySlot, planMyDayMove, secondsToC
 import type { ReorderPosition } from "./position";
 import { orderToMs } from "./reorder";
 import { err, ok, type ToolResult } from "./result";
-import * as local from "./local/my-day";
+import * as standalone from "./standalone/my-day";
 
 // myday.add / myday.remove / myday.reorder (docs/SYNC-API.md section 5.2). My
 // Day is invisible to Graph: membership is the Substrate task's CommittedDay
@@ -44,7 +44,7 @@ export function addToMyDay(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; date?: string },
 ): Promise<ToolResult<MyDayResult>> {
-  if (ctx.source === "local") return local.addToMyDay(ctx, input);
+  if (ctx.source === "standalone") return standalone.addToMyDay(ctx, input);
   const { list_id, task_id } = input;
   return ctx.writes.run(async () => {
     const day = myDayDate(ctx, input.date);
@@ -79,7 +79,7 @@ export function removeFromMyDay(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; postponed_day?: string },
 ): Promise<ToolResult<{ list_id: string; task_id: string; task: SubstrateTask }>> {
-  if (ctx.source === "local") return local.removeFromMyDay(ctx, input);
+  if (ctx.source === "standalone") return standalone.removeFromMyDay(ctx, input);
   const { list_id, task_id, postponed_day } = input;
   return ctx.writes.run(async () => {
     const sub = await ctx.substrate();
@@ -117,7 +117,7 @@ export function reorderMyDayTask(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; date?: string; position: ReorderPosition },
 ): Promise<ToolResult<MyDayResult & { committed_order: string; respaced: number }>> {
-  if (ctx.source === "local") return local.reorderMyDayTask(ctx, input);
+  if (ctx.source === "standalone") return standalone.reorderMyDayTask(ctx, input);
   const { list_id, task_id, position } = input;
   return ctx.writes.run(async () => {
     const day = myDayDate(ctx, input.date);

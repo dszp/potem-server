@@ -1,4 +1,4 @@
-// Attachments in local mode: the bytes are in the blob store and nowhere else,
+// Attachments in standalone mode: the bytes are in the blob store and nowhere else,
 // and the index row is what makes them an attachment. There is no Graph
 // attachFile; a row and its blob are written together, or neither stays.
 // These take the pair of env and index the HTTP routes and the MCP tools both
@@ -9,7 +9,7 @@ import type { AppEnv, IndexBackend } from "../../ports";
 import { err, ok, type ToolResult } from "../result";
 import { mintSid } from "./common";
 
-type Deps = { env: Pick<AppEnv, "BLOBS">; index: Pick<IndexBackend, "applyLocal" | "attachmentBlobRef" | "resolveSids"> };
+type Deps = { env: Pick<AppEnv, "BLOBS">; index: Pick<IndexBackend, "applyStandalone" | "attachmentBlobRef" | "resolveSids"> };
 
 // Stores the bytes, then writes the row. Bytes first, so no pull ever sees an
 // attachment created and then removed, and a failed put leaves nothing behind
@@ -35,7 +35,7 @@ export async function addAttachment(
     log.error("blob_put_failed", { attachment: sid, error: String(e) });
     return err("blob_store_failed");
   }
-  const r = await index.applyLocal({
+  const r = await index.applyStandalone({
     op: "attachment.create", sid, task: a.task_id, name: a.name, size: a.bytes.byteLength, content_type: a.content_type,
   });
   if (!r.ok) {
@@ -56,7 +56,7 @@ export async function addAttachment(
 // sweep, which keeps only blobs whose row exists.
 export async function removeAttachment({ env, index }: Deps, attachment_id: string): Promise<ToolResult<{ attachment_id: string }>> {
   const ref = await index.attachmentBlobRef(attachment_id);
-  const r = await index.applyLocal({ op: "attachment.delete", attachment: attachment_id });
+  const r = await index.applyStandalone({ op: "attachment.delete", attachment: attachment_id });
   if (!r.ok) return r.reason === "not_found" ? err("attachment_not_found", { attachment_id }) : err(r.reason);
   if (ref) {
     await env.BLOBS?.delete(attachmentBlobKey(ref.sid)).catch((e: unknown) =>

@@ -1,4 +1,4 @@
-// Local forms of ops/tasks.ts: the same names and signatures, writing the index
+// Standalone forms of ops/tasks.ts: the same names and signatures, writing the index
 // alone. Every task, Graph-keyed or made here, is addressed by its row key; a
 // move only changes the row's list, so nothing is copied and the id stays.
 import { log } from "../../log";
@@ -6,19 +6,19 @@ import { loadLinkRules } from "../../config/loader";
 import { runLinkRules } from "../../config/link-rules-engine";
 import type { SubstrateTask } from "../../graph/substrate-client";
 import type { TodoTask } from "../../graph/types";
-import type { TaskFields } from "../../index/local-writes";
+import type { TaskFields } from "../../index/standalone-writes";
 import { rowToTask, type TaskRow } from "../../index/sql";
 import type { OpsContext } from "../context";
 import { computeOrder, orderValues, type ReorderPosition } from "../position";
 import { err, ok, type ToolResult } from "../result";
 import type { CreateTaskInput, LinkRulesOutcome, MoveTaskOutcome, UpdateTaskInput } from "../tasks";
-import { applyLocal, mintSid, rowToSubstrateTask } from "./common";
+import { applyStandalone, mintSid, rowToSubstrateTask } from "./common";
 
 const DATE_FIELDS = new Set(["due", "start", "reminder", "completed_date"]);
 const DATE_HINT =
   "Use ISO 8601: a date (2026-10-20), a local date/time (2026-10-20T09:00), or one with an offset (2026-10-20T09:00:00-04:00).";
 
-// applyLocal's refusal of a field, as the Graph form reports it.
+// applyStandalone's refusal of a field, as the Graph form reports it.
 function invalidField(field: string, input: Record<string, unknown>) {
   return DATE_FIELDS.has(field) ? err("invalid_date", { field, value: input[field], hint: DATE_HINT }) : err("invalid_field", { field });
 }
@@ -58,7 +58,7 @@ async function ruleLink(
 
 async function storedTask(ctx: OpsContext, task_id: string): Promise<TodoTask> {
   const row = await ctx.index.getTaskRow(task_id);
-  if (!row) throw new Error(`local task ${task_id} missing after its write`);
+  if (!row) throw new Error(`standalone task ${task_id} missing after its write`);
   return rowToTask(row);
 }
 
@@ -70,7 +70,7 @@ export function createTask(
   return ctx.writes.run(async () => {
     const rules = await ruleLink(ctx, { title: input.title, body: input.body ?? null }, false);
     const nowMs = Date.now();
-    const r = await applyLocal(ctx, {
+    const r = await applyStandalone(ctx, {
       op: "task.create",
       sid: sid ?? mintSid(),
       list: list_id,
@@ -107,7 +107,7 @@ export function updateTask(
           (await ctx.index.getLinkedResources(task_id)).length > 0,
         )
       : undefined;
-    const r = await applyLocal(ctx, {
+    const r = await applyStandalone(ctx, {
       op: "task.update",
       task: task_id,
       fields,
@@ -132,7 +132,7 @@ export function deleteTask(
   const { list_id, task_id } = input;
   return ctx.writes.run(async () => {
     if (!(await taskIn(ctx, list_id, task_id))) return err("task_not_found", { list_id, task_id });
-    const r = await applyLocal(ctx, { op: "task.delete", task: task_id });
+    const r = await applyStandalone(ctx, { op: "task.delete", task: task_id });
     return r.ok ? ok({ list_id, task_id }) : err("task_not_found", { list_id, task_id });
   });
 }
@@ -144,9 +144,9 @@ export function moveTask(
   const { task_id, from_list_id, to_list_id } = input;
   return ctx.writes.run(async () => {
     if (!(await taskIn(ctx, from_list_id, task_id))) return err("task_not_found", { list_id: from_list_id, task_id });
-    const r = await applyLocal(ctx, { op: "task.move", task: task_id, list: to_list_id });
+    const r = await applyStandalone(ctx, { op: "task.move", task: task_id, list: to_list_id });
     if (!r.ok) return r.field === "list" ? err("list_not_found", { list_id: to_list_id }) : err("task_not_found", { list_id: from_list_id, task_id });
-    return ok({ status: "moved", method: "local", task_id, previous_task_id: task_id, from_list_id, to_list_id });
+    return ok({ status: "moved", method: "standalone", task_id, previous_task_id: task_id, from_list_id, to_list_id });
   });
 }
 
@@ -173,7 +173,7 @@ export function reorderTask(
         }),
     });
     if (!computed.ok) return computed;
-    const r = await applyLocal(ctx, { op: "task.order", task: task_id, order: computed.value });
+    const r = await applyStandalone(ctx, { op: "task.order", task: task_id, order: computed.value });
     if (!r.ok) return err("task_not_found", { list_id, task_id });
     const row = await ctx.index.getTaskRow(task_id);
     return ok({ list_id, task_id, task: rowToSubstrateTask(row!), order_datetime: computed.value });

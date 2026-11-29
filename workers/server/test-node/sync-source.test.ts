@@ -43,18 +43,18 @@ const vars = {
 };
 
 describe("sync source at startup (node)", () => {
-  it("sync source: a sign-in right after startup does not turn an empty local index into graph", async () => {
-    const { env, core } = await prepareNodeEnv(openDatabase(":memory:"), { ...vars, SYNC_SOURCE: "local" });
+  it("sync source: a sign-in right after startup does not turn an empty standalone index into graph", async () => {
+    const { env, core } = await prepareNodeEnv(openDatabase(":memory:"), { ...vars, SYNC_SOURCE: "standalone" });
     await env.TODO_CACHE.put("tokens:owner", JSON.stringify(TOKENS));
     await core.clearReauth(); // what the sign-in callback does; it calls ensureSyncing()
-    expect(await core.syncSource()).toEqual({ stored: "local", configured: "local", mismatch: false });
+    expect(await core.syncSource()).toEqual({ stored: "standalone", configured: "standalone", mismatch: false });
   });
 
   it("sync source: an empty index that already has tokens is decided graph", async () => {
     const db = openDatabase(":memory:");
-    const { env, core } = buildNodeEnv(db, { ...vars, SYNC_SOURCE: "local" });
+    const { env, core } = buildNodeEnv(db, { ...vars, SYNC_SOURCE: "standalone" });
     await env.TODO_CACHE.put("tokens:owner", JSON.stringify(TOKENS));
-    expect(await core.syncSource()).toEqual({ stored: "graph", configured: "local", mismatch: true });
+    expect(await core.syncSource()).toEqual({ stored: "graph", configured: "standalone", mismatch: true });
   });
 });
 
@@ -68,7 +68,7 @@ describe("sync source /health (node)", () => {
 
   it("sync source: answers 503 sync_source_mismatch when the variable disagrees", async () => {
     const db = openDatabase(":memory:");
-    const first = buildNodeEnv(db, { ...vars, SYNC_SOURCE: "local" });
+    const first = buildNodeEnv(db, { ...vars, SYNC_SOURCE: "standalone" });
     await first.core.syncSource();
     const { env } = buildNodeEnv(db, vars);
     const res = await createHandler(env, { publicOrigin: ORIGIN }).fetch(new Request("http://localhost/health"));
@@ -76,7 +76,7 @@ describe("sync source /health (node)", () => {
     expect(await res.json()).toMatchObject({
       ok: false,
       error: "sync_source_mismatch",
-      stored: "local",
+      stored: "standalone",
       configured: "graph",
     });
   });

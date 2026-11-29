@@ -1,4 +1,4 @@
-// applyLocal for tasks (local mode): each change goes through the real
+// applyStandalone for tasks (standalone mode): each change goes through the real
 // triggers, and the assertions read the change feed a client sees.
 import { describe, it, expect } from "vitest";
 import { openDatabase } from "../src/hosts/node/sqlite-db";
@@ -10,15 +10,15 @@ const vars = {
   MS_CLIENT_ID: "client",
   MS_CLIENT_SECRET: "test-secret",
   OWNER_EMAIL: "owner@example.com",
-  SYNC_SOURCE: "local",
+  SYNC_SOURCE: "standalone",
 };
 
 const NOW = Date.UTC(2026, 10, 28, 15, 0, 0);
 
 async function index(extra: Record<string, string> = {}) {
   const { core } = await prepareNodeEnv(openDatabase(":memory:"), { ...vars, ...extra });
-  await core.applyLocal({ op: "list.create", sid: "list-example-1", name: "Example" });
-  await core.applyLocal({ op: "list.create", sid: "list-example-2", name: "Other" });
+  await core.applyStandalone({ op: "list.create", sid: "list-example-1", name: "Example" });
+  await core.applyStandalone({ op: "list.create", sid: "list-example-2", name: "Other" });
   return core;
 }
 type Core = Awaited<ReturnType<typeof index>>;
@@ -38,9 +38,9 @@ const liveTasks = (core: Core): Array<FeedTask & { id: string }> =>
   pull(core, null).changes.flatMap((c) => (c.kind === "task" && !c.deleted ? [{ ...(c as { data: FeedTask }).data, id: c.id }] : []));
 
 const create = (core: Core, sid = "task-example-1", fields = {}, extra = {}) =>
-  core.applyLocal({ op: "task.create", sid, list: "list-example-1", fields: { title: "Write report", ...fields }, order: "2026-11-28T10:00:00Z", now_ms: NOW, ...extra });
+  core.applyStandalone({ op: "task.create", sid, list: "list-example-1", fields: { title: "Write report", ...fields }, order: "2026-11-28T10:00:00Z", now_ms: NOW, ...extra });
 
-describe("applyLocal: tasks", () => {
+describe("applyStandalone: tasks", () => {
   it("task.create then update shows the latest fields in the feed", async () => {
     const core = await index();
     expect(
@@ -60,7 +60,7 @@ describe("applyLocal: tasks", () => {
     });
     const later = NOW + 60_000;
     expect(
-      await core.applyLocal({
+      await core.applyStandalone({
         op: "task.update",
         task: "task-example-1",
         fields: { title: "Write final report", body: "Notes", due: null, importance: "low", categories: [] },
@@ -83,11 +83,11 @@ describe("applyLocal: tasks", () => {
     const core = await index({ TIMEZONE: "America/New_York" });
     await create(core);
     const at = Date.UTC(2026, 10, 29, 3, 0, 0);
-    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: at });
+    await core.applyStandalone({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: at });
     expect(feedTask(core, "task-example-1")).toMatchObject({ status: "completed", completed_at: "2026-11-28" });
-    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "notStarted" }, now_ms: at });
+    await core.applyStandalone({ op: "task.update", task: "task-example-1", fields: { status: "notStarted" }, now_ms: at });
     expect(feedTask(core, "task-example-1")).toMatchObject({ status: "notStarted", completed_at: null });
-    await core.applyLocal({
+    await core.applyStandalone({
       op: "task.update",
       task: "task-example-1",
       fields: { status: "completed", completed_date: "2026-11-20" },
@@ -115,7 +115,7 @@ describe("applyLocal: tasks", () => {
     ]);
     const { cursor } = pull(core, null);
     expect(
-      await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 }),
+      await core.applyStandalone({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 }),
     ).toEqual({ ok: true, key: "task-example-1" });
 
     const tasks = liveTasks(core);
@@ -149,7 +149,7 @@ describe("applyLocal: tasks", () => {
     await create(core, "task-example-1", {
       due: "2026-10-31", recurrence: daily, reminder: "2026-10-31T09:00:00-04:00", isReminderOn: true,
     });
-    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW });
+    await core.applyStandalone({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW });
     const next = liveTasks(core).find((t) => t.id !== "task-example-1")!;
     expect(next).toMatchObject({ due: "2026-11-01", reminder: { on: true, at: "2026-11-01T14:00:00.000Z" } });
   });
@@ -157,7 +157,7 @@ describe("applyLocal: tasks", () => {
   it("without a due date the reminder moves by the days from the completion date", async () => {
     const core = await index();
     await create(core, "task-example-1", { recurrence: daily, reminder: "2026-11-28T09:00:00Z", isReminderOn: true });
-    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW });
+    await core.applyStandalone({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW });
     const next = liveTasks(core).find((t) => t.id !== "task-example-1")!;
     expect(next).toMatchObject({ due: "2026-11-29", reminder: { at: "2026-11-29T09:00:00.000Z" } });
   });
@@ -169,7 +169,7 @@ describe("applyLocal: tasks", () => {
     const before = pull(core, null);
     // The next instance would take a sid that another task already holds.
     expect(
-      await core.applyLocal(
+      await core.applyStandalone(
         { op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 },
         { mintSid: () => "task-example-2" },
       ),
@@ -184,7 +184,7 @@ describe("applyLocal: tasks", () => {
       due: "2026-11-30",
       recurrence: { pattern: { type: "daily", interval: 1 }, range: { type: "numbered", startDate: "2026-11-01", numberOfOccurrences: 1 } },
     });
-    await core.applyLocal({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 });
+    await core.applyStandalone({ op: "task.update", task: "task-example-1", fields: { status: "completed" }, now_ms: NOW + 1 });
     expect(liveTasks(core)).toHaveLength(1);
   });
 
@@ -203,7 +203,7 @@ describe("applyLocal: tasks", () => {
       { id: "step-example-1", displayName: "Step one", isChecked: false } as never,
     ]);
     const { cursor } = pull(core, null);
-    expect(await core.applyLocal({ op: "task.move", task: "task-example-1", list: "list-example-2" })).toEqual({
+    expect(await core.applyStandalone({ op: "task.move", task: "task-example-1", list: "list-example-2" })).toEqual({
       ok: true,
       key: "task-example-1",
     });
@@ -213,12 +213,12 @@ describe("applyLocal: tasks", () => {
     expect((moved[0] as { data: FeedTask }).data.list_id).toBe("list-example-2");
     expect((moved[0] as { data: FeedTask }).data.steps).toHaveLength(1);
     expect(core.getChecklistItems("task-example-1").map((s) => s.list_id)).toEqual(["list-example-2"]);
-    expect(await core.applyLocal({ op: "task.move", task: "task-example-1", list: "nope" })).toMatchObject({
+    expect(await core.applyStandalone({ op: "task.move", task: "task-example-1", list: "nope" })).toMatchObject({
       ok: false,
       reason: "not_found",
       field: "list",
     });
-    expect(await core.applyLocal({ op: "task.move", task: "nope", list: "list-example-2" })).toMatchObject({
+    expect(await core.applyStandalone({ op: "task.move", task: "nope", list: "list-example-2" })).toMatchObject({
       ok: false,
       reason: "not_found",
     });
@@ -227,7 +227,7 @@ describe("applyLocal: tasks", () => {
   it("task.order sets the sort key", async () => {
     const core = await index();
     await create(core);
-    await core.applyLocal({ op: "task.order", task: "task-example-1", order: "2026-11-28T12:00:00Z" });
+    await core.applyStandalone({ op: "task.order", task: "task-example-1", order: "2026-11-28T12:00:00Z" });
     expect(feedTask(core, "task-example-1").order).toBe("2026-11-28T12:00:00Z");
   });
 
@@ -238,18 +238,18 @@ describe("applyLocal: tasks", () => {
       { id: "step-example-1", displayName: "Step one", isChecked: false } as never,
     ]);
     const { cursor } = pull(core, null);
-    expect(await core.applyLocal({ op: "task.delete", task: "task-example-1" })).toEqual({ ok: true, key: "task-example-1" });
+    expect(await core.applyStandalone({ op: "task.delete", task: "task-example-1" })).toEqual({ ok: true, key: "task-example-1" });
     const gone = pull(core, cursor).changes;
     expect(gone.filter((c) => c.kind === "task" && c.deleted).map((c) => c.id)).toEqual(["task-example-1"]);
     expect(core.getChecklistItems("task-example-1")).toEqual([]);
-    expect(await core.applyLocal({ op: "task.delete", task: "task-example-1" })).toEqual({ ok: false, reason: "not_found" });
+    expect(await core.applyStandalone({ op: "task.delete", task: "task-example-1" })).toEqual({ ok: false, reason: "not_found" });
   });
 
   it("task.create on an unknown list is not_found and writes nothing", async () => {
     const core = await index();
     const before = pull(core, null);
     expect(
-      await core.applyLocal({ op: "task.create", sid: "task-example-1", list: "nope", fields: { title: "x" }, order: "o", now_ms: NOW }),
+      await core.applyStandalone({ op: "task.create", sid: "task-example-1", list: "nope", fields: { title: "x" }, order: "o", now_ms: NOW }),
     ).toMatchObject({ ok: false, reason: "not_found", field: "list" });
     expect(pull(core, before.cursor).changes).toEqual([]);
     // The sid was not claimed.

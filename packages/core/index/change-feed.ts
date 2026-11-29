@@ -129,7 +129,7 @@ export function buildTasks(sql: SqlDb, taskIds: string[], timeZone: string): Map
     const chunk = taskIds.slice(i, i + IN_CHUNK);
     const ph = inPlaceholders(chunk.length);
     // A task in an excluded list is never in the feed (section 1.2). A Graph
-    // mirror holds no such rows; a local index keeps them (the only copy) and
+    // mirror holds no such rows; a standalone index keeps them (the only copy) and
     // they go out as deletions until the list is switched back on.
     tasks.push(
       ...sql

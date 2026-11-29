@@ -29,9 +29,9 @@ export async function attachmentBySid(rawSid: string, env: AppEnv): Promise<Resp
   if (!SID_RE.test(sid)) return json({ error: "not_found" }, 404);
 
   const index = ownerIndex(env);
-  // Local mode: the blob store holds the only copy, and there is no Graph.
-  const local = (await index.syncSource()).stored === "local";
-  if (local && !env.BLOBS) return json({ error: "attachments_unavailable" }, 501);
+  // Standalone mode: the blob store holds the only copy, and there is no Graph.
+  const standalone = (await index.syncSource()).stored === "standalone";
+  if (standalone && !env.BLOBS) return json({ error: "attachments_unavailable" }, 501);
   const att = await index.syncAttachment(sid);
   // Unknown sid, an attachment deleted from the mirror, or one in an excluded
   // list: all the same to the app, which drops it on its next pull.
@@ -48,7 +48,7 @@ export async function attachmentBySid(rawSid: string, env: AppEnv): Promise<Resp
     "x-content-type-options": "nosniff",
   };
 
-  if (local) {
+  if (standalone) {
     try {
       const stored = await env.BLOBS!.get(attachmentBlobKey(sid));
       if (!stored) return json({ error: "attachment_bytes_missing" }, 404);

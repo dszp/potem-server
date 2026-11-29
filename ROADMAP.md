@@ -639,7 +639,7 @@ Today Microsoft is built in at three layers, which set the order of the work:
    (generalizing `packages/core/auth/access.ts`, which already verifies Cloudflare Access).
 2. **Source of truth.** The index is a mirror of Graph, and the write ops call Graph and
    Substrate directly through `OpsContext`. The index has to become authoritative, with
-   writes applied locally first, which is the "local mode" in `docs/SYNC-API.md`.
+   writes applied locally first, which is the "standalone mode" in `docs/SYNC-API.md`.
    `capabilities.source` (currently `"graph"`) is where a client learns which one it is
    talking to.
 3. **Sync.** Delta sync, subscriptions, the Substrate client and the token refresh chain
@@ -669,9 +669,9 @@ A deploy also refuses when the live Worker's KV bindings differ from the file (u
 `--adopt`), and when the shell's `CLOUDFLARE_ACCOUNT_ID` names another account. Adapter
 Workers (section 13) use the same mechanism.
 
-## 16. Local mode backups and export
+## 16. Standalone mode backups and export
 
-A server in local mode (`SYNC_SOURCE=local`) holds the only copy of its tasks, and it
+A server in standalone mode (`SYNC_SOURCE=standalone`) holds the only copy of its tasks, and it
 makes no backup of its own. Today the protection is the operator's backups of the
 database and `BLOB_DIR` (Node), Durable Objects SQLite point-in-time recovery
 (Cloudflare), and the apps' export and import. Two additions to consider:

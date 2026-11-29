@@ -1,5 +1,5 @@
-// Local forms of ops/steps.ts: the same names and signatures, writing the index
-// alone. In local mode checklist_items is the only copy of a task's steps,
+// Standalone forms of ops/steps.ts: the same names and signatures, writing the index
+// alone. In standalone mode checklist_items is the only copy of a task's steps,
 // order included.
 import { compareOrderDateTimeDesc } from "../../graph/substrate-client";
 import type { ChecklistItem } from "../../graph/types";
@@ -8,7 +8,7 @@ import { computeOrder, orderValues, type ReorderPosition } from "../position";
 import { msToOrder, ORDER_NUDGE_MS, orderToMs } from "../reorder";
 import { err, ok, type ToolResult } from "../result";
 import type { OrderedStep, StepResult } from "../steps";
-import { applyLocal, mintSid } from "./common";
+import { applyStandalone, mintSid } from "./common";
 import { rowToItem, type StepRow } from "./reads";
 
 
@@ -23,7 +23,7 @@ async function stepIn(ctx: OpsContext, list_id: string, task_id: string, item_id
 
 async function storedItem(ctx: OpsContext, task_id: string, item_id: string): Promise<ChecklistItem> {
   const row = (await stepsOf(ctx, task_id)).find((s) => s.item_id === item_id);
-  if (!row) throw new Error(`local step ${item_id} missing after its write`);
+  if (!row) throw new Error(`standalone step ${item_id} missing after its write`);
   return rowToItem(row);
 }
 
@@ -35,7 +35,7 @@ export function createStep(
   return ctx.writes.run(async () => {
     const task = await ctx.index.getTaskRow(task_id);
     if (!task || task.list_id !== list_id) return err("task_not_found", { list_id, task_id });
-    const r = await applyLocal(ctx, {
+    const r = await applyStandalone(ctx, {
       op: "step.create", sid: input.sid ?? mintSid(), task: task_id, title: input.display_name, checked: input.is_checked ?? false, now_ms: Date.now(),
     });
     if (!r.ok) return r.reason === "sid_in_use" ? err("sid_in_use", { list_id, task_id }) : err("task_not_found", { list_id, task_id });
@@ -50,7 +50,7 @@ export function updateStep(
   const { list_id, task_id, item_id } = input;
   return ctx.writes.run(async () => {
     if (!(await stepIn(ctx, list_id, task_id, item_id))) return err("checklist_item_not_found", { list_id, task_id, item_id });
-    const r = await applyLocal(ctx, {
+    const r = await applyStandalone(ctx, {
       op: "step.update",
       step: item_id,
       ...(input.display_name !== undefined ? { title: input.display_name } : {}),
@@ -69,7 +69,7 @@ export function deleteStep(
   const { list_id, task_id, item_id } = input;
   return ctx.writes.run(async () => {
     if (!(await stepIn(ctx, list_id, task_id, item_id))) return err("checklist_item_not_found", { list_id, task_id, item_id });
-    const r = await applyLocal(ctx, { op: "step.delete", step: item_id });
+    const r = await applyStandalone(ctx, { op: "step.delete", step: item_id });
     return r.ok ? ok({ list_id, task_id, item_id }) : err("checklist_item_not_found", { list_id, task_id, item_id });
   });
 }
@@ -94,7 +94,7 @@ export function reorderStep(
       let next = (ordered.length ? Math.min(...ordered) : Date.now()) - ORDER_NUDGE_MS;
       for (const s of unordered) {
         const order = msToOrder(next);
-        await applyLocal(ctx, { op: "step.order", step: s.item_id, order });
+        await applyStandalone(ctx, { op: "step.order", step: s.item_id, order });
         s.order_datetime = order;
         next -= ORDER_NUDGE_MS;
       }
@@ -114,7 +114,7 @@ export function reorderStep(
     });
     if (!computed.ok) return computed;
     const newOrder = computed.value;
-    const r = await applyLocal(ctx, { op: "step.order", step: item_id, order: newOrder });
+    const r = await applyStandalone(ctx, { op: "step.order", step: item_id, order: newOrder });
     if (!r.ok) return err("checklist_item_not_found", { list_id, task_id, item_id });
     const ordered_items = steps
       .map((s) => ({

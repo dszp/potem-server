@@ -108,16 +108,16 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
 
 // buildNodeEnv plus the sync-source decision, which must be made before anything
 // can write tokens or rows: a sign-in that lands first would make an empty
-// SYNC_SOURCE=local index look populated and store "graph". The Durable Object
+// SYNC_SOURCE=standalone index look populated and store "graph". The Durable Object
 // constructor does the same inside blockConcurrencyWhile.
 export async function prepareNodeEnv(db: DatabaseSync, vars: Record<string, string | undefined>, blobs?: BlobStore) {
   const built = buildNodeEnv(db, vars, blobs);
   const { stored } = await built.core.syncSource();
-  // In local mode this server holds the only copy of the tasks, and it makes
+  // In standalone mode this server holds the only copy of the tasks, and it makes
   // no backup of its own (ROADMAP section 16). Said once per start, where an
   // operator reading the logs will see it.
-  if (stored === "local") {
-    log.warn("local_mode_no_backup", {
+  if (stored === "standalone") {
+    log.warn("standalone_mode_no_backup", {
       message: "This server keeps the only copy of its tasks and does not back them up. Back up the database file and BLOB_DIR.",
     });
   }

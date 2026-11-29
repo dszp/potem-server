@@ -296,7 +296,7 @@ export function taskToRow(t: TodoTask, listId: string): TaskRow {
   };
 }
 
-// tasks row → Graph-shaped task, the inverse of taskToRow: what a local op
+// tasks row → Graph-shaped task, the inverse of taskToRow: what a standalone op
 // returns where the Graph op returns Graph's response, so the MCP formatting
 // is the same in both modes. Dates come back as Graph writes them (UTC,
 // seven fractional digits); a column that is null is left out, as Graph

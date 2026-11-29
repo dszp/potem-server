@@ -5,7 +5,7 @@ import { loadAttachmentConfig } from "../config/loader";
 import { GraphClient, GraphError, type TokenProvider } from "../graph/client";
 import { resolveContentType } from "./sniff";
 import { ownerIndex } from "../owner-index";
-import { addAttachment } from "../ops/local/attachments";
+import { addAttachment } from "../ops/standalone/attachments";
 import {
   attachFile,
   getAttachmentBytes,
@@ -198,12 +198,12 @@ export async function handleUpload(req: Request, env: AppEnv): Promise<Response 
   }
   const scope: UploadCapabilityScope = verified.value;
 
-  // Local mode has no Graph: the blob store holds the file, so what the link
+  // Standalone mode has no Graph: the blob store holds the file, so what the link
   // needs is that store, not a Microsoft sign-in.
-  const local = (await ownerIndex(env).syncSource()).stored === "local";
-  if (local && !env.BLOBS) return json({ ok: false, reason: "attachments_unavailable" }, 501);
+  const standalone = (await ownerIndex(env).syncSource()).stored === "standalone";
+  if (standalone && !env.BLOBS) return json({ ok: false, reason: "attachments_unavailable" }, 501);
   // Owner must be signed in for us to call Graph on their behalf.
-  if (!local && !(await loadTokens(env))) {
+  if (!standalone && !(await loadTokens(env))) {
     return json({ ok: false, reason: "not_authenticated" }, 503);
   }
 
@@ -239,7 +239,7 @@ export async function handleUpload(req: Request, env: AppEnv): Promise<Response 
 
   // ── Attach each file to the scoped task ────────────────────────────────
   const stub = ownerIndex(env);
-  if (local) return uploadLocal(env, stub, scope, files);
+  if (standalone) return uploadStandalone(env, stub, scope, files);
   const tp: TokenProvider = {
     getAccessToken: () => stub.getAccessToken(),
     forceRefresh: () => stub.forceRefresh(),
@@ -418,9 +418,9 @@ export async function handleUpload(req: Request, env: AppEnv): Promise<Response 
   );
 }
 
-// Local mode: each file becomes an attachment row and a blob (no dedup against
+// Standalone mode: each file becomes an attachment row and a blob (no dedup against
 // the task's earlier files; the app's own upload route is the idempotent one).
-async function uploadLocal(
+async function uploadStandalone(
   env: AppEnv,
   index: ReturnType<typeof ownerIndex>,
   scope: UploadCapabilityScope,

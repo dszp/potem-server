@@ -211,7 +211,7 @@ a delete plus a create: open detail views close, and queued edits fail.
 CREATE TABLE entity_map (
   kind       TEXT NOT NULL,      -- 'list' | 'task' | 'step' | 'link' | 'attachment'
   sid        TEXT NOT NULL,      -- UUID; client-generated for app creates, server-generated otherwise
-  graph_id   TEXT,               -- NULL while a create is pending, and always NULL in local mode
+  graph_id   TEXT,               -- NULL while a create is pending, and always NULL in standalone mode
   created_ms INTEGER NOT NULL,
   PRIMARY KEY (kind, sid)
 );
@@ -231,7 +231,7 @@ CREATE UNIQUE INDEX entity_map_graph ON entity_map(kind, graph_id) WHERE graph_i
 - **Moves made in Microsoft To Do** keep their ID, because the mirror switches to
   Graph **immutable** task IDs (decided 2026-11-23 after the spike and review; the
   migration is in section 18.2). The `createdDateTime`-plus-title matcher is dropped.
-  `entity_map` stays: app creates, the copy-and-delete move fallback and local mode
+  `entity_map` stays: app creates, the copy-and-delete move fallback and standalone mode
   still need a server ID that isn't Graph's.
 
 The MCP tools keep using Graph IDs, now in immutable form. A plain ID from an older
@@ -957,12 +957,12 @@ image with `unknown_theme_image`.
 Attachments are uploaded through a separate endpoint (section 5.6), not this batch,
 because the body is binary. They are deleted here, with `attachment.delete`.
 
-In local mode (section 10) every op writes the server's index and nothing goes to
-Graph or Substrate; the Write-through column doesn't apply. On a local server without
+In standalone mode (section 10) every op writes the server's index and nothing goes to
+Graph or Substrate; the Write-through column doesn't apply. On a standalone server without
 a blob store, the attachment upload and download routes answer `501` with
 `{"error":"attachments_unavailable"}` (section 10.2). No attachment row can exist
 there, so `attachment.delete` is `rejected` with `unknown_attachment`. The MCP tools
-that manage Graph sync answer `unavailable_in_local_mode` there; no sync mutation does.
+that manage Graph sync answer `unavailable_in_standalone_mode` there; no sync mutation does.
 
 ### 5.3 Response
 
@@ -1438,8 +1438,8 @@ Building the §1 routes isn't part of this work. Only the shared router, auth la
 
 ## 10. After Graph: the gap list
 
-Local mode is built: a server whose index is the source of truth, with no Microsoft
-sync. The switch that turns an existing Graph-mode server into a local one is not built.
+Standalone mode is built: a server whose index is the source of truth, with no Microsoft
+sync. The switch that turns an existing Graph-mode server into a standalone one is not built.
 Section 10.4's Graph-mode half (a mirror of list groups and sidebar order) is also built.
 
 **Precondition for the switch:** the sub-resource backfill (section 1.1) reports
@@ -1447,36 +1447,36 @@ Section 10.4's Graph-mode half (a mirror of list groups and sidebar order) is al
 Anything not captured before Graph is turned off is lost, so the switch refuses to run
 until both hold.
 
-One setting selects the mode: `SYNC_SOURCE=graph` (the default) or `local`. The server
+One setting selects the mode: `SYNC_SOURCE=graph` (the default) or `standalone`. The server
 reads it once, when the index is empty, and stores the result in the index. After that
 the stored mode wins:
 
 - An index that already holds a list, a task or Microsoft tokens is stored as `graph`,
   whatever `SYNC_SOURCE` says.
-- When `SYNC_SOURCE` disagrees with the stored mode, or isn't `graph` or `local`, the
+- When `SYNC_SOURCE` disagrees with the stored mode, or isn't `graph` or `standalone`, the
   server runs no sync and `/health` answers `503` with
   `{"ok":false,"service":…,"version":…,"error":"sync_source_mismatch","stored":…,"configured":…}`
   (the Node host adds `"host":"node"`). A healthy `/health`
   reports the mode as `source`. When the index itself can't answer, `/health` answers
   `503` with `"error":"index_unavailable"`.
 
-In `local` mode the mutation handler and the MCP tools call the same `ops/` functions
-(section 5.5) in their local form, which write the index directly, one transaction per
+In `standalone` mode the mutation handler and the MCP tools call the same `ops/` functions
+(section 5.5) in their standalone form, which write the index directly, one transaction per
 op. Delta sync, webhooks (`404`), subscriptions, the Substrate scans and the Microsoft
 token chain are off. The MCP tools that exist only for Graph sync (`resync`,
-`subscription_status`, `recreate_subscriptions`) answer `unavailable_in_local_mode`.
+`subscription_status`, `recreate_subscriptions`) answer `unavailable_in_standalone_mode`.
 Every other MCP tool reads and writes the index and makes no Microsoft call; the read
 tools return the same shapes as in Graph mode. A tool that reaches for a Microsoft token
-anyway is answered `unavailable_in_local_mode`. Clients read the mode from
+anyway is answered `unavailable_in_standalone_mode`. Clients read the mode from
 `capabilities.source` (section 14.1).
 
-A fresh local index starts with one list: the default list, named "Tasks"
+A fresh standalone index starts with one list: the default list, named "Tasks"
 (`wellknown: "defaultList"`, `sort_key` `null`). The server writes it when it first
 stores the mode, and the feed carries it like any other list. It can't be deleted or
-grouped, as in To Do. Every list created in local mode gets a `sort_key` at the top of
+grouped, as in To Do. Every list created in standalone mode gets a `sort_key` at the top of
 the sidebar, so any of them can be a reorder's reference.
 
-In local mode an excluded list (section 1.2) is hidden, not dropped. The index is the
+In standalone mode an excluded list (section 1.2) is hidden, not dropped. The index is the
 only copy of its tasks, so it keeps them: the feed sends the list and each of its tasks
 as deletion records, a full sync leaves them out, and `GET /tasks/{sid}` answers 404.
 Switching the list back on sends the list and its tasks again under the same ids. The
@@ -1484,17 +1484,17 @@ MCP tools still read a hidden list's tasks.
 
 Sign-in still goes through Microsoft and the `OWNER_EMAIL` gate. In Graph mode a sign-in
 by a different Microsoft account (another `/me.id`) wipes the index, because Microsoft
-holds the data. In local mode the index is the only copy, so that sign-in is refused
-with `403` (`owner_mismatch`) before any token is stored, and nothing is wiped. A local
+holds the data. In standalone mode the index is the only copy, so that sign-in is refused
+with `403` (`owner_mismatch`) before any token is stored, and nothing is wiped. A standalone
 sign-in stores the owner's identity, which that check needs, but no Microsoft tokens.
 
-A local server doesn't back up its data. Protection is the operator's backups and the
+A standalone server doesn't back up its data. Protection is the operator's backups and the
 apps' export and import (section 16).
 
 ### 10.1 Repeating tasks
 
 In Graph mode, completing a repeating task makes Microsoft create the next instance
-(a new task with a new ID). The mirror picks it up through delta. In local mode (built)
+(a new task with a new ID). The mirror picks it up through delta. In standalone mode (built)
 the server does it inside the completing mutation's transaction: it marks the instance
 complete, computes the next due date from the stored `recurrence` (Graph's
 `patternedRecurrence` shape, kept as is), and inserts the next instance with a new
@@ -1509,8 +1509,8 @@ through this server (section 4.6). Before the switch, a migration copies every
 remaining attachment's bytes into it, after which it is the only copy. The Node host's
 blob store is a directory (`BLOB_DIR`, `docs/NODE-HOSTING.md`).
 
-In local mode the blob store holds the only copy of every attachment. The server stores
-the bytes before it writes the attachment's row. Without a blob store a local server
+In standalone mode the blob store holds the only copy of every attachment. The server stores
+the bytes before it writes the attachment's row. Without a blob store a standalone server
 still runs, and these answer `attachments_unavailable`:
 
 - `POST /api/v1/attachments` and `GET /api/v1/attachments/{sid}`, with `501`;
@@ -1524,16 +1524,16 @@ with `unknown_attachment`. `capabilities.attachment_download`, `attachment_uploa
 
 ### 10.3 IDs for new items
 
-The `sid` is the app's ID in both modes (section 2). In local mode it is also the row
-key: a list, task, step, link or attachment created in local mode uses its `sid` as its
+The `sid` is the app's ID in both modes (section 2). In standalone mode it is also the row
+key: a list, task, step, link or attachment created in standalone mode uses its `sid` as its
 primary key (`list_id`, `task_id`, `item_id` and so on), and its `entity_map.graph_id`
 holds the same value. No Microsoft ID ever exists for such a row. Every trigger, join
 and feed query works unchanged, and the row is no different from a Graph-mode row in
 `app_owned`.
 
-A row that came from Graph mode keeps its Graph ID as its key, and local ops act on it
+A row that came from Graph mode keeps its Graph ID as its key, and standalone ops act on it
 the same way. A create never overwrites an existing entity that holds its `sid`; the
-local op refuses it with `sid_in_use`.
+standalone op refuses it with `sid_in_use`.
 
 ### 10.4 List groups and sidebar order
 
@@ -1632,7 +1632,7 @@ including a 429, which the read doesn't retry, keeps the stored values, is recor
 interval, then twice that after each further failure, up to 6 hours. A read that
 overlaps an owner change writes nothing. A failed read never fails the sync cycle.
 
-**After the switch** (`SYNC_SOURCE=local`), groups, order and theme become app-owned:
+**After the switch** (`SYNC_SOURCE=standalone`), groups, order and theme become app-owned:
 the same columns and entities, written by the app's mutations.
 
 ---
@@ -1754,8 +1754,8 @@ to build now:
   app hides or degrades features per account instead of assuming every server is the
   same.
 
-  `source` is `"graph"` (Microsoft To Do is the source of truth) or `"local"` (the
-  server's index is, section 10). A local server reports `my_day`, `my_day_due_today`,
+  `source` is `"graph"` (Microsoft To Do is the source of truth) or `"standalone"` (the
+  server's index is, section 10). A standalone server reports `my_day`, `my_day_due_today`,
   `step_order`, `sub_resources`, `list_appearance` and `list_appearance_write` as
   `true`, because it stores all of them itself. `attachment_download`,
   `attachment_upload`, `attachment_cache` and `theme_images` are `true` only when it
@@ -1823,7 +1823,7 @@ So the design separates them:
   server's OAuth flow (`beginUpstream` / `finishUpstream` in
   `workers/server/src/hosts/shared/auth-handler.ts`, which today always goes to Microsoft).
 - **A data source** answers "where do tasks come from". Graph is the only one built
-  (`SYNC_SOURCE=graph`); `local` comes later (section 10). Connecting Graph remains a
+  (`SYNC_SOURCE=graph`); `standalone` comes later (section 10). Connecting Graph remains a
   Microsoft authorization, but it becomes a connection the owner makes, not the
   sign-in itself.
 
@@ -1896,8 +1896,8 @@ Three consequences for the design:
   server makes no backup of its own. On Cloudflare, Durable Objects SQLite
   point-in-time recovery is the platform's recovery for the index; the R2 bucket is
   the operator's to protect. A Node deployment has whatever the operator sets up: a
-  Node server in `SYNC_SOURCE=local` depends on backups of the database and `BLOB_DIR`
-  (`NODE-HOSTING.md`), and it logs `local_mode_no_backup` at startup to say so. The
+  Node server in `SYNC_SOURCE=standalone` depends on backups of the database and `BLOB_DIR`
+  (`NODE-HOSTING.md`), and it logs `standalone_mode_no_backup` at startup to say so. The
   apps' export and import is the other protection. A built-in daily backup is under
   consideration (ROADMAP section 16). In Graph mode none of this matters, since
   Microsoft holds the data.
@@ -1970,18 +1970,19 @@ These are cheap in migration v4 and expensive to retrofit, so they're built now:
 - In Graph mode, sharing stays Microsoft's: lists shared through To Do already appear
   in the mirror with `is_shared` set. Lists other people share *with* the owner belong
   to those people's Microsoft accounts, so they disappear when Graph is turned off
-  unless they are copied first. The switch to local mode lists them so the owner can
+  unless they are copied first. The switch to standalone mode lists them so the owner can
   decide.
 
 ---
 
 ## Revisions
 
-- 2026-11-28: sections 5.2, 10, 10.1 to 10.3, 14.1 and 16: local mode is built.
+- 2026-11-28: local mode renamed standalone mode (`SYNC_SOURCE=standalone`, `capabilities.source: "standalone"`, `unavailable_in_standalone_mode`), so it isn't confused with the apps' local-only mode.
+- 2026-11-28: sections 5.2, 10, 10.1 to 10.3, 14.1 and 16: standalone mode is built.
   `SYNC_SOURCE` is stored once in the index; a mismatch fails `/health` with
-  `sync_source_mismatch`. A local row's key is its `sid`. `capabilities.source` can be
-  `"local"`, with the local capability values. New reasons `attachments_unavailable`
-  and `unavailable_in_local_mode`. In local mode a sign-in by another Microsoft account
+  `sync_source_mismatch`. A standalone row's key is its `sid`. `capabilities.source` can be
+  `"standalone"`, with the standalone capability values. New reasons `attachments_unavailable`
+  and `unavailable_in_standalone_mode`. In standalone mode a sign-in by another Microsoft account
   is refused with `owner_mismatch` instead of wiping the index.
 - 2026-11-27: section 4.10: a client may leave out the sidebar count for `completed`,
   as the Apple apps do.

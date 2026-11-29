@@ -57,17 +57,17 @@ export async function handleWebhook(
     return text(validationToken);
   }
 
-  // A local index has no Microsoft behind it, so there is nothing to notify it.
+  // A standalone index has no Microsoft behind it, so there is nothing to notify it.
   // After the handshake, which stays DO-free. An index that can't answer is
   // treated as Graph mode: the notification is acked as before, so Graph never
   // sees an error from a hiccup in this check.
-  let local = false;
+  let standalone = false;
   try {
-    local = (await ownerIndex(env).syncSource()).stored === "local";
+    standalone = (await ownerIndex(env).syncSource()).stored === "standalone";
   } catch (e) {
     log.warn("webhook_source_check_failed", { error: String(e) });
   }
-  if (local) return ack(404);
+  if (standalone) return ack(404);
 
   if (req.method !== "POST") return ack(405);
 

@@ -19,12 +19,12 @@ describe("registerTools", () => {
 // The stored source never changes while the server runs, so the tool layer
 // reads it once per instance; on Cloudflare each read is a DO round trip.
 describe("ToDoTools stored-source lookup", () => {
-  const source = (stored: "local" | "graph") => ({ stored, configured: null, mismatch: false });
+  const source = (stored: "standalone" | "graph") => ({ stored, configured: null, mismatch: false });
   const envWith = (syncSource: ReturnType<typeof vi.fn>) =>
     ({ TIMEZONE: "UTC", ownerIndex: () => ({ syncSource }) }) as never;
 
   it("reads the stored source once across calls", async () => {
-    const syncSource = vi.fn().mockResolvedValue(source("local"));
+    const syncSource = vi.fn().mockResolvedValue(source("standalone"));
     const tp = __tokenProviderForTest({ env: envWith(syncSource) });
     await expect(tp.getAccessToken()).rejects.toThrow();
     await expect(tp.getAccessToken()).rejects.toThrow();
@@ -37,17 +37,17 @@ describe("ToDoTools stored-source lookup", () => {
     const syncSource = vi.fn().mockReturnValue(new Promise((r) => (resolve = r)));
     const tp = __tokenProviderForTest({ env: envWith(syncSource) });
     const calls = Promise.allSettled([tp.getAccessToken(), tp.getAccessToken()]);
-    resolve(source("local"));
+    resolve(source("standalone"));
     expect((await calls).map((r) => r.status)).toEqual(["rejected", "rejected"]);
     expect(syncSource).toHaveBeenCalledTimes(1);
   });
 
   it("does not keep a failed read", async () => {
-    const syncSource = vi.fn().mockRejectedValueOnce(new Error("index down")).mockResolvedValue(source("local"));
+    const syncSource = vi.fn().mockRejectedValueOnce(new Error("index down")).mockResolvedValue(source("standalone"));
     const tp = __tokenProviderForTest({ env: envWith(syncSource) });
     await expect(tp.getAccessToken()).rejects.toThrow("index down");
-    await expect(tp.getAccessToken()).rejects.toThrow("unavailable_in_local_mode");
-    await expect(tp.getAccessToken()).rejects.toThrow("unavailable_in_local_mode");
+    await expect(tp.getAccessToken()).rejects.toThrow("unavailable_in_standalone_mode");
+    await expect(tp.getAccessToken()).rejects.toThrow("unavailable_in_standalone_mode");
     expect(syncSource).toHaveBeenCalledTimes(2);
   });
 });
