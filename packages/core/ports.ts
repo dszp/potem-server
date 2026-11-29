@@ -90,6 +90,8 @@ export interface AppEnv {
   MY_DAY_SCAN_EVERY_N_CYCLES?: string;
   MY_DAY_SCAN_MAX_FOLDERS_PER_CYCLE?: string;
   ENABLE_CHECKLIST_CACHE?: string;
+  // "graph" (default) or "standalone"; seeds an empty index once, see index/sync-source.ts.
+  SYNC_SOURCE?: string;
   CHECKLIST_SCAN_MAX_TASKS_PER_CYCLE?: string;
   MS_TENANT_ID: string;
   MS_CLIENT_ID: string;

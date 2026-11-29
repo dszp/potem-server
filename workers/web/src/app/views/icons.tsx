@@ -112,6 +112,12 @@ export const FileIcon = (p: P) => (
   </Svg>
 );
 
+export const DownloadIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14" />
+  </Svg>
+);
+
 /** A task's completion circle: empty when open, filled with a tick when completed. */
 export const CircleIcon = ({ done, className }: P & { done: boolean }) => (
   <Svg className={className}>
@@ -151,5 +157,24 @@ export const TrashIcon = (p: P) => (
 export const PencilIcon = (p: P) => (
   <Svg {...p}>
     <path d="M15.5 5.5l3 3L8 19H5v-3zM13.5 7.5l3 3" />
+  </Svg>
+);
+export const MoreIcon = (p: P) => (
+  <Svg {...p} filled>
+    <circle cx="6" cy="12" r="1.6" stroke="none" />
+    <circle cx="12" cy="12" r="1.6" stroke="none" />
+    <circle cx="18" cy="12" r="1.6" stroke="none" />
+  </Svg>
+);
+
+/** The grip on a row's move handle: two columns of dots. */
+export const GripIcon = (p: P) => (
+  <Svg {...p} filled>
+    <circle cx="9" cy="6" r="1.5" stroke="none" />
+    <circle cx="15" cy="6" r="1.5" stroke="none" />
+    <circle cx="9" cy="12" r="1.5" stroke="none" />
+    <circle cx="15" cy="12" r="1.5" stroke="none" />
+    <circle cx="9" cy="18" r="1.5" stroke="none" />
+    <circle cx="15" cy="18" r="1.5" stroke="none" />
   </Svg>
 );

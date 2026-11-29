@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
-import { SignedOutError, createBffFetch, withTimeout } from "./api.ts";
+import { SignedOutError, UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
 import { createSessionClient } from "./session.ts";
 
 const json = (body: unknown, status = 200) =>
@@ -184,6 +184,58 @@ describe("bffFetch", () => {
     const { bffFetch, signedOut } = fakeBff([() => json({ error: "something_else" }, 401)]);
     expect((await bffFetch("sync/info")).status).toBe(401);
     expect(signedOut).not.toHaveBeenCalled();
+  });
+});
+
+describe("sendUpload", () => {
+  function recording(answers: Array<() => Response>) {
+    const seen: Array<{ url: string; init: RequestInit }> = [];
+    let i = 0;
+    const fn = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (url === "/bff/session/refresh") return new Response(null, { status: 204 });
+      seen.push({ url, init });
+      return answers[Math.min(i++, answers.length - 1)]!();
+    }) as unknown as typeof fetch;
+    const session = createSessionClient(fn, { store: new MirrorStore(), locks: null, channel: null });
+    return { seen, bff: createBffFetch(fn, session) };
+  }
+
+  it("posts the file's bytes to /bff/api/attachments with the task, sid and name in the query", async () => {
+    const { seen, bff } = recording([() => json({ status: "applied", sid: "s-1", cursor: "1" })]);
+    const file = new File(["made-up"], "plan & notes.txt", { type: "text/plain" });
+    const signal = new AbortController().signal;
+    const res = await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: file.name, signal });
+    expect(res.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.init.signal).toBe(signal);
+    const url = new URL(seen[0]!.url, "https://example.com");
+    expect(url.pathname).toBe("/bff/api/attachments");
+    expect([...url.searchParams]).toEqual([["task_id", "t-1"], ["sid", "s-1"], ["name", "plan & notes.txt"]]);
+    expect(seen[0]!.init.method).toBe("POST");
+    expect(seen[0]!.init.body).toBe(file);
+    const headers = new Headers(seen[0]!.init.headers);
+    expect(headers.get("x-potem")).toBe("1");
+    expect(headers.get("content-type")).toBe("text/plain");
+  });
+
+  it("sends a file of unknown type as application/octet-stream", async () => {
+    const { seen, bff } = recording([() => json({ status: "applied" })]);
+    const file = new File(["x"], "blob");
+    await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: "blob", signal: new AbortController().signal });
+    expect(new Headers(seen[0]!.init.headers).get("content-type")).toBe("application/octet-stream");
+  });
+
+  it("after session_refresh_needed sends the same bytes again", async () => {
+    const { seen, bff } = recording([refreshNeeded, () => json({ status: "applied" })]);
+    const file = new File(["x"], "a.txt");
+    const res = await sendUpload(bff, { taskId: "t-1", sid: "s-1", file, name: "a.txt", signal: new AbortController().signal });
+    expect(res.status).toBe(200);
+    expect(seen.map((s) => s.init.body)).toEqual([file, file]);
+  });
+
+  it("gives an upload longer than the page's 30 s request timeout", () => {
+    expect(UPLOAD_TIMEOUT_MS).toBeGreaterThan(30_000);
   });
 });
 

@@ -65,6 +65,17 @@ describe("smartListTasks", () => {
     expect(ids(smartListTasks(s, "my_day", { ...opts, dueTodayInMyDay: true }))).toEqual(["a", "d"]);
   });
 
+  it("my_day with dueTodayInMyDay leaves out a task postponed to today; committed tasks are unaffected", () => {
+    const s = store(
+      task("due", { due: TODAY }),
+      task("postponed", { due: TODAY, my_day: { committed_day: null, committed_order: null, postponed_day: TODAY } }),
+      task("old", { due: TODAY, my_day: { committed_day: null, committed_order: null, postponed_day: "2026-11-26" } }),
+      task("both", { due: TODAY, my_day: { committed_day: TODAY, committed_order: "1", postponed_day: TODAY } }),
+      task("ordered", { due: TODAY, my_day: myDay(null, "5") }),
+    );
+    expect(ids(smartListTasks(s, "my_day", { ...opts, dueTodayInMyDay: true }))).toEqual(["ordered", "both", "due", "old"]);
+  });
+
   it("important holds open high-importance tasks only", () => {
     const s = store(
       task("hi", { importance: "high", order: "2", created_at: "2026-01-01" }),

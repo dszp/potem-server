@@ -7,7 +7,7 @@ the repository's [DEPLOYMENT.md](../../DEPLOYMENT.md#web-client); the API it rea
 | Folder | Holds |
 |---|---|
 | `src/sync` | The sync engine: in-memory mirror, change-feed pull, smart lists, local search. No DOM or framework. |
-| `src/bff` | The backend-for-frontend: sealed cookies, OAuth sign-in, the session endpoints and the API proxy: reads, and the one write route, `POST sync/mutations`. Host-independent. |
+| `src/bff` | The backend-for-frontend: sealed cookies, OAuth sign-in, the session endpoints and the API proxy: reads, and two write routes, `POST sync/mutations` and the attachment upload, `POST attachments`. Host-independent. |
 | `src/hosts/cloudflare` | The Worker: reads the bindings, checks the configuration, routes to the BFF or the assets. |
 | `src/app` | The React app. |
 | `spike` | An earlier demo that renders a synthetic feed (`pnpm run web:spike`). |

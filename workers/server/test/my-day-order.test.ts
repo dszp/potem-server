@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   isIncompleteRow,
-  collectMyDayNeighborOrders,
+  planMyDayMove,
+  secondsToCommittedOrder,
+  MY_DAY_RESPACE_MAX,
   findMyDayRowById,
 } from "@potem/core/ops/my-day-order";
 
@@ -26,33 +28,58 @@ describe("isIncompleteRow", () => {
   });
 });
 
-describe("collectMyDayNeighborOrders", () => {
-  const rows = [
-    row("a", "notStarted", "2026-05-27T05:00:00Z"),
-    row("b", "notStarted", "2026-05-27T04:00:00Z"),
-    row("moving", "notStarted", "2026-05-27T03:00:00Z"),
-    row("done", "completed", "2026-05-27T06:00:00Z"),
-    row("no-order", "notStarted", null),
-  ];
+// Seconds since the epoch of 2026-05-27T05:00:SS, for readable fixtures.
+const base = Date.parse("2026-05-27T05:00:00Z") / 1000;
+const at = (task_id: string, second: number) => ({ task_id, list_id: "L", committed_order: new Date((base + second) * 1000).toISOString() });
 
-  it("keeps only incomplete, ordered tasks and excludes the mover", () => {
-    const orders = collectMyDayNeighborOrders(rows, "moving");
-    expect(orders.sort((x, y) => y - x)).toEqual([
-      Date.parse("2026-05-27T05:00:00Z"),
-      Date.parse("2026-05-27T04:00:00Z"),
-    ]);
+describe("planMyDayMove", () => {
+  const now = Date.parse("2026-05-27T12:00:00Z");
+
+  it("puts top and bottom a minute past the edge, and at now in an empty day", () => {
+    const rows = [at("a", 50), at("b", 10)];
+    expect(planMyDayMove(rows, { kind: "top" }, now)).toEqual({ ok: true, seconds: base + 110, respace: [] });
+    expect(planMyDayMove(rows, { kind: "bottom" }, now)).toEqual({ ok: true, seconds: base - 50, respace: [] });
+    expect(planMyDayMove([], { kind: "at", index: 0 }, now)).toEqual({ ok: true, seconds: now / 1000, respace: [] });
   });
 
-  it("drops null/unparseable committed_order values", () => {
-    const orders = collectMyDayNeighborOrders(
-      [row("a", "notStarted", null), row("b", "notStarted", "not-a-date")],
-      "moving",
-    );
-    expect(orders).toEqual([]);
+  it("truncates sub-second neighbors to seconds before taking the midpoint", () => {
+    const rows = [{ task_id: "a", list_id: "L", committed_order: new Date((base + 3) * 1000 + 900).toISOString() }, at("b", 0)];
+    expect(planMyDayMove(rows, { kind: "at", index: 1 }, now)).toEqual({ ok: true, seconds: base + 1, respace: [] });
   });
 
-  it("returns empty when the mover is the only row", () => {
-    expect(collectMyDayNeighborOrders([rows[2]], "moving")).toEqual([]);
+  it("re-spaces through a tie, furthest neighbor first", () => {
+    const rows = [at("a", 9), at("b", 9), at("c", 9), at("d", 9), at("e", 0)];
+    expect(planMyDayMove(rows, { kind: "at", index: 1 }, now)).toEqual({
+      ok: true,
+      seconds: base + 10,
+      respace: [{ task_id: "a", list_id: "L", seconds: base + 11 }],
+    });
+    expect(planMyDayMove(rows, { kind: "at", index: 3 }, now)).toEqual({
+      ok: true,
+      seconds: base + 8,
+      respace: [{ task_id: "d", list_id: "L", seconds: base + 7 }],
+    });
+  });
+
+  it("stops pushing at the first neighbor that already clears its new value", () => {
+    const rows = [at("a", 20), at("b", 6), at("c", 5), at("d", 5), at("e", 4), at("f", 3)];
+    // Slot 2 sits between b (6) and c (5): upward moves only b, since a (20) clears 7.
+    expect(planMyDayMove(rows, { kind: "at", index: 2 }, now)).toEqual({
+      ok: true,
+      seconds: base + 6,
+      respace: [{ task_id: "b", list_id: "L", seconds: base + 7 }],
+    });
+  });
+
+  it("refuses when either side would take more than MY_DAY_RESPACE_MAX writes", () => {
+    const rows = Array.from({ length: 2 * MY_DAY_RESPACE_MAX + 4 }, (_, i) => at(`t${i}`, 30));
+    expect(planMyDayMove(rows, { kind: "at", index: MY_DAY_RESPACE_MAX + 2 }, now)).toEqual({ ok: false, reason: "order_precision_exhausted" });
+  });
+});
+
+describe("secondsToCommittedOrder", () => {
+  it("writes whole seconds the way To Do echoes them", () => {
+    expect(secondsToCommittedOrder(base + 49)).toBe("2026-05-27T05:00:49Z");
   });
 });
 

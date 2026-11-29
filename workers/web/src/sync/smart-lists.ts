@@ -55,12 +55,27 @@ const SORTS: Record<SmartList, (a: MirrorTask, b: MirrorTask) => number> = {
   completed: comparator(byCompleted, byModified),
 };
 
+// A list's open tasks and My Day, as the views sort them; the store places a
+// pending reorder's stand-in key among them.
+export const compareListOrder = comparator(byOrder);
+export const compareMyDayOrder = SORTS.my_day;
+
 const isOpen = (t: MirrorTask) => t.status !== "completed";
 
 // A task whose list has not arrived yet counts as being in a non-reference
 // list, so it is included until the list says otherwise.
 function inReferenceList(store: MirrorStore, t: MirrorTask): boolean {
   return t.list_id !== null && store.list(t.list_id)?.sync === "reference";
+}
+
+/**
+ * Whether the task is in today's My Day (SYNC-API 4.10): committed to today
+ * (any status), or, with the client's "show tasks due today" preference, open,
+ * due today and not postponed to today.
+ */
+export function inMyDay(t: MirrorTask, o: { today: string; dueTodayInMyDay?: boolean }): boolean {
+  if (t.my_day.committed_day === o.today) return true;
+  return o.dueTodayInMyDay === true && isOpen(t) && t.due === o.today && t.my_day.postponed_day !== o.today;
 }
 
 // A smart list's "Holds" rule. `requireOpen` is the list's own open
@@ -70,7 +85,7 @@ function holds(list: SmartList, t: MirrorTask, o: Omit<SmartOpts, "completedSinc
   const open = !requireOpen || isOpen(t);
   switch (list) {
     case "my_day":
-      return t.my_day.committed_day === o.today || (o.dueTodayInMyDay === true && isOpen(t) && t.due === o.today);
+      return inMyDay(t, o);
     case "important":
       return open && t.importance === "high";
     case "planned":
@@ -122,7 +137,7 @@ export function smartCounts(store: MirrorStore, opts: SmartOpts): Record<SmartLi
 export function listTasks(store: MirrorStore, listId: string): MirrorTask[] {
   const inList = store.tasks().filter((t) => t.list_id === listId);
   return [
-    ...inList.filter(isOpen).sort(comparator(byOrder)),
+    ...inList.filter(isOpen).sort(compareListOrder),
     ...inList.filter((t) => !isOpen(t)).sort(comparator(byCompleted, byModified)),
   ];
 }

@@ -39,6 +39,7 @@ function setup(opts: { blobs?: boolean } = {}) {
     index: c,
     graph: { deleteResource: async (url: string) => void graphDeletes.push(url) },
     writes: { run: (fn: () => Promise<unknown>) => fn() },
+    source: "graph",
   } as unknown as OpsContext;
   const sidOf = (kind: string, graphId: string) =>
     sql.exec<{ sid: string }>("SELECT sid FROM entity_map WHERE kind = ? AND graph_id = ?", kind, graphId).one().sid;

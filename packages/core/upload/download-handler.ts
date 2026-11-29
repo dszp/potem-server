@@ -47,7 +47,10 @@ export async function handleDownload(req: Request, env: AppEnv): Promise<Respons
 
   // Owner must be signed in for us to call Graph on their behalf. Check BEFORE
   // burning: a server-state issue must not consume the requester's one-shot link.
-  if (!(await loadTokens(env))) {
+  // Standalone mode has no Microsoft account: the blob store holds the only copy.
+  const standalone = (await ownerIndex(env).syncSource()).stored === "standalone";
+  if (standalone && !env.BLOBS) return json({ ok: false, reason: "attachments_unavailable" }, 501);
+  if (!standalone && !(await loadTokens(env))) {
     return json({ ok: false, reason: "not_authenticated" }, 503);
   }
 
@@ -72,8 +75,9 @@ export async function handleDownload(req: Request, env: AppEnv): Promise<Respons
   let bytes: Uint8Array | null;
   try {
     // The blob store's copy when there is one; else Graph's, kept for next time.
-    const read = await readAttachment(env, stub, scope, () =>
-      getAttachmentBytes(graph, scope.list_id, scope.task_id, scope.attachment_id),
+    const read = await readAttachment(
+      env, stub, scope,
+      standalone ? null : () => getAttachmentBytes(graph, scope.list_id, scope.task_id, scope.attachment_id),
     );
     bytes = read?.bytes ?? null;
   } catch (e) {
@@ -93,6 +97,9 @@ export async function handleDownload(req: Request, env: AppEnv): Promise<Respons
     });
     return json({ ok: false, reason: "unexpected_error" }, 500);
   }
+
+  // Standalone mode: the row exists (the mint checked) but the store has no bytes.
+  if (!bytes && standalone) return json({ ok: false, reason: "attachment_bytes_missing" }, 404);
 
   // Attachment gone, or no contentBytes returned — nothing to serve.
   if (!bytes) {

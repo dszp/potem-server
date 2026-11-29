@@ -1,7 +1,11 @@
 import { serve } from "@hono/node-server";
 import { log } from "@potem/core/log";
+import { chmodSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { dailyBlobSweep } from "./blob-sweep";
+import { fsBlobStore } from "./fs-blobs";
 import { openDatabase } from "./sqlite-db";
-import { buildNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
+import { prepareNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
 import { createHandler, startScheduler } from "./http";
 import { acquireInstanceLock, type InstanceLock } from "./single-instance";
 import { sweepKv } from "./sqlite-kv";
@@ -20,6 +24,12 @@ import { installProcessHandlers, withTimeout } from "./lifecycle";
 process.umask(0o077);
 
 const dbPath = process.env.MSTODO_DB ?? "/data/mstodo.sqlite";
+// Attachment bytes and theme images (docs/SYNC-API.md section 4.9): one
+// directory beside the database unless BLOB_DIR names another, created 0700
+// now so a bad path stops the start; the umask above keeps its files 0600.
+const blobDir = process.env.BLOB_DIR || join(dirname(dbPath), "blobs");
+mkdirSync(blobDir, { recursive: true, mode: 0o700 });
+chmodSync(blobDir, 0o700); // an existing directory is tightened too
 const port = Number(process.env.PORT ?? 8787);
 // Loopback by default, so a bare-metal start is not reachable from the network
 // until HOST says so. The container image sets HOST=0.0.0.0, and Compose still
@@ -61,9 +71,9 @@ try {
 }
 // From here on every exit path releases the lock (see lifecycle.ts).
 installProcessHandlers(lock);
-let built: ReturnType<typeof buildNodeEnv>;
+let built: Awaited<ReturnType<typeof prepareNodeEnv>>;
 try {
-  built = buildNodeEnv(db, process.env);
+  built = await prepareNodeEnv(db, process.env, fsBlobStore(blobDir));
 } catch (e) {
   lock.release();
   db.close();
@@ -72,7 +82,13 @@ try {
 const { env, core, state, push } = built;
 
 sweepKv(db);
-const scheduler = startScheduler(core, state, { maintenance: () => sweepKv(db) });
+const sweepBlobsDaily = dailyBlobSweep({ blobs: env.BLOBS, index: env.ownerIndex(), state });
+const scheduler = startScheduler(core, state, {
+  maintenance: () => {
+    sweepKv(db);
+    return sweepBlobsDaily();
+  },
+});
 const handler = createHandler(env, { publicOrigin });
 const server = serve({ fetch: handler.fetch, port, hostname });
 // Push sockets at /api/v1/sync/socket (docs/SYNC-API.md section 7.3).

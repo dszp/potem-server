@@ -2,6 +2,7 @@ import { log } from "../log";
 import type { AppEnv, IndexBackend } from "../ports";
 import { GraphError, type GraphClient } from "../graph/client";
 import type { SubstrateClient } from "../graph/substrate-client";
+import type { SyncSource } from "../index/sync-source";
 import { WriteLease, type WriteQueue } from "./write-lease";
 
 // What every write op needs, built once per caller (one MCP tool call, one sync
@@ -26,6 +27,10 @@ export interface OpsContext {
   // The single write queue; every op runs inside writes.run(). A caller
   // holding the lease across several ops passes WriteLease.hold()'s queue.
   writes: WriteQueue;
+  // Where the op writes (index/sync-source.ts): "graph" through Microsoft,
+  // "standalone" to the index alone (ops/standalone/). The index's stored source, read
+  // once per caller; each exported op dispatches on it in its first line.
+  source: SyncSource;
 }
 
 export function opsContext(deps: Omit<OpsContext, "writes"> & { writes?: WriteQueue }): OpsContext {

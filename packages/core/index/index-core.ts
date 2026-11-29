@@ -27,6 +27,7 @@ import { GraphClient, looksImmutable, GraphError, type TokenProvider } from "../
 import { followToTerminal, type DeltaRow } from "../graph/delta";
 import { encodeCursor, decodeCursor } from "../util/cursor";
 import { log } from "../log";
+import { applyStandaloneChange, insertDefaultList, StandaloneAbort, type StandaloneChange, type StandaloneDeps, type StandaloneResult } from "./standalone-writes";
 import type { AlarmScheduler, AppEnv, ChangeNotifier, SqlDb, SqlValue, StateStore, Transact } from "../ports";
 import {
   SCHEMA_DDL,
@@ -44,6 +45,7 @@ import {
   type SyncStatusReport,
 } from "./sql";
 import { applyMigrations, seedAppSettings } from "./migrations";
+import { parseSyncSource, type SyncSource } from "./sync-source";
 import {
   bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
@@ -274,6 +276,8 @@ const REAUTH_KEY = "auth:reauth";
 // KV's 60 s worst-case staleness after a write, plus margin.
 const PENDING_LISTS_CONFIG_KEY = "config:lists:pending";
 const LISTS_CONFIG_PENDING_MS = 90_000;
+// The stored sync source (index/sync-source.ts), written once per index.
+const SYNC_SOURCE_KEY = "sync:source";
 
 export class IndexCore implements TokenProvider {
   readonly #sql: SqlDb;
@@ -333,6 +337,93 @@ export class IndexCore implements TokenProvider {
         log.warn("migration_alarm_failed", { error: String(e) }),
       );
     }
+  }
+
+  // -- Sync source -----------------------------------------------------------
+  // The first call on an index with no stored source decides it: a populated
+  // index (a list or task row, or Microsoft tokens) is a Graph mirror and stays
+  // "graph" whatever SYNC_SOURCE says; an empty one takes SYNC_SOURCE, and an
+  // invalid value stores nothing. It runs here rather than in bootstrap()
+  // because loadTokens is async. Hosts and the sync entry points call it
+  // before acting, and the memo makes concurrent first calls share one decision.
+  #sourceDecided: Promise<void> | null = null;
+
+  #decideSyncSource(): Promise<void> {
+    this.#sourceDecided ??= (async () => {
+      const stored = await this.#state.get<SyncSource>(SYNC_SOURCE_KEY);
+      if (stored !== undefined) {
+        // A standalone index whose first decision stopped between storing the
+        // source and writing the default list gets the list now.
+        if (stored === "standalone") this.#ensureDefaultList();
+        return;
+      }
+      const populated =
+        this.#sql.exec("SELECT 1 FROM lists LIMIT 1").toArray().length > 0 ||
+        this.#sql.exec("SELECT 1 FROM tasks LIMIT 1").toArray().length > 0 ||
+        // Index-only callers (some tests, tools) build an env without KV; no KV, no tokens.
+        (this.#env.TODO_CACHE ? (await loadTokens(this.#env)) !== null : false);
+      const source = populated ? "graph" : parseSyncSource(this.#env.SYNC_SOURCE);
+      // The source is stored before the default list is written: a list row
+      // first would make an interrupted decision read the index as populated,
+      // and so as Graph.
+      if (source) await this.#state.put(SYNC_SOURCE_KEY, source);
+      if (source === "standalone") this.#ensureDefaultList();
+    })().catch((e) => {
+      this.#sourceDecided = null;
+      throw e;
+    });
+    return this.#sourceDecided;
+  }
+
+  // The default list of a standalone index (standalone-writes.ts insertDefaultList); a
+  // no-op once the index has any list.
+  #ensureDefaultList(): void {
+    const sid = crypto.randomUUID().replaceAll("-", "");
+    this.#transact(() => insertDefaultList(this.#sql, sid, Date.now()));
+  }
+
+  // stored is what the index runs as (ops use it); configured is what
+  // SYNC_SOURCE asks for. They differ on a mismatch, and then no sync runs.
+  // An index with nothing stored (invalid variable) reports "graph" as stored
+  // and mismatches via configured null.
+  async syncSource(): Promise<{ stored: SyncSource; configured: SyncSource | null; mismatch: boolean }> {
+    await this.#decideSyncSource();
+    const stored = (await this.#state.get<SyncSource>(SYNC_SOURCE_KEY)) ?? "graph";
+    const configured = parseSyncSource(this.#env.SYNC_SOURCE);
+    return { stored, configured, mismatch: configured !== stored };
+  }
+
+  // TEST ONLY. Overwrites the stored source, which nothing else may do: the
+  // real switch of a populated index is a later design. Static, so it is no
+  // instance method and never part of the Durable Object's RPC surface.
+  static async __setSyncSourceForTest(core: IndexCore, source: SyncSource): Promise<void> {
+    await core.#decideSyncSource();
+    await core.#state.put(SYNC_SOURCE_KEY, source);
+    core.#sourceDecided = Promise.resolve();
+  }
+
+  // True when the index is its own source of truth: nothing in it comes from or
+  // goes to Microsoft, so every path that would reach Graph, Substrate or the
+  // token endpoint stops here.
+  async #isStandalone(): Promise<boolean> {
+    return (await this.syncSource()).stored === "standalone";
+  }
+
+  // The token chain is Microsoft's. Standalone mode has no sign-in, so a caller that
+  // reaches for a token gets a named refusal, which the tool layer reports as
+  // reauth_required, rather than "not_authenticated".
+  async #refuseTokensInStandaloneMode(): Promise<void> {
+    if (await this.#isStandalone()) throw new ReauthRequiredError("unavailable_in_standalone_mode");
+  }
+
+  // Both sync entry points call this first; a mismatch is logged and sync skipped.
+  // A standalone index has nothing to sync, mismatch or not.
+  async #syncRefused(): Promise<boolean> {
+    const s = await this.syncSource();
+    if (s.stored === "standalone") return true;
+    if (!s.mismatch) return false;
+    log.warn("sync_source_mismatch", { stored: s.stored, configured: s.configured });
+    return true;
   }
 
   // -- MCP grant epoch + re-auth state --------------------------------------
@@ -431,6 +522,7 @@ export class IndexCore implements TokenProvider {
   // REFRESH_SKEW_MS of expiry. The agent already gates on freshness before
   // delegating, but the DO re-checks so its own sync loop shares the same path.
   async getAccessToken(): Promise<string> {
+    await this.#refuseTokensInStandaloneMode();
     const stored = await loadTokens(this.#env);
     if (!stored) throw new Error("not_authenticated");
     if (stored.expires_at > Date.now() + REFRESH_SKEW_MS) return stored.access_token;
@@ -439,6 +531,7 @@ export class IndexCore implements TokenProvider {
 
   // Forces a refresh regardless of current freshness (GraphClient 401 path).
   async refreshToken(): Promise<string> {
+    await this.#refuseTokensInStandaloneMode();
     const stored = await loadTokens(this.#env);
     if (!stored) throw new Error("not_authenticated");
     return this.#refreshResource("graph");
@@ -455,6 +548,7 @@ export class IndexCore implements TokenProvider {
   // one (serialized with Graph refreshes) when stale. Throws "my_day_unavailable"
   // if AAD has reported the EXO scope is not consented for this owner.
   async getSubstrateAccessToken(): Promise<string> {
+    await this.#refuseTokensInStandaloneMode();
     if (this.#substrateUnavailable) throw new Error("my_day_unavailable");
     const cached = this.#substrateToken;
     if (cached && cached.expires_at > Date.now() + REFRESH_SKEW_MS) return cached.access_token;
@@ -462,7 +556,8 @@ export class IndexCore implements TokenProvider {
   }
 
   // Forces a substrate re-mint (SubstrateClient 401 path).
-  forceSubstrateRefresh(): Promise<string> {
+  async forceSubstrateRefresh(): Promise<string> {
+    await this.#refuseTokensInStandaloneMode();
     this.#substrateToken = null;
     return this.#refreshResource("substrate");
   }
@@ -1011,6 +1106,52 @@ export class IndexCore implements TokenProvider {
     return rows.length > 0 ? rows[0] : null;
   }
 
+  // One task's whole row, or null. The standalone ops build their results from it.
+  getTaskRow(taskId: string): TaskRow | null {
+    return (this.#sql.exec("SELECT * FROM tasks WHERE task_id = ?", taskId).toArray()[0] as unknown as TaskRow | undefined) ?? null;
+  }
+
+  // A list's tasks and their manual order: the neighbours a standalone reorder
+  // places a task among.
+  listTaskOrders(listId: string): Array<{ task_id: string; order_datetime: string | null }> {
+    return this.#sql
+      .exec<{ task_id: string; order_datetime: string | null }>("SELECT task_id, order_datetime FROM tasks WHERE list_id = ?", listId)
+      .toArray();
+  }
+
+  // A task's linked resources as stored.
+  getLinkedResources(taskId: string): Array<{
+    link_id: string; task_id: string; list_id: string; web_url: string | null; display_name: string | null;
+    application_name: string | null; external_id: string | null;
+  }> {
+    return this.#sql
+      .exec<{
+        link_id: string; task_id: string; list_id: string; web_url: string | null; display_name: string | null;
+        application_name: string | null; external_id: string | null;
+      }>(
+        "SELECT link_id, task_id, list_id, web_url, display_name, application_name, external_id FROM linked_resources WHERE task_id = ? ORDER BY link_id",
+        taskId,
+      )
+      .toArray();
+  }
+
+  // A task's attachments as stored, oldest first. In standalone mode this is the
+  // only record of them; the MCP attachment reads build Graph's shape from it.
+  getAttachments(taskId: string): Array<{
+    attachment_id: string; name: string | null; size: number | null; content_type: string | null;
+    kind: string | null; modified_at: number | null;
+  }> {
+    return this.#sql
+      .exec<{
+        attachment_id: string; name: string | null; size: number | null; content_type: string | null;
+        kind: string | null; modified_at: number | null;
+      }>(
+        "SELECT attachment_id, name, size, content_type, kind, modified_at FROM attachments WHERE task_id = ? ORDER BY modified_at, attachment_id",
+        taskId,
+      )
+      .toArray();
+  }
+
   // Human-readable task title + owning list name for a task id, or null if the
   // task isn't indexed. Used to label the web upload page (create_upload_link)
   // so it shows the task name instead of the opaque Graph id.
@@ -1120,9 +1261,18 @@ export class IndexCore implements TokenProvider {
     const pending = { cfg, at: Date.now() };
     this.#pendingListsConfig = pending;
     await this.#state.put(PENDING_LISTS_CONFIG_KEY, pending);
+    // A Graph mirror drops an excluded list's rows (To Do still has them). A
+    // standalone index is their only copy, so it keeps them, and the feed hides an
+    // excluded list's tasks instead (change-feed.ts buildTasks): each task is
+    // logged again so devices drop it now and get it back when the list is
+    // switched back on.
+    const standalone = await this.#isStandalone();
     const changed = this.#transact(() => {
       const c = this.#storeListSync(this.listLists(), cfg);
-      for (const x of c) if (x.to === "excluded") this.#purgeSkippedList(x.list_id);
+      for (const x of c) {
+        if (!standalone && x.to === "excluded") this.#purgeSkippedList(x.list_id);
+        if (standalone && (x.to === "excluded" || x.from === "excluded")) this.#relogListTasks(x.list_id);
+      }
       return c;
     });
     // Hot lists also make alarm() re-arm at once when this lands mid-cycle,
@@ -2343,6 +2493,29 @@ export class IndexCore implements TokenProvider {
     });
   }
 
+  // Standalone mode: apply one write to the index itself, in one transaction, so
+  // the change and its feed rows land together or not at all. Refused unless
+  // the stored source is "standalone" (a Graph-mode index is written through
+  // Microsoft). The decision is async (the stored source is read from state);
+  // the transaction is synchronous.
+  // `deps` lets a test hand out sids it controls; the host never passes it.
+  async applyStandalone(change: StandaloneChange, deps: Partial<Pick<StandaloneDeps, "mintSid">> = {}): Promise<StandaloneResult> {
+    if ((await this.syncSource()).stored !== "standalone") return { ok: false, reason: "not_standalone" };
+    try {
+      return this.#transact(() =>
+        applyStandaloneChange(this.#sql, change, {
+          mintSid: deps.mintSid ?? (() => crypto.randomUUID().replaceAll("-", "")),
+          timeZone: this.#env.TIMEZONE,
+        }),
+      );
+    } catch (e) {
+      // The transaction has rolled back; a change that aborted itself answers
+      // with its result instead of an error.
+      if (e instanceof StandaloneAbort) return e.result;
+      throw e;
+    }
+  }
+
   // For the ambiguous-create recovery: when the mirror first saw each Graph
   // ID (its entity_map row), and whether its sid was chosen by the app (set by
   // reserveSid/adoptSid). An entity that already carries an app's sid was made
@@ -2457,7 +2630,7 @@ export class IndexCore implements TokenProvider {
       attachment_cache: boolean;
       theme_images: boolean;
       push: "none" | "websocket";
-      source: "graph";
+      source: SyncSource;
     };
   }> {
     let serverId = await this.#state.get<string>("sync:server_id");
@@ -2465,8 +2638,12 @@ export class IndexCore implements TokenProvider {
       serverId = crypto.randomUUID();
       await this.#state.put("sync:server_id", serverId);
     }
-    const myDay = myDayEnabled(this.#env);
-    const appearance = myDay && !this.#substrateUnavailable && !this.#appearanceUnavailable;
+    const source = (await this.syncSource()).stored;
+    // In standalone mode the index is the only copy of My Day, step order, every
+    // sub-resource and the sidebar, and the standalone ops write all of them.
+    const standalone = source === "standalone";
+    const myDay = standalone || myDayEnabled(this.#env);
+    const appearance = standalone || (myDay && !this.#substrateUnavailable && !this.#appearanceUnavailable);
     return {
       server_id: serverId,
       cursor: currentCursor(this.#sql),
@@ -2478,12 +2655,12 @@ export class IndexCore implements TokenProvider {
         // an app sends postponed_day only to a server that accepts the field.
         my_day_due_today: myDay,
         // Step order is read from Substrate by the sub-resource scan.
-        step_order: myDay && checklistCacheEnabled(this.#env),
+        step_order: standalone || (myDay && checklistCacheEnabled(this.#env)),
         // The feed carries every task's steps, links and attachments only when
         // the sub-resource scan runs (the checklist cache). Without it a task
         // carries just the ones written through this server, and those can go
         // stale when edited in another app.
-        sub_resources: checklistCacheEnabled(this.#env),
+        sub_resources: standalone || checklistCacheEnabled(this.#env),
         // Sidebar groups, order and theme are read from Substrate (section
         // 10.4). Off when the Exchange Online scope is missing or refused.
         list_appearance: appearance,
@@ -2493,14 +2670,16 @@ export class IndexCore implements TokenProvider {
         // that rejects them.
         list_appearance_write: appearance,
         // GET /api/v1/attachments/{sid} streams an attachment's bytes.
-        attachment_download: true,
-        attachment_upload: true,
+        // In standalone mode the blob store holds the only copy of every file, so
+        // without one there is nothing to upload to or download from.
+        attachment_download: !standalone || !!this.#env.BLOBS,
+        attachment_upload: !standalone || !!this.#env.BLOBS,
         // The blob store (section 4.9) is a binding every host entry point
         // shares, so the index sees the same one the routes use.
         attachment_cache: !!this.#env.BLOBS,
         theme_images: !!this.#env.BLOBS,
         push: "websocket",
-        source: "graph",
+        source,
       },
     };
   }
@@ -2605,6 +2784,7 @@ export class IndexCore implements TokenProvider {
   // Arm the alarm ~now if none is pending. Called by the cron heartbeat and on
   // cold reads so a fresh index warms without waiting for the next cron tick.
   async ensureSyncing(): Promise<void> {
+    if (await this.#syncRefused()) return;
     const pending = await this.#alarms.getAlarm();
     if (pending === null) await this.#alarms.setAlarm(Date.now() + 1);
   }
@@ -2624,6 +2804,7 @@ export class IndexCore implements TokenProvider {
       resourceId?: string;
     }>,
   ): Promise<{ accepted: number; rejected: number }> {
+    if (await this.#isStandalone()) return { accepted: 0, rejected: items.length };
     let accepted = 0;
     let rejected = 0;
     const work: Array<{ listId: string; taskId?: string; changeType?: string }> = [];
@@ -2724,6 +2905,7 @@ export class IndexCore implements TokenProvider {
   async onLifecycleEvent(
     items: Array<{ subscriptionId?: string; clientState?: string; lifecycleEvent?: string }>,
   ): Promise<{ reauthorized: number; removed: number; missed: number; rejected: number }> {
+    if (await this.#isStandalone()) return { reauthorized: 0, removed: 0, missed: 0, rejected: items.length };
     let reauthorized = 0;
     let removed = 0;
     let missed = 0;
@@ -2802,6 +2984,7 @@ export class IndexCore implements TokenProvider {
   // One sync cycle per alarm, then re-arm: soon if anything is still mid-cycle
   // (baseline draining), else at the configured interval.
   async alarm(): Promise<void> {
+    if (await this.#syncRefused()) return;
     // Cold / never-authorized: nothing to sync. Don't re-arm — ensureSyncing()
     // (cron heartbeat or a post-/authorize read) restarts the loop.
     if (!(await loadTokens(this.#env))) return;
@@ -2835,6 +3018,7 @@ export class IndexCore implements TokenProvider {
   // anything first: rows stay served while the baseline runs, and rows it
   // doesn't return are deleted when it completes (section 3.3).
   async resync(listId?: string): Promise<void> {
+    if (await this.#isStandalone()) return;
     if (listId) {
       this.#beginSweep(`tasks:${listId}`);
     } else {
@@ -2906,7 +3090,14 @@ export class IndexCore implements TokenProvider {
   // REVIEW (post-Phase 5): once more pieces land, revisit whether to kick an
   // immediate ensureSyncing() after token storage for a prompter re-baseline,
   // and whether multi-account keying changes this single-instance assumption.
+  //
+  // Refused in standalone mode: the index is the only copy of the owner's tasks, so
+  // a wipe would lose them for good. The auth callback refuses another account
+  // first (owner_mismatch); this guard holds for any other caller.
   async resetIdentity(): Promise<void> {
+    if (await this.#isStandalone()) {
+      throw new Error("identity_reset_refused: in standalone mode the index holds the only copy of the tasks");
+    }
     this.#identityGeneration++; // H4: invalidate any in-flight token refresh (first)
     this.#refreshInFlight = {};
     this.#refreshChain = Promise.resolve();
@@ -3090,6 +3281,20 @@ export class IndexCore implements TokenProvider {
       }
     }
     return anyOutstanding;
+  }
+
+  // Log every task of a list again, under the list's current sid, so the
+  // feed sends each one (live or as a deletion, by the list's setting).
+  #relogListTasks(listId: string): void {
+    const tasks = `SELECT m.sid FROM tasks t JOIN entity_map m ON m.kind = 'task' AND m.graph_id = t.task_id WHERE t.list_id = ?`;
+    this.#sql.exec(`DELETE FROM sync_log WHERE kind = 'task' AND sid IN (${tasks})`, listId);
+    this.#sql.exec(
+      `INSERT INTO sync_log (kind, sid, deleted, list_sid, at_ms)
+         SELECT 'task', sid, 0, (SELECT sid FROM entity_map WHERE kind = 'list' AND graph_id = ?), ? FROM (${tasks})`,
+      listId,
+      Date.now(),
+      listId,
+    );
   }
 
   // Drop a skipped list's indexed rows + task sync_state (FTS cascades via the

@@ -6,6 +6,7 @@ import type { BffFetch } from "../api.ts";
 import type { Edits } from "../edits.ts";
 import { olderTasks, parseSearchResponse, searchDetailSource, parseTaskResponse, searchPath, searchText } from "../model.ts";
 import { type Route, replaceRoute } from "../route.ts";
+import type { Uploader } from "../uploads.ts";
 import { useRemote } from "../use-remote.ts";
 import { useStoreKey } from "../use-store.ts";
 import { BackIcon } from "./icons.tsx";
@@ -180,8 +181,11 @@ export function SearchDetail({
   timeZone,
   onBack,
   onOpenAttachment,
+  onPreviewAttachment,
   edits,
   myDay,
+  stepOrder,
+  uploads,
 }: {
   store: MirrorStore;
   bff: BffFetch;
@@ -190,14 +194,19 @@ export function SearchDetail({
   timeZone: string;
   onBack: () => void;
   onOpenAttachment: (href: string, name: string) => void;
+  onPreviewAttachment: (href: string, name: string) => void;
   edits: Edits;
   myDay: boolean;
+  /** Whether a mirrored task's steps can be reordered (canReorderSteps). */
+  stepOrder: boolean;
+  /** The uploader, when the server takes uploads; a mirrored task gets it. */
+  uploads?: Uploader;
 }) {
   useStoreKey(store, { task: id });
   const source = searchDetailSource(store, id);
   const [remote, retry] = useRemote(bff, source === "server" ? `tasks/${encodeURIComponent(id)}` : null, parseTaskResponse);
-  const props = { store, id, today, timeZone, onBack, onOpenAttachment, myDay };
-  if (source === "store") return <TaskDetail {...props} edits={edits} onDeleted={onBack} />;
+  const props = { store, id, today, timeZone, onBack, onOpenAttachment, onPreviewAttachment, myDay };
+  if (source === "store") return <TaskDetail {...props} edits={edits} stepOrder={stepOrder} uploads={uploads} onDeleted={onBack} />;
   if (source === "gone") return <TaskDetail {...props} placeholder={<p className="empty">This task no longer exists.</p>} />;
   switch (remote.status) {
     case "ok":

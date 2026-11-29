@@ -940,11 +940,283 @@ describe("POST /bff/api/sync/mutations", () => {
   });
 });
 
+const UPLOAD_MAX = 26_214_400;
+const UPLOAD_HEADERS = { "x-potem": "1", origin: WEB };
+const TASK_SID = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b";
+const FILE_SID = "0190a1b2-c3d4-4e5f-8a9b-ffffffffffff";
+const uploadQuery = (params: Record<string, string> = { task_id: TASK_SID, sid: FILE_SID, name: "notes.txt" }) =>
+  new URLSearchParams(params).toString();
+
+describe("POST /bff/api/attachments", () => {
+  const upload = (
+    jar: Jar,
+    body: BodyInit | null,
+    { query = uploadQuery(), headers = UPLOAD_HEADERS as Record<string, string>, extra = {} as RequestInit } = {},
+  ) => jar.api(`attachments?${query}`, { method: "POST", headers, body, ...extra });
+  const bytesOf = (n: number) => new Uint8Array(n).map((_, i) => i % 251);
+
+  it("streams the exact bytes with a rebuilt query and only the allowed headers", async () => {
+    const jar = await signedIn();
+    const session = (await jar.unseal<Session>(SESSION_COOKIE))!;
+    const bytes = bytesOf(4096);
+    // The page's order and spelling: name first, a space as %20, and the
+    // name's own reserved characters. The upstream gets the three again,
+    // encoded by the BFF.
+    const query = `name=${encodeURIComponent("Q3 plan & notes.txt")}&sid=${FILE_SID}&task_id=${TASK_SID}`;
+    const res = await upload(jar, bytes, {
+      query,
+      headers: {
+        ...UPLOAD_HEADERS,
+        "content-type": "image/png",
+        "content-length": String(bytes.byteLength),
+        authorization: "Bearer forged",
+        "x-custom": "1",
+      },
+    });
+    expect(res.status).toBe(200);
+    const [call] = server.apiRequests;
+    expect(call.method).toBe("POST");
+    const target = new URL(call.path, SERVER);
+    expect(target.pathname).toBe("/api/v1/attachments");
+    expect([...target.searchParams]).toEqual([
+      ["task_id", TASK_SID],
+      ["sid", FILE_SID],
+      ["name", "Q3 plan & notes.txt"],
+    ]);
+    expect(call.body).toEqual(bytes);
+    expect([...call.headers.keys()].sort()).toEqual(["authorization", "content-length", "content-type"]);
+    expect(call.headers.get("authorization")).toBe(`Bearer ${session.access_token}`);
+    expect(call.headers.get("content-type")).toBe("image/png");
+    expect(call.headers.get("content-length")).toBe("4096");
+  });
+
+  it("streams the body instead of buffering it", async () => {
+    const jar = await signedIn();
+    const { stream, state } = chunkedBody(4, 1024);
+    const inner = cfg.upstream;
+    let atCall: { pulled: number; isStream: boolean } | null = null;
+    cfg.upstream = (path, init) => {
+      atCall = { pulled: state.pulled, isStream: init?.body instanceof ReadableStream };
+      return inner(path, init);
+    };
+    const res = await upload(jar, stream, {
+      headers: { ...UPLOAD_HEADERS, "content-length": "4096" },
+      extra: { duplex: "half" } as RequestInit,
+    });
+    expect(res.status).toBe(200);
+    // The upstream call gets the stream itself, not one chunk of it read yet.
+    expect(atCall).toEqual({ pulled: 0, isStream: true });
+    expect(server.apiRequests[0].body?.byteLength).toBe(4096);
+  });
+
+  it("sends application/octet-stream when the page sends no Content-Type, and cf-access-token when the session has one", async () => {
+    server.access = "forbidden";
+    const jar = await signedIn();
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(200);
+    const [call] = server.apiRequests;
+    expect(call.headers.get("content-type")).toBe("application/octet-stream");
+    expect(call.headers.get("cf-access-token")).toBe(CF_ACCESS_TOKEN);
+  });
+
+  it("returns the server's status and JSON body, with only its Content-Type", async () => {
+    const jar = await signedIn();
+    const answers: [number, unknown][] = [
+      [200, { status: "applied", sid: FILE_SID, cursor: "c-9" }],
+      [200, { status: "duplicate", sid: FILE_SID, cursor: "c-9" }],
+      [409, { error: "in_progress", retry: true }],
+      [409, { error: "ambiguous_create" }],
+      [413, { error: "too_large", max: UPLOAD_MAX }],
+      [503, { error: "write_busy", retry: true }],
+    ];
+    for (const [status, body] of answers) {
+      server.apiReply = () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json", "set-cookie": "upstream=1; Path=/", "x-internal": "secret" },
+        });
+      const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+      expect(res.status, JSON.stringify(body)).toBe(status);
+      expect(await res.json()).toEqual(body);
+      expect([...res.headers.keys()]).toEqual(["content-type"]);
+    }
+  });
+
+  it("turns an upstream 401 into session_refresh_needed", async () => {
+    const jar = await signedIn();
+    server.grants[0].revoked = true;
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "session_refresh_needed" });
+  });
+
+  it("turns an upstream 403 access_denied into signed_out", async () => {
+    const jar = await signedIn();
+    server.apiReply = () => new Response(JSON.stringify({ error: "access_denied" }), { status: 403, headers: { "content-type": "application/json" } });
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "signed_out" });
+  });
+
+  it("turns an upstream redirect into 502 upstream_redirect, without a Location", async () => {
+    const jar = await signedIn();
+    server.apiReply = () => new Response(null, { status: 302, headers: { location: "https://team.cloudflareaccess.com/x" } });
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "upstream_redirect" });
+    expect(res.headers.has("location")).toBe(false);
+  });
+
+  it("turns a network failure into 502 upstream_unavailable", async () => {
+    const jar = await signedIn();
+    cfg.upstream = async () => {
+      throw new TypeError("network down");
+    };
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "upstream_unavailable" });
+  });
+
+  it("refuses a repeated Content-Length with 400, before reading the body", async () => {
+    const jar = await signedIn();
+    const { stream, state } = chunkedBody(1, 10);
+    // Headers joins the two into "10, 10", which is not a length.
+    const headers: [string, string][] = [["x-potem", "1"], ["origin", WEB], ["content-length", "10"], ["content-length", "10"]];
+    const res = await handleApi(
+      jar.request(`/bff/api/attachments?${uploadQuery()}`, { method: "POST", headers, body: stream, duplex: "half" } as RequestInit),
+      cfg,
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "bad_request" });
+    expect(state.pulled).toBe(0);
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("refuses a request without X-Potem or the web Origin with 403 forbidden", async () => {
+    const jar = await signedIn();
+    const cases: Record<string, string>[] = [
+      { origin: WEB, "content-length": "10" },
+      { "x-potem": "1", "content-length": "10" },
+      { "x-potem": "1", origin: "https://evil.example.com", "content-length": "10" },
+    ];
+    for (const headers of cases) {
+      const res = await upload(jar, bytesOf(10), { headers });
+      expect(res.status, JSON.stringify(headers)).toBe(403);
+      expect(await res.json()).toEqual({ error: "forbidden" });
+    }
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("refuses a request without Content-Length with 411 length_required", async () => {
+    const jar = await signedIn();
+    const { stream } = chunkedBody(1, 10);
+    const res = await upload(jar, stream, { extra: { duplex: "half" } as RequestInit });
+    expect(res.status).toBe(411);
+    expect(await res.json()).toEqual({ error: "length_required" });
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("refuses a Content-Length over 25 MiB with 413 before reading the body", async () => {
+    const jar = await signedIn();
+    const { stream, state } = chunkedBody(1, 16);
+    const res = await upload(jar, stream, {
+      headers: { ...UPLOAD_HEADERS, "content-length": String(UPLOAD_MAX + 1) },
+      extra: { duplex: "half" } as RequestInit,
+    });
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: "too_large", max: UPLOAD_MAX });
+    expect(state.pulled).toBe(0);
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("forwards a Content-Length of exactly 25 MiB", async () => {
+    const jar = await signedIn();
+    server.apiReply = () => new Response(JSON.stringify({ status: "applied", sid: FILE_SID, cursor: "c" }), { headers: { "content-type": "application/json" } });
+    const res = await upload(jar, bytesOf(UPLOAD_MAX), { headers: { ...UPLOAD_HEADERS, "content-length": String(UPLOAD_MAX) } });
+    expect(res.status).toBe(200);
+    expect(server.apiRequests[0].body?.byteLength).toBe(UPLOAD_MAX);
+  });
+
+  it("refuses a malformed Content-Length with 400", async () => {
+    const jar = await signedIn();
+    for (const length of ["-1", "1e3", "0x10", "1.5", "ten"]) {
+      const { stream } = chunkedBody(1, 10);
+      const req = jar.request(`/bff/api/attachments?${uploadQuery()}`, {
+        method: "POST",
+        headers: { ...UPLOAD_HEADERS, "content-length": length },
+        body: stream,
+        duplex: "half",
+      } as RequestInit);
+      const res = await handleApi(req, cfg);
+      expect(res.status, length).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_request" });
+    }
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("refuses a missing, extra, repeated or malformed parameter with 400 bad_request", async () => {
+    const jar = await signedIn();
+    const good = { task_id: TASK_SID, sid: FILE_SID, name: "notes.txt" };
+    const queries = [
+      uploadQuery({ sid: FILE_SID, name: "notes.txt" }),
+      uploadQuery({ task_id: TASK_SID, name: "notes.txt" }),
+      uploadQuery({ task_id: TASK_SID, sid: FILE_SID }),
+      uploadQuery({ ...good, extra: "1" }),
+      `${uploadQuery()}&sid=${FILE_SID}`,
+      uploadQuery({ ...good, task_id: "" }),
+      uploadQuery({ ...good, sid: "a_b" }),
+      uploadQuery({ ...good, sid: "a/b" }),
+      uploadQuery({ ...good, task_id: "a".repeat(65) }),
+      uploadQuery({ ...good, name: "" }),
+      uploadQuery({ ...good, name: "a".repeat(256) }),
+      "",
+    ];
+    for (const query of queries) {
+      const res = await upload(jar, bytesOf(10), { query, headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+      expect(res.status, query).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_request" });
+    }
+    expect(server.apiRequests).toHaveLength(0);
+    // The edges that pass: 64-character sids and a 255-character name, counted after decoding.
+    const edge = uploadQuery({ task_id: "A".repeat(64), sid: "0-z".repeat(21) + "x", name: "é".repeat(255) });
+    const res = await upload(jar, bytesOf(10), { query: edge, headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(200);
+  });
+
+  it("asks for a refresh with an expiring session, without calling the server", async () => {
+    const jar = await signedIn();
+    now += 3600 - 30;
+    jar.values.set(SESSION_COOKIE, await reseal(jar, { last_seen: now }));
+    const res = await upload(jar, bytesOf(10), { headers: { ...UPLOAD_HEADERS, "content-length": "10" } });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "session_refresh_needed" });
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("refuses every method but POST with 405 naming POST", async () => {
+    const jar = await signedIn();
+    for (const method of ["GET", "PUT", "PATCH", "DELETE"]) {
+      const res = await jar.api(`attachments?${uploadQuery()}`, { method, headers: UPLOAD_HEADERS });
+      expect(res.status, method).toBe(405);
+      expect(res.headers.get("allow"), method).toBe("POST");
+    }
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("leaves GET /bff/api/attachments/{id} a read", async () => {
+    const jar = await signedIn();
+    const res = await jar.api("attachments/att-1");
+    expect(res.status).toBe(200);
+    expect(server.apiRequests[0]).toMatchObject({ method: "GET", path: "/api/v1/attachments/att-1" });
+  });
+});
+
 describe("apiRoute", () => {
   it("maps an allowlisted path to /api/v1 and the one method it takes", () => {
-    expect(apiRoute("tasks/abc_D-9")).toEqual({ path: "/api/v1/tasks/abc_D-9", method: "GET" });
-    expect(apiRoute("sync/info")).toEqual({ path: "/api/v1/sync/info", method: "GET" });
-    expect(apiRoute("sync/mutations")).toEqual({ path: "/api/v1/sync/mutations", method: "POST" });
+    expect(apiRoute("tasks/abc_D-9")).toEqual({ path: "/api/v1/tasks/abc_D-9", method: "GET", kind: "read" });
+    expect(apiRoute("sync/info")).toEqual({ path: "/api/v1/sync/info", method: "GET", kind: "read" });
+    expect(apiRoute("sync/mutations")).toEqual({ path: "/api/v1/sync/mutations", method: "POST", kind: "mutations" });
+    expect(apiRoute("attachments")).toEqual({ path: "/api/v1/attachments", method: "POST", kind: "upload" });
   });
 
   it("refuses encoded, dotted, doubled, backslashed and empty segments", () => {

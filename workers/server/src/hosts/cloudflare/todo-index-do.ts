@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { IndexCore, announcing, type IndexCoreMethods } from "@potem/core/index/index-core";
 import type { ChangeNotifier } from "@potem/core/ports";
+import type { StandaloneChange } from "@potem/core/index/standalone-writes";
 import { appEnv } from "./env";
 
 // Re-exported for existing importers; the implementations live in core.
@@ -30,7 +31,11 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
     // object, so idle sockets cost no duration (docs/SYNC-API.md section 7.1).
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     // Runs once per instance before any request is delivered.
-    ctx.blockConcurrencyWhile(async () => this.#core.bootstrap());
+    // The sync source is decided here too, so it is stored before any request.
+    ctx.blockConcurrencyWhile(async () => {
+      this.#core.bootstrap();
+      await this.#core.syncSource();
+    });
   }
 
   // Push socket upgrade (docs/SYNC-API.md section 7.2). Reached only through
@@ -90,14 +95,18 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   forceSubstrateRefresh(...a: Parameters<IndexCore["forceSubstrateRefresh"]>) { return this.#core.forceSubstrateRefresh(...a); }
   getAccessToken(...a: Parameters<IndexCore["getAccessToken"]>) { return this.#core.getAccessToken(...a); }
   getChecklistItems(...a: Parameters<IndexCore["getChecklistItems"]>) { return this.#core.getChecklistItems(...a); }
+  getLinkedResources(...a: Parameters<IndexCore["getLinkedResources"]>) { return this.#core.getLinkedResources(...a); }
+  getAttachments(...a: Parameters<IndexCore["getAttachments"]>) { return this.#core.getAttachments(...a); }
   getList(...a: Parameters<IndexCore["getList"]>) { return this.#core.getList(...a); }
   getMyDayFields(...a: Parameters<IndexCore["getMyDayFields"]>) { return this.#core.getMyDayFields(...a); }
   getMyDayScanState(...a: Parameters<IndexCore["getMyDayScanState"]>) { return this.#core.getMyDayScanState(...a); }
   getSubscriptions(...a: Parameters<IndexCore["getSubscriptions"]>) { return this.#core.getSubscriptions(...a); }
   getSubstrateAccessToken(...a: Parameters<IndexCore["getSubstrateAccessToken"]>) { return this.#core.getSubstrateAccessToken(...a); }
   getTaskMeta(...a: Parameters<IndexCore["getTaskMeta"]>) { return this.#core.getTaskMeta(...a); }
+  getTaskRow(...a: Parameters<IndexCore["getTaskRow"]>) { return this.#core.getTaskRow(...a); }
   isListSynced(...a: Parameters<IndexCore["isListSynced"]>) { return this.#core.isListSynced(...a); }
   listLists(...a: Parameters<IndexCore["listLists"]>) { return this.#core.listLists(...a); }
+  listTaskOrders(...a: Parameters<IndexCore["listTaskOrders"]>) { return this.#core.listTaskOrders(...a); }
   markChecklistDirty(...a: Parameters<IndexCore["markChecklistDirty"]>) { return this.#core.markChecklistDirty(...a); }
   markMyDayUnavailable(...a: Parameters<IndexCore["markMyDayUnavailable"]>) { return this.#core.markMyDayUnavailable(...a); }
   markReauthRequired(...a: Parameters<IndexCore["markReauthRequired"]>) { return this.#core.markReauthRequired(...a); }
@@ -105,6 +114,9 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   syncCursor(...a: Parameters<IndexCore["syncCursor"]>) { return this.#core.syncCursor(...a); }
   adoptSid(...a: Parameters<IndexCore["adoptSid"]>) { return this.#core.adoptSid(...a); }
   reserveSid(...a: Parameters<IndexCore["reserveSid"]>) { return this.#core.reserveSid(...a); }
+  // The change only: applyStandalone's second parameter (a sid minter) is for tests
+  // on the core, not something an RPC caller may supply.
+  applyStandalone(change: StandaloneChange) { return this.#core.applyStandalone(change); }
   createCandidates(...a: Parameters<IndexCore["createCandidates"]>) { return this.#core.createCandidates(...a); }
   forgetSubresources(...a: Parameters<IndexCore["forgetSubresources"]>) { return this.#core.forgetSubresources(...a); }
   setStepOrder(...a: Parameters<IndexCore["setStepOrder"]>) { return this.#core.setStepOrder(...a); }
@@ -130,6 +142,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   pruneMutations(...a: Parameters<IndexCore["pruneMutations"]>) { return this.#core.pruneMutations(...a); }
   resolveSids(...a: Parameters<IndexCore["resolveSids"]>) { return this.#core.resolveSids(...a); }
   syncChanges(...a: Parameters<IndexCore["syncChanges"]>) { return this.#core.syncChanges(...a); }
+  syncSource(...a: Parameters<IndexCore["syncSource"]>) { return this.#core.syncSource(...a); }
   syncInfo(...a: Parameters<IndexCore["syncInfo"]>) { return this.#core.syncInfo(...a); }
   refreshListSync(...a: Parameters<IndexCore["refreshListSync"]>) { return this.#core.refreshListSync(...a); }
   updateListsConfig(...a: Parameters<IndexCore["updateListsConfig"]>) { return this.#core.updateListsConfig(...a); }

@@ -5,6 +5,7 @@ import { bestEffort, isGraphNotFound, reserveSid, type OpsContext } from "./cont
 import { err, ok, type ToolResult } from "./result";
 import { computeOrder, orderValues } from "./position";
 import type { ListSync } from "../config/sync-policy";
+import * as standalone from "./standalone/lists";
 
 // list.create / list.update / list.delete (docs/SYNC-API.md section 5.2).
 
@@ -17,11 +18,12 @@ const upsertList = (ctx: OpsContext, list: TodoTaskList) =>
 // A list made here is meant to be used, so it is pinned todo (section 1.2).
 // Unpinned, its sync setting would come from name patterns, and a name that
 // matches an excluded pattern would purge the new list on the next cycle.
-const pinTodo = (ctx: OpsContext, list: TodoTaskList) =>
+export const pinTodo = (ctx: OpsContext, list: TodoTaskList) =>
   bestEffort("list_pin_failed", { list_id: list.id }, () => ctx.index.updateListsConfig({ overrides: { [list.id]: "todo" } }));
 
 // `sid`: the sync API's sid for the new list (see reserveSid).
 export function createList(ctx: OpsContext, input: { display_name: string; sid?: string }): Promise<ToolResult<{ list: TodoTaskList }>> {
+  if (ctx.source === "standalone") return standalone.createList(ctx, input);
   return ctx.writes.run(async () => {
     const list = await ctx.graph.postJson(LISTS_URL, { displayName: input.display_name }, TodoTaskListSchema);
     await reserveSid(ctx, "list", input.sid, list.id);
@@ -43,6 +45,8 @@ export async function findCreatedLists(
   ctx: OpsContext,
   input: { display_name: string; since_ms: number; sid?: string },
 ): Promise<TodoTaskList[]> {
+  // A standalone create is atomic: there is never an earlier attempt to find.
+  if (ctx.source === "standalone") return [];
   const res = await ctx.graph.getAllPages(LISTS_URL, TodoTaskListSchema);
   const named = res.status === 200 ? (res.items as TodoTaskList[]).filter((l) => l.displayName === input.display_name) : [];
   if (named.length === 0) return [];
@@ -63,6 +67,7 @@ export function updateList(
   ctx: OpsContext,
   input: { list_id: string; display_name: string },
 ): Promise<ToolResult<{ list: TodoTaskList }>> {
+  if (ctx.source === "standalone") return standalone.updateList(ctx, input);
   const { list_id } = input;
   return ctx.writes.run(async () => {
     try {
@@ -99,6 +104,7 @@ export function setListAppearance(
   ctx: OpsContext,
   input: { list_id: string; theme?: { color?: string; background?: string }; group_id?: string | null },
 ): Promise<ToolResult<{ list_id: string }>> {
+  if (ctx.source === "standalone") return standalone.setListAppearance(ctx, input);
   const body: Record<string, unknown> = {};
   if (input.theme?.color !== undefined) body.ThemeColor = input.theme.color;
   if (input.theme?.background !== undefined) body.ThemeBackground = input.theme.background;
@@ -123,34 +129,48 @@ export function reorderList(
   ctx: OpsContext,
   input: { list_id: string; position: { kind: "top" | "bottom" } | { kind: "before" | "after"; reference_id: string } },
 ): Promise<ToolResult<{ list_id: string }>> {
-  const { list_id, position } = input;
+  if (ctx.source === "standalone") return standalone.reorderList(ctx, input);
   return ctx.writes.run(async () => {
-    const { lists, groups } = await ctx.index.sidebar();
-    const self = lists.find((l) => l.list_id === list_id);
-    if (!self) return err("list_not_found", { list_id });
-    if (self.wellknown === "defaultList") return err("default_list", { list_id });
-    const siblings: Array<{ id: string; order: string | null }> = [
-      ...lists
-        .filter((l) => l.list_id !== list_id && l.group_id === self.group_id && l.wellknown !== "defaultList")
-        .map((l) => ({ id: l.list_id, order: l.order_datetime })),
-      ...(self.group_id === null ? groups.map((g) => ({ id: g.group_id, order: g.order_datetime })) : []),
-    ];
-    const order = await computeOrder(position, {
-      neighbors: () => orderValues(siblings.map((s) => s.order)),
-      reference: async (id) => {
-        const ref = siblings.find((s) => s.id === id);
-        return ref ? ok(ref.order) : err("reference_not_sibling", { reference_id: id });
-      },
-      noOrder: (id) => err("reference_has_no_order", { reference_id: id }),
-    });
-    if (!order.ok) return order;
-    const whole = wholeSecondOrder(order.value, orderValues(siblings.map((s) => s.order)));
-    if (whole === null) {
-      return err("order_precision_exhausted", { hint: "No whole second between the neighbors; move a neighbor first, or use top or bottom." });
-    }
-    return patchFolder(ctx, list_id, { OrderDateTime: whole });
+    const order = await listOrder(ctx, input);
+    return order.ok ? patchFolder(ctx, input.list_id, { OrderDateTime: order.value }) : order;
   });
 }
+
+// The whole-second order value that puts a list at `position` among its
+// siblings; both forms of reorderList write it.
+export async function listOrder(
+  ctx: OpsContext,
+  input: { list_id: string; position: SidebarPosition },
+): Promise<ToolResult<string>> {
+  const { list_id, position } = input;
+  const { lists, groups } = await ctx.index.sidebar();
+  const self = lists.find((l) => l.list_id === list_id);
+  if (!self) return err("list_not_found", { list_id });
+  if (self.wellknown === "defaultList") return err("default_list", { list_id });
+  const siblings: Array<{ id: string; order: string | null }> = [
+    ...lists
+      .filter((l) => l.list_id !== list_id && l.group_id === self.group_id && l.wellknown !== "defaultList")
+      .map((l) => ({ id: l.list_id, order: l.order_datetime })),
+    ...(self.group_id === null ? groups.map((g) => ({ id: g.group_id, order: g.order_datetime })) : []),
+  ];
+  const order = await computeOrder(position, {
+    neighbors: () => orderValues(siblings.map((s) => s.order)),
+    reference: async (id) => {
+      const ref = siblings.find((s) => s.id === id);
+      return ref ? ok(ref.order) : err("reference_not_sibling", { reference_id: id });
+    },
+    noOrder: (id) => err("reference_has_no_order", { reference_id: id }),
+  });
+  if (!order.ok) return order;
+  return wholeOrPrecisionError(order.value, siblings.map((s) => s.order));
+}
+
+const wholeOrPrecisionError = (order: string, siblings: Array<string | null>): ToolResult<string> => {
+  const whole = wholeSecondOrder(order, orderValues(siblings));
+  return whole === null
+    ? err("order_precision_exhausted", { hint: "No whole second between the neighbors; move a neighbor first, or use top or bottom." })
+    : ok(whole);
+};
 
 // Substrate keeps a list's OrderDateTime to the second (it stored
 // …46:49.248Z as …46:49Z on 2026-11-25), so a value between two neighbors a
@@ -171,19 +191,22 @@ export function wholeSecondOrder(order: string, siblings: number[]): string | nu
 // Substrate folder group, written there and stored as Substrate returns it.
 // A group sits among the top-level lists and the other groups, a later order
 // value nearer the top. Groups keep OrderDateTime to the millisecond.
-type SidebarPosition = { kind: "top" | "bottom" } | { kind: "before" | "after"; reference_id: string };
+export type SidebarPosition = { kind: "top" | "bottom" } | { kind: "before" | "after"; reference_id: string };
 
-async function topLevelOrder(
+// A group's order value among the top-level lists and the other groups. Standalone
+// mode keeps it to whole seconds as it does a list's (`whole`).
+export async function topLevelOrder(
   ctx: OpsContext,
   selfGroupId: string | null,
   position: SidebarPosition,
+  whole = false,
 ): Promise<ToolResult<string>> {
   const { lists, groups } = await ctx.index.sidebar();
   const siblings = [
     ...lists.filter((l) => l.group_id === null && l.wellknown !== "defaultList").map((l) => ({ id: l.list_id, order: l.order_datetime })),
     ...groups.filter((g) => g.group_id !== selfGroupId).map((g) => ({ id: g.group_id, order: g.order_datetime })),
   ];
-  return computeOrder(position, {
+  const order = await computeOrder(position, {
     neighbors: () => orderValues(siblings.map((s) => s.order)),
     reference: async (id) => {
       const ref = siblings.find((s) => s.id === id);
@@ -191,6 +214,7 @@ async function topLevelOrder(
     },
     noOrder: (id) => err("reference_has_no_order", { reference_id: id }),
   });
+  return whole && order.ok ? wholeOrPrecisionError(order.value, siblings.map((s) => s.order)) : order;
 }
 
 // `sid`: the sync API's sid for the new group (see reserveSid). A new group
@@ -199,6 +223,7 @@ export function createListGroup(
   ctx: OpsContext,
   input: { name: string; sid?: string; position?: SidebarPosition },
 ): Promise<ToolResult<{ group_id: string }>> {
+  if (ctx.source === "standalone") return standalone.createListGroup(ctx, input);
   return ctx.writes.run(async () => {
     const order = await topLevelOrder(ctx, null, input.position ?? { kind: "top" });
     if (!order.ok) return order;
@@ -220,6 +245,7 @@ export async function findCreatedListGroups(
   ctx: OpsContext,
   input: { name: string; since_ms: number },
 ): Promise<SubstrateFolderGroup[] | "unknown"> {
+  if (ctx.source === "standalone") return [];
   const sub = await ctx.substrate();
   const named = (await sub.listFolderGroups()).filter((g) => g.Name === input.name);
   const seen = await ctx.index.createCandidates("list_group", named.map((g) => g.Id));
@@ -234,11 +260,13 @@ export async function findCreatedListGroups(
 
 // Records a group an earlier attempt made under the app's sid.
 export async function adoptCreatedListGroup(ctx: OpsContext, group: SubstrateFolderGroup, sid: string): Promise<void> {
+  if (ctx.source === "standalone") return;
   await reserveSid(ctx, "list_group", sid, group.Id);
   await bestEffort("index_store_group_failed", { group_id: group.Id }, () => ctx.index.storeFolderGroup(group));
 }
 
 export function renameListGroup(ctx: OpsContext, input: { group_id: string; name: string }): Promise<ToolResult<{ group_id: string }>> {
+  if (ctx.source === "standalone") return standalone.renameListGroup(ctx, input);
   return ctx.writes.run(() => groupWrite(ctx, input.group_id, (sub) => sub.patchFolderGroup(input.group_id, { Name: input.name })));
 }
 
@@ -246,6 +274,7 @@ export function reorderListGroup(
   ctx: OpsContext,
   input: { group_id: string; position: SidebarPosition },
 ): Promise<ToolResult<{ group_id: string }>> {
+  if (ctx.source === "standalone") return standalone.reorderListGroup(ctx, input);
   return ctx.writes.run(async () => {
     const order = await topLevelOrder(ctx, input.group_id, input.position);
     if (!order.ok) return order;
@@ -259,6 +288,7 @@ export function reorderListGroup(
 // mirror, which can lag a move made in To Do. An ungrouped list keeps its
 // order value and lands among the top-level lists by it.
 export function deleteListGroup(ctx: OpsContext, input: { group_id: string }): Promise<ToolResult<{ group_id: string }>> {
+  if (ctx.source === "standalone") return standalone.deleteListGroup(ctx, input);
   const { group_id } = input;
   return ctx.writes.run(async () => {
     const sub = await ctx.substrate();
@@ -320,6 +350,7 @@ async function patchFolder(ctx: OpsContext, list_id: string, body: Record<string
 }
 
 export function deleteList(ctx: OpsContext, input: { list_id: string }): Promise<ToolResult<{ list_id: string }>> {
+  if (ctx.source === "standalone") return standalone.deleteList(ctx, input);
   const { list_id } = input;
   return ctx.writes.run(async () => {
     try {

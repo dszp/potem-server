@@ -26,24 +26,28 @@ export function AddTask({
         if (onAdd(text)) setText("");
       }}
     >
-      <PlusIcon className="add-icon" />
-      <input
-        ref={inputRef}
-        type="text"
-        className="add-input"
-        aria-label={placeholder}
-        placeholder={placeholder}
-        value={text}
-        enterKeyHint="done"
-        autoComplete="off"
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            setText("");
-            e.currentTarget.blur();
-          }
-        }}
-      />
+      {/* A label around the + and the box: a click anywhere on the row,
+          the + included, focuses the box. */}
+      <label className="add-row">
+        <PlusIcon className="add-icon" />
+        <input
+          ref={inputRef}
+          type="text"
+          className="add-input"
+          aria-label={placeholder}
+          placeholder={placeholder}
+          value={text}
+          enterKeyHint="done"
+          autoComplete="off"
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setText("");
+              e.currentTarget.blur();
+            }
+          }}
+        />
+      </label>
     </form>
   );
 }

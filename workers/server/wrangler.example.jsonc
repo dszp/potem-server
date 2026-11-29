@@ -116,6 +116,10 @@
     //   FREE PLAN: leave at "8" (stays under the 50-subrequest ceiling alongside
     //   delta + the other scans). PAID PLAN: raise it for faster backfill.
     "CHECKLIST_SCAN_MAX_TASKS_PER_CYCLE": "8",
+    // Where the index's data comes from: "graph" (Microsoft To Do is the source of truth) or
+    // "standalone" (the index is). Read once, on an empty index; after that the stored value wins,
+    // and a different value here stops sync and fails /health with sync_source_mismatch.
+    "SYNC_SOURCE": "graph",
     // Cloudflare Access team domain, `<team>.cloudflareaccess.com`. Access checks are off when empty; set with ACCESS_AUD.
     "ACCESS_TEAM_DOMAIN": "",
     // Audience (AUD) tag of the Access application. Off when empty.

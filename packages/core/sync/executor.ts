@@ -59,7 +59,9 @@ const STATUS = ["notStarted", "inProgress", "completed", "waitingOnOthers", "def
 const BARE_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const SMART_COLOR = /^[a-z0-9_]{1,32}$/;
 
-// Ops that need Substrate, which is reachable only with My Day on.
+// Ops that need Substrate, which is reachable only with My Day on. In standalone
+// mode the index holds all of it, so neither this gate nor the appearance
+// gates below apply.
 const NEEDS_MY_DAY = new Set(["task.reorder", "myday.add", "myday.remove", "myday.reorder", "step.reorder"]);
 
 const applied = (graphId: string): ExecOutcome => ({ ok: true, graphId });
@@ -142,8 +144,10 @@ function graphOutcome(error: string, status: number): ExecOutcome {
 
 async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> {
   const { op, fields } = input;
+  // Substrate (My Day, step order, the sidebar) is off: graph mode without My Day.
+  const substrateOff = ctx.source !== "standalone" && !myDayEnabled(ctx.env);
   if (NEEDS_MY_DAY.has(op) || (op === "task.move" && input.position)) {
-    if (!myDayEnabled(ctx.env)) return rejected("my_day_disabled");
+    if (substrateOff) return rejected("my_day_disabled");
   }
   const graphId = input.graphId ?? "";
   const ref = (key: "list_id" | "task_id" | "group_id"): string => {
@@ -185,7 +189,7 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
           ? requiredText(fields, "name")
           : undefined;
       if (sync !== undefined && !(LIST_SYNC_VALUES as readonly unknown[]).includes(sync)) invalid("sync");
-      if (appearance && !myDayEnabled(ctx.env)) return rejected("list_appearance_unavailable");
+      if (appearance && substrateOff) return rejected("list_appearance_unavailable");
       if (name !== undefined) {
         const r = await updateList(ctx, { list_id: graphId, display_name: name });
         if (!r.ok) return rejected(r.reason);
@@ -205,7 +209,7 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
       return applied(graphId);
     }
     case "list.reorder": {
-      if (!myDayEnabled(ctx.env)) return rejected("list_appearance_unavailable");
+      if (substrateOff) return rejected("list_appearance_unavailable");
       if (!input.position) invalid("position");
       const position = await sidebarPosition(ctx, input.position!);
       if (!position) return rejected("unknown_reference");
@@ -214,7 +218,7 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
     }
 
     case "list_group.create": {
-      if (!myDayEnabled(ctx.env)) return rejected("list_appearance_unavailable");
+      if (substrateOff) return rejected("list_appearance_unavailable");
       const name = requiredText(fields, "name");
       if (input.priorAttemptMs !== undefined) {
         // An earlier attempt may have made it (section 5.4).
@@ -231,12 +235,12 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
       return r.ok ? applied(r.value.group_id) : rejected(r.reason);
     }
     case "list_group.update": {
-      if (!myDayEnabled(ctx.env)) return rejected("list_appearance_unavailable");
+      if (substrateOff) return rejected("list_appearance_unavailable");
       const r = await renameListGroup(ctx, { group_id: graphId, name: requiredText(fields, "name") });
       return r.ok ? applied(graphId) : rejected(r.reason);
     }
     case "list_group.reorder": {
-      if (!myDayEnabled(ctx.env)) return rejected("list_appearance_unavailable");
+      if (substrateOff) return rejected("list_appearance_unavailable");
       if (!input.position) invalid("position");
       const position = await sidebarPosition(ctx, input.position!);
       if (!position) return rejected("unknown_reference");
@@ -244,7 +248,7 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
       return r.ok ? applied(graphId) : rejected(r.reason);
     }
     case "list_group.delete": {
-      if (!myDayEnabled(ctx.env)) return rejected("list_appearance_unavailable");
+      if (substrateOff) return rejected("list_appearance_unavailable");
       const r = await deleteListGroup(ctx, { group_id: graphId });
       return deleted(r, graphId, "list_group_not_found");
     }
@@ -284,9 +288,10 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
       if (!list_id) return rejected("unknown_task");
       const t = completion(taskFields(fields), today(ctx));
       let r = await updateTask(ctx, { list_id, task_id: graphId, ...t });
-      if (!r.ok && r.reason === "recurring_completion_unsupported") {
-        // A repeating task can't keep a completion date: completing it moves
-        // it to the next occurrence. Complete it without one.
+      if (ctx.source !== "standalone" && !r.ok && r.reason === "recurring_completion_unsupported") {
+        // A repeating task can't keep a completion date in To Do: completing
+        // it moves it to the next occurrence. Complete it without one. (Standalone
+        // mode completes it on the date and inserts the next instance.)
         const { completed_date: _dropped, ...rest } = t;
         r = await updateTask(ctx, { list_id, task_id: graphId, ...rest, status: rest.status ?? "completed" });
       }
@@ -447,6 +452,15 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
     case "attachment.delete": {
       const att = await ctx.index.syncAttachment(input.sid);
       if (!att) return rejected("unknown_attachment");
+      if (ctx.source === "standalone") {
+        // A row already gone did what the app asked.
+        const r = await ctx.index.applyStandalone({ op: "attachment.delete", attachment: graphId });
+        if (!r.ok && r.reason !== "not_found") return r.reason === "not_standalone" ? retryable("internal_error") : rejected(r.reason);
+        await bestEffort("blob_delete_failed", { attachment: input.sid }, async () => {
+          await ctx.env.BLOBS?.delete(attachmentBlobKey(input.sid));
+        });
+        return applied(graphId);
+      }
       const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(att.list_id)}/tasks/${encodeURIComponent(att.task_id)}/attachments/${encodeURIComponent(graphId)}`;
       try {
         await ctx.writes.run(() => ctx.graph.deleteResource(url));

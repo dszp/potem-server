@@ -1,11 +1,15 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { DndContext, type DragEndEvent, closestCenter } from "@dnd-kit/core";
+import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { type DragEvent, type ReactNode, type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { MirrorStore, MirrorTask } from "../../sync/store.ts";
 import { caretFromClick, focusAt } from "../caret.ts";
+import { announcements, dropIndex, dropRelation, screenReaderInstructions, swallowClickAfterDrop, useDragSensors } from "../drag.ts";
 import { DateEntry } from "../edit-session.ts";
 import type { Edits } from "../edits.ts";
 import {
   accentOf,
   attachmentHref,
+  canPreview,
   createdLabel,
   dateLabel,
   describeRecurrence,
@@ -21,7 +25,9 @@ import {
   sidebarTree,
   sizeLabel,
   splitListName,
+  uploadFailureText,
 } from "../model.ts";
+import type { Upload, Uploader } from "../uploads.ts";
 import { useStoreKey } from "../use-store.ts";
 import { AddTask } from "./AddTask.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
@@ -30,6 +36,7 @@ import {
   BackIcon,
   BellIcon,
   CalendarIcon,
+  DownloadIcon,
   FileIcon,
   HomeIcon,
   LinkIcon,
@@ -41,14 +48,16 @@ import {
   XIcon,
 } from "./icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
+import { MAX_EVERY, PRESETS, formValid, type RepeatRule, type RepeatUnit, type Weekday, WEEKDAYS, presetRule, ruleOf, weekdayOf } from "../repeat.ts";
+import { nextItem } from "./SidebarMenu.tsx";
+import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
 import { CompleteButton, StarButton } from "./TaskRow.tsx";
 
 /**
  * One task: title and steps, My Day, reminder, due date, repeat, links and
  * files, the note, and the list and creation date. With `edits` the title,
- * steps, My Day, reminder, due date, a text note and the list can be changed
- * and the task deleted; repeat, links and files stay read-only (milestone
- * 3b), as does an HTML note (a flagged email's formatting would be lost if it
+ * steps, My Day, reminder, due date, repeat, a text note and the list can be changed
+ * and the task deleted; links stay read-only, as does an HTML note (a flagged email's formatting would be lost if it
  * were sent back as text). Without `edits` (a task that isn't in the store)
  * everything is read-only. The note and every title are untrusted and render
  * as text; only http:, https: and mailto: URLs become links. `task` shows a
@@ -56,7 +65,12 @@ import { CompleteButton, StarButton } from "./TaskRow.tsx";
  * `placeholder` stands in for it while it loads or when it didn't. A click on
  * a file calls `onOpenAttachment` instead of navigating, so the session can
  * be checked before the download starts; the link still works without
- * script. `onDeleted` runs after the task is deleted here, to close the pane.
+ * script. A click on an image calls `onPreviewAttachment` when given, and
+ * its row gets a Download button. `onDeleted` runs after the task is deleted here, to close the pane.
+ * With `edits` and `stepOrder` the steps reorder by dragging. With `edits`
+ * each file can be deleted; with `uploads` too, files can be added ("Add
+ * file", or dropped on the pane) and the task's uploads are listed under its
+ * files until they arrive or, failed, are dismissed.
  */
 export function TaskDetail({
   store,
@@ -65,9 +79,12 @@ export function TaskDetail({
   timeZone,
   onBack,
   onOpenAttachment,
+  onPreviewAttachment,
   edits,
   onDeleted,
   myDay,
+  stepOrder = false,
+  uploads,
   task,
   placeholder,
 }: {
@@ -77,16 +94,29 @@ export function TaskDetail({
   timeZone: string;
   onBack: () => void;
   onOpenAttachment: (href: string, name: string) => void;
+  /** Opens an image attachment in the preview. */
+  onPreviewAttachment?: (href: string, name: string) => void;
   edits?: Edits;
   onDeleted?: () => void;
   /** Whether the server has My Day on (capabilities.my_day); off hides the My Day row. */
   myDay: boolean;
+  /** Whether steps can be reordered (canReorderSteps). */
+  stepOrder?: boolean;
+  /** The uploader, when the server takes uploads (canUploadAttachments); used only with `edits`. */
+  uploads?: Uploader;
   task?: MirrorTask;
   placeholder?: ReactNode;
 }) {
   useStoreKey(store, { task: id });
   const listsV = useStoreKey(store, "lists");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmFile, setConfirmFile] = useState<{ id: string; name: string } | null>(null);
+  const [dropping, setDropping] = useState(false);
+  // Files refused in the page (over 25 MiB, or empty): they never reach the
+  // uploader, so their rows are kept here, per task, until dismissed.
+  const [refused, setRefused] = useState<readonly { key: number; taskId: string; name: string; reason: string }[]>([]);
+  const refusedKey = useRef(0);
+  const allUploads = useSyncExternalStore(uploads?.subscribe ?? noSubscribe, uploads?.pending ?? noUploads);
   // After a step is deleted, focus goes to the next step (else the previous),
   // or the add-step box: the deleted step's button is gone, and focus would
   // otherwise fall to the page.
@@ -133,9 +163,41 @@ export function TaskDetail({
   const listName = list ? splitListName(list.name ?? "Untitled list") : null;
   const listAccent = accentOf(list?.theme.color);
   const created = createdLabel(t.created_at, today, timeZone);
+  const uploader = edits ? uploads : undefined;
+  const addFiles = (files: Iterable<File>) => {
+    if (!uploader) return;
+    for (const f of files) {
+      const r = uploader.add(t.id, f);
+      if ("refused" in r && r.refused !== "stopped") {
+        const reason = r.refused;
+        setRefused((prev) => [...prev, { key: ++refusedKey.current, taskId: t.id, name: f.name, reason }]);
+      }
+    }
+  };
+  // Only a drag carrying files is taken; text or a link dragged over the
+  // pane is left to the browser.
+  const dropProps = uploader
+    ? {
+        onDragOver: (e: DragEvent) => {
+          if (!carriesFiles(e)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          setDropping(true);
+        },
+        onDragLeave: (e: DragEvent) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+        },
+        onDrop: (e: DragEvent) => {
+          if (!carriesFiles(e)) return;
+          e.preventDefault();
+          setDropping(false);
+          addFiles(Array.from(e.dataTransfer.files));
+        },
+      }
+    : {};
 
   return (
-    <aside className="detail-pane" aria-label="Task">
+    <aside className={`detail-pane${dropping ? " dropping" : ""}`} aria-label="Task" {...dropProps}>
       {header}
       <div className="detail-scroll">
         <section className="card">
@@ -151,9 +213,13 @@ export function TaskDetail({
             <StarButton on={important} onToggle={edits && (() => edits.setImportant(t.id, !important))} />
           </div>
           {steps.length > 0 && (
-            <ul className="steps" ref={stepList}>
-              {steps.map((s) => (
-                <li key={s.id} data-step={s.id} className={s.checked ? "done" : undefined}>
+            <Steps
+              steps={steps}
+              listRef={stepList}
+              sortable={edits !== undefined && stepOrder}
+              onReorder={(sid, index, shown) => edits?.reorderStep(sid, index, shown)}
+              renderStep={(s) => (
+                <>
                   <CompleteButton done={s.checked} onToggle={edits && (() => edits.setStepChecked(s.id, !s.checked))} />
                   {edits ? (
                     <>
@@ -178,9 +244,9 @@ export function TaskDetail({
                   ) : (
                     <span className="step-title">{s.title ?? ""}</span>
                   )}
-                </li>
-              ))}
-            </ul>
+                </>
+              )}
+            />
           )}
           {edits && (
             <div className="step-add">
@@ -240,52 +306,33 @@ export function TaskDetail({
               <CalendarIcon /> {due ? `Due ${due.text}` : "No due date"}
             </p>
           )}
-          <p className={`detail-line${repeat ? " set" : ""}`}>
-            <RepeatIcon /> {repeat ?? "Doesn't repeat"}
-          </p>
+          {edits ? (
+            <RepeatRow
+              key={`p-${t.id}`}
+              recurrence={t.recurrence}
+              label={repeat}
+              due={t.due ?? today}
+              onChange={(rule) => edits.setRepeat(t.id, rule)}
+            />
+          ) : (
+            <p className={`detail-line${repeat ? " set" : ""}`}>
+              <RepeatIcon /> {repeat ?? "Doesn't repeat"}
+            </p>
+          )}
         </section>
 
-        {(t.links.length > 0 || t.attachments.length > 0) && (
-          <section className="card">
-            {t.links.map((l) => {
-              const href = safeHref(l.url);
-              const text = l.title ?? l.app ?? l.url ?? "Link";
-              return (
-                <p key={l.id} className="detail-line">
-                  <LinkIcon />{" "}
-                  {href !== null ? (
-                    <a href={href} target="_blank" rel="noopener noreferrer">
-                      {text}
-                    </a>
-                  ) : (
-                    <span>{text}</span>
-                  )}
-                </p>
-              );
-            })}
-            {t.attachments.map((a) => {
-              const name = a.name ?? "File";
-              const size = sizeLabel(a.size);
-              const href = attachmentHref(a.id);
-              return (
-                <p key={a.id} className="detail-line file">
-                  <FileIcon />{" "}
-                  <a
-                    href={href}
-                    download={name}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onOpenAttachment(href, name);
-                    }}
-                  >
-                    {name}
-                  </a>
-                  {size !== null && <span className="file-size">{size}</span>}
-                </p>
-              );
-            })}
-          </section>
-        )}
+        <FilesCard
+          links={t.links}
+          attachments={t.attachments}
+          uploads={allUploads.filter((u) => u.taskId === t.id)}
+          refused={refused.filter((r) => r.taskId === t.id)}
+          onOpen={onOpenAttachment}
+          onPreview={onPreviewAttachment}
+          onDelete={edits && ((a) => setConfirmFile(a))}
+          onAdd={uploader && addFiles}
+          onDismissUpload={(sid) => uploads?.dismiss(sid)}
+          onDismissRefused={(key) => setRefused((prev) => prev.filter((r) => r.key !== key))}
+        />
 
         {noteEditable ? (
           <NoteEditor key={t.id} text={note} onSave={(text) => edits!.setNotes(t.id, text)} />
@@ -344,9 +391,20 @@ export function TaskDetail({
           </button>
         )}
       </footer>
+      {edits && confirmFile && (
+        <ConfirmDialog
+          message={`Delete “${confirmFile.name}”?`}
+          confirmLabel="Delete"
+          onCancel={() => setConfirmFile(null)}
+          onConfirm={() => {
+            setConfirmFile(null);
+            edits.removeAttachment(confirmFile.id);
+          }}
+        />
+      )}
       {edits && confirmDelete && (
         <ConfirmDialog
-          message={`Delete "${t.title}"?`}
+          message={`Delete “${t.title}”?`}
           confirmLabel="Delete"
           onCancel={() => setConfirmDelete(false)}
           onConfirm={() => {
@@ -357,6 +415,143 @@ export function TaskDetail({
         />
       )}
     </aside>
+  );
+}
+
+const noSubscribe = () => () => {};
+const NO_UPLOADS: readonly Upload[] = [];
+const noUploads = () => NO_UPLOADS;
+
+const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
+
+/**
+ * The links and files card: each link, each file (a click downloads it;
+ * with `onDelete` a Delete button asks first), then the task's uploads and
+ * the files refused for size, then "Add file" with `onAdd`. Hidden when it
+ * would be empty.
+ */
+export function FilesCard({
+  links,
+  attachments,
+  uploads,
+  refused,
+  onOpen,
+  onPreview,
+  onDelete,
+  onAdd,
+  onDismissUpload,
+  onDismissRefused,
+}: {
+  links: MirrorTask["links"];
+  attachments: MirrorTask["attachments"];
+  uploads: readonly Upload[];
+  refused: readonly { key: number; name: string; reason: string }[];
+  onOpen: (href: string, name: string) => void;
+  /** Opens an image in the preview; without it, an image downloads like any file. */
+  onPreview?: (href: string, name: string) => void;
+  onDelete?: (a: { id: string; name: string }) => void;
+  onAdd?: (files: Iterable<File>) => void;
+  onDismissUpload: (sid: string) => void;
+  onDismissRefused: (key: number) => void;
+}) {
+  const picker = useRef<HTMLInputElement>(null);
+  if (links.length + attachments.length + uploads.length + refused.length === 0 && !onAdd) return null;
+  return (
+    <section className="card">
+      {links.map((l) => {
+        const href = safeHref(l.url);
+        const text = l.title ?? l.app ?? l.url ?? "Link";
+        return (
+          <p key={l.id} className="detail-line">
+            <LinkIcon />{" "}
+            {href !== null ? (
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                {text}
+              </a>
+            ) : (
+              <span>{text}</span>
+            )}
+          </p>
+        );
+      })}
+      {attachments.map((a) => {
+        const name = a.name ?? "File";
+        const size = sizeLabel(a.size);
+        const href = attachmentHref(a.id);
+        const preview = onPreview && canPreview(a.content_type) ? onPreview : null;
+        return (
+          <p key={a.id} className="detail-line file">
+            <FileIcon />{" "}
+            <a
+              href={href}
+              download={name}
+              onClick={(e) => {
+                e.preventDefault();
+                (preview ?? onOpen)(href, name);
+              }}
+            >
+              {name}
+            </a>
+            {size !== null && <span className="file-size">{size}</span>}
+            {preview && (
+              <button type="button" className="icon-button" aria-label={`Download ${name}`} onClick={() => onOpen(href, name)}>
+                <DownloadIcon />
+              </button>
+            )}
+            {onDelete && (
+              <button type="button" className="icon-button" aria-label={`Delete file: ${name}`} onClick={() => onDelete({ id: a.id, name })}>
+                <TrashIcon />
+              </button>
+            )}
+          </p>
+        );
+      })}
+      {/* A live region, so a screen reader hears an upload fail. */}
+      <div className="uploads" aria-live="polite">
+        {uploads.map((u) => (
+          <p key={u.sid} className={`detail-line file upload${u.state === "failed" ? " failed" : ""}`}>
+            <FileIcon /> <span className="upload-name">{u.name}</span>
+            <span className="upload-state">
+              — {u.state === "failed" ? `Couldn't upload: ${uploadFailureText(u.error)}` : "Uploading…"}
+            </span>
+            {/* Not while its request is open: that can't be called back. */}
+            {u.state !== "sending" && (
+              <button type="button" className="text-button" onClick={() => onDismissUpload(u.sid)}>
+                Dismiss
+              </button>
+            )}
+          </p>
+        ))}
+        {refused.map((r) => (
+          <p key={r.key} className="detail-line file upload failed">
+            <FileIcon /> <span className="upload-name">{r.name}</span>
+            <span className="upload-state">— Couldn't upload: {uploadFailureText(r.reason)}</span>
+            <button type="button" className="text-button" onClick={() => onDismissRefused(r.key)}>
+              Dismiss
+            </button>
+          </p>
+        ))}
+      </div>
+      {onAdd && (
+        <>
+          <button type="button" className="detail-line detail-button" onClick={() => picker.current?.click()}>
+            <FileIcon /> Add file
+          </button>
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const files = Array.from(e.currentTarget.files ?? []);
+              // Cleared, so choosing the same file again fires change again.
+              e.currentTarget.value = "";
+              onAdd(files);
+            }}
+          />
+        </>
+      )}
+    </section>
   );
 }
 
@@ -552,6 +747,216 @@ function DueRow({
   );
 }
 
+const UNITS: ReadonlyArray<[RepeatUnit, string, string]> = [
+  ["day", "day", "days"],
+  ["week", "week", "weeks"],
+  ["month", "month", "months"],
+  ["year", "year", "years"],
+];
+const cap = (w: string) => w[0]!.toUpperCase() + w.slice(1);
+
+/**
+ * The repeat row: pressing it opens a menu of the five presets, "Custom…" and
+ * "Remove repeat". Arrows, Home and End move through it, Escape closes it and
+ * returns focus to the row, leaving the menu with Tab or a click closes it.
+ * A stored repeat the editor can't write back (ruleOf is null: a relative
+ * month, an end date) gets the presets and "Remove repeat" only, which replace
+ * it. `due` is the task's due date, or today when it has none (setting a
+ * repeat then makes the task due today).
+ */
+function RepeatRow({
+  recurrence,
+  label,
+  due,
+  onChange,
+}: {
+  recurrence: unknown;
+  label: string | null;
+  due: string;
+  onChange: (rule: RepeatRule | null) => void;
+}) {
+  const [mode, setMode] = useState<"closed" | "menu" | "custom">("closed");
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const items = useRef<(HTMLButtonElement | null)[]>([]);
+  const current = recurrence === null || recurrence === undefined ? null : ruleOf(recurrence);
+  const set = label !== null;
+  const canCustom = !set || current !== null;
+  const entries: Array<{ key: string; text: string; run: () => void }> = [
+    ...PRESETS.map((p) => ({ key: p.title, text: p.title, run: () => onChange(presetRule(p, due)) })),
+    ...(canCustom ? [{ key: "custom", text: "Custom…", run: () => setMode("custom") }] : []),
+    ...(set ? [{ key: "remove", text: "Remove repeat", run: () => onChange(null) }] : []),
+  ];
+  useEffect(() => {
+    if (mode === "menu") items.current[0]?.focus();
+  }, [mode]);
+  const close = (refocus: boolean) => {
+    setMode("closed");
+    if (refocus) trigger.current?.focus();
+  };
+  return (
+    <div
+      ref={root}
+      className="repeat"
+      onBlur={(e) => {
+        if (mode !== "closed" && !root.current?.contains(e.relatedTarget as Node | null)) setMode("closed");
+      }}
+    >
+      <div className={`detail-line${set ? " set" : ""}`}>
+        <RepeatIcon />
+        <button
+          ref={trigger}
+          type="button"
+          className="line-button"
+          aria-haspopup="menu"
+          aria-expanded={mode !== "closed"}
+          onClick={() => setMode(mode === "closed" ? "menu" : "closed")}
+        >
+          {label ?? "Repeat"}
+        </button>
+      </div>
+      {mode === "menu" && (
+        <div
+          className="repeat-menu"
+          role="menu"
+          aria-label="Repeat"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              close(true);
+              return;
+            }
+            const at = items.current.findIndex((b) => b === document.activeElement);
+            const to = nextItem(at, e.key, entries.length);
+            if (to !== null) {
+              e.preventDefault();
+              items.current[to]?.focus();
+            }
+          }}
+        >
+          {entries.map((en, i) => (
+            <button
+              key={en.key}
+              ref={(el) => {
+                items.current[i] = el;
+              }}
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                const opensForm = en.key === "custom";
+                en.run();
+                if (!opensForm) close(true);
+              }}
+            >
+              {en.text}
+            </button>
+          ))}
+        </div>
+      )}
+      {mode === "custom" && (
+        <RepeatForm
+          start={current}
+          due={due}
+          onSave={(rule) => {
+            onChange(rule);
+            close(true);
+          }}
+          onCancel={() => close(true)}
+        />
+      )}
+    </div>
+  );
+}
+
+function RepeatForm({
+  start,
+  due,
+  onSave,
+  onCancel,
+}: {
+  start: RepeatRule | null;
+  due: string;
+  onSave: (rule: RepeatRule) => void;
+  onCancel: () => void;
+}) {
+  const first = useRef<HTMLInputElement>(null);
+  const [every, setEvery] = useState(String(start?.every ?? 1));
+  const [unit, setUnit] = useState<RepeatUnit>(start?.unit ?? "day");
+  // With no days chosen, a weekly rule starts on the due date's weekday.
+  const [days, setDays] = useState<Weekday[]>(start?.weekdays ?? [weekdayOf(due)]);
+  useEffect(() => first.current?.focus(), []);
+  const n = /^\d+$/.test(every) ? Number(every) : 0;
+  const valid = formValid(every, unit, days);
+  const save = () => {
+    if (valid) onSave(unit === "week" ? { every: n, unit, weekdays: days } : { every: n, unit });
+  };
+  return (
+    <form
+      className="repeat-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        save();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onCancel();
+        }
+      }}
+    >
+      <div className="repeat-every">
+        <label>
+          Every{" "}
+          <input
+            ref={first}
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={MAX_EVERY}
+            step={1}
+            value={every}
+            onChange={(e) => setEvery(e.target.value)}
+          />
+        </label>
+        <select aria-label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as RepeatUnit)}>
+          {UNITS.map(([u, one, many]) => (
+            <option key={u} value={u}>
+              {n === 1 ? one : many}
+            </option>
+          ))}
+        </select>
+      </div>
+      {unit === "week" && (
+        <div className="repeat-days" role="group" aria-label="Days">
+          {WEEKDAYS.map((d) => {
+            const on = days.includes(d);
+            return (
+              <button
+                key={d}
+                type="button"
+                aria-label={cap(d)}
+                aria-pressed={on}
+                onClick={() => setDays(on ? days.filter((x) => x !== d) : [...days, d])}
+              >
+                {cap(d).slice(0, 1)}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <div className="repeat-actions">
+        <button type="submit" disabled={!valid}>
+          Save
+        </button>
+        <button type="button" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
 /**
  * A plain-text note. It shows as text (with its links) until pressed; then a
  * text box. Leaving the box or Ctrl/Cmd-Enter saves it; Escape puts back the
@@ -621,5 +1026,95 @@ function NoteEditor({ text, onSave }: { text: string; onSave: (text: string) => 
         <PencilIcon />
       </button>
     </section>
+  );
+}
+
+type Step = MirrorTask["steps"][number];
+
+/**
+ * A task's steps in shown order. With `sortable` they reorder by dragging;
+ * `onReorder` gets the drop index among the other steps, and isn't called for
+ * a drop back in place.
+ */
+function Steps({
+  steps,
+  listRef,
+  sortable,
+  onReorder,
+  renderStep,
+}: {
+  steps: Step[];
+  listRef: RefObject<HTMLUListElement | null>;
+  sortable: boolean;
+  onReorder: (sid: string, index: number, shown: string[]) => void;
+  renderStep: (s: Step) => ReactNode;
+}) {
+  const ids = useMemo(() => steps.map((s) => s.id), [steps]);
+  const sensors = useDragSensors();
+  const [dragging, setDragging] = useState<string | null>(null);
+  const titleOf = (id: string) => steps.find((s) => s.id === id)?.title || "step";
+  if (!sortable) {
+    return (
+      <ul className="steps" ref={listRef}>
+        {steps.map((s) => (
+          <li key={s.id} data-step={s.id} className={s.checked ? "done" : undefined}>
+            {renderStep(s)}
+          </li>
+        ))}
+      </ul>
+    );
+  }
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    swallowClickAfterDrop();
+    setDragging(null);
+    if (over === null) return;
+    const sid = String(active.id);
+    const index = dropIndex(ids, sid, String(over.id));
+    if (index !== null && index !== ids.indexOf(sid)) onReorder(sid, index, ids.filter((x) => x !== sid));
+  };
+  const ghost = dragging === null ? undefined : steps.find((s) => s.id === dragging);
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      accessibility={{ announcements: announcements(titleOf, (a, o) => dropRelation(ids, a, o)), screenReaderInstructions }}
+      onDragStart={({ active }) => setDragging(String(active.id))}
+      onDragEnd={onDragEnd}
+      onDragCancel={() => {
+        swallowClickAfterDrop();
+        setDragging(null);
+      }}
+    >
+      <SortableContext items={ids} strategy={verticalListSortingStrategy}>
+        <ul className="steps" ref={listRef}>
+          {steps.map((s) => (
+            <SortableStep key={s.id} step={s}>
+              {renderStep(s)}
+            </SortableStep>
+          ))}
+        </ul>
+      </SortableContext>
+      <DragGhost>
+        {ghost && (
+          <ul className="steps step-ghost">
+            <li className={ghost.checked ? "done" : undefined}>
+              <CompleteButton done={ghost.checked} />
+              <span className="step-title">{ghost.title ?? ""}</span>
+            </li>
+          </ul>
+        )}
+      </DragGhost>
+    </DndContext>
+  );
+}
+
+function SortableStep({ step, children }: { step: Step; children: ReactNode }) {
+  const { rowProps, handleProps, isDragging } = useSortableRow(step.id);
+  const classes = [step.checked ? "done" : "", "sortable", isDragging ? "dragging" : ""].filter(Boolean).join(" ");
+  return (
+    <li data-step={step.id} className={classes} {...rowProps}>
+      <DragHandle label={`Move step ${step.title ?? ""}`} handle={handleProps} />
+      {children}
+    </li>
   );
 }

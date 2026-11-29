@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] – 2026-11-28
+
+### Added
+- **Standalone mode** (`SYNC_SOURCE=standalone`): the server's own SQLite index is the source of truth
+  instead of Microsoft To Do. The sync API and the MCP tools write the index directly, one
+  transaction per op, with no Microsoft call; repeating tasks create their next instance on
+  completion. Attachments live in the blob store (R2, or a new filesystem store at `BLOB_DIR` on
+  the Node host). The mode is stored once, on an empty index; a populated index stays in Graph
+  mode, and a `SYNC_SOURCE` that disagrees with the stored mode stops sync and fails `/health`
+  with `sync_source_mismatch`. `capabilities.source` reports `"standalone"`, and the Graph-only tools
+  answer `unavailable_in_standalone_mode`; every other MCP tool, reads included, works from the
+  index. A fresh standalone index starts with a default list, "Tasks". Excluding a list in standalone mode hides it and
+  its tasks from the apps and keeps them; switching it back on brings them back. In standalone mode a sign-in
+  stores the owner's identity but no Microsoft tokens, and a sign-in by a different Microsoft
+  account is refused with `owner_mismatch` instead of wiping the index. The server doesn't back
+  up a standalone deployment's data: back up the Node host's database and `BLOB_DIR` (a standalone Node
+  server logs `standalone_mode_no_backup` at startup), and use the apps' export and import.
+  Deployments that don't set `SYNC_SOURCE` are unchanged.
+- **`/health` answers `503` with `index_unavailable`** when the index can't answer (on
+  Cloudflare, a Durable Object error), instead of failing the request.
+- **The web client manages lists, groups, files and repeats** (milestone 3b). The sidebar's row
+  menus (⋯ or right-click) create, rename and delete lists and groups. Drag and drop reorders
+  tasks in list views and My Day, steps, lists and groups, with a keyboard handle; arranging
+  lists and groups needs `capabilities.list_appearance_write`. Files can be uploaded (one at a
+  time, up to 25 MiB, retried with the same sid; a file added to a task still being created
+  waits until the server has the task) and deleted after a confirmation; unsent uploads count in the leave-page warning and at sign-out. A repeat editor offers the Apple
+  app's five presets and Custom. An Appearance select beside Sign out picks Light, Dark or
+  System, stored in the browser under `potem.theme` and applied before the first paint.
+  Pending reorders and list and group edits show at once, at the place the server will put
+  them. New dev dependencies, pinned: `@dnd-kit/core` 6.3.1, `@dnd-kit/sortable` 10.0.0,
+  `@dnd-kit/utilities` 3.2.2.
+- **The web client previews image attachments.** Tapping a PNG, JPEG, GIF, WebP or AVIF file
+  opens it in a dialog with Download and Close; a Download button beside the file still saves
+  it at once. Other files download as before. The BFF's attachment route is unchanged: the
+  image loads as a same-origin `<img>`, and the session is checked first.
+
+### Changed
+- **Every deployment gets a `SYNC_SOURCE` variable, `"graph"` by default.** The first deploy of
+  this release shows it as an added variable. An existing server is a Graph mirror whatever the
+  variable says, so nothing changes for it.
+
+### Fixed
+- **In the web client, clicking the + beside "Add a task" or "Next step" focuses the box.** The
+  row is now one label around the icon and the input, so a click anywhere on it starts typing.
+- **A My Day drag between tied or one-second-apart tasks no longer snaps back.** To Do keeps
+  `CommittedOrder` to the whole second, so the millisecond midpoint `myday.reorder` wrote was
+  truncated into a tie and the tie-breaker put the task back where it was. The op now works in
+  whole seconds, places `before`/`after` directly beside a tied reference, and when no second is
+  free rewrites up to 20 neighbours on the side that needs fewer writes, in an order that keeps
+  the list's order if a write fails partway. More than that is refused with
+  `order_precision_exhausted`, as before.
+
+### Security
+- **A second BFF write route, `POST /bff/api/attachments?task_id&sid&name`**, for uploads. It
+  needs `X-Potem: 1` and an `Origin` equal to `WEB_ORIGIN`, exactly those three parameters
+  (`task_id` and `sid` matching `^[0-9A-Za-z-]{1,64}$`, `name` 1–255 characters), and a
+  `Content-Length` of at most 26,214,400, checked before the body is read (411 when missing,
+  400 when malformed, 413 when over). The body is streamed, not buffered. Only
+  `Authorization`, `cf-access-token`, `Content-Type` and `Content-Length` go upstream, and the
+  answer comes back as the mutations route's does: `Set-Cookie` dropped, an upstream 401 or
+  redirect replaced. Every other non-`GET` stays 405.
+
 ## [0.20.0] – 2026-11-28
 
 ### Added

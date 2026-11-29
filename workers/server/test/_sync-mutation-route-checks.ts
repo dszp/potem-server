@@ -297,7 +297,7 @@ export async function runSyncMutationRouteChecks(
   });
   const graph = new GraphClient({ getAccessToken: () => index.getAccessToken(), forceRefresh: () => index.refreshToken() });
   const mcpWrite = createList(
-    opsContext({ env, graph, index, substrate: async () => Promise.reject(new Error("unused")), accessToken: async () => "", writes }),
+    opsContext({ env, graph, index, substrate: async () => Promise.reject(new Error("unused")), accessToken: async () => "", writes, source: "graph" }),
     { display_name: "From MCP" },
   );
   await askedForLease;

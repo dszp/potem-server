@@ -14,17 +14,31 @@
 // (default 545) of them open.
 //
 // POST /bff/api/sync/mutations applies the task, My Day and step ops to the
-// fixture (see applyMutation) and appends each changed task to the feed, so
-// the next pull sees it. The edits last until the server restarts or the date
+// fixture (see applyMutation), and the list and group ops (applySidebarMutation),
+// and appends each changed task, list or group to the feed, so the next pull
+// sees it. Each batch's ops are logged to the dev server's console
+// ("[fake-bff] mutations: …"), so a check can count what a gesture sent. The edits last until the server restarts or the date
 // changes (the fixture is rebuilt each day).
+//
+// POST /bff/api/attachments takes an upload with the BFF's checks, adds
+// { id: sid, name, size, content_type } to the task's attachments and appends
+// the task to the feed. A repeat of a sid answers duplicate, as the server's
+// does (docs/SYNC-API.md section 5.6). The bytes are counted and dropped.
+// Each upload is logged ("[fake-bff] upload: <sid> …"). The mutation
+// attachment.delete removes the file from its task.
+//
+// POST /bff/dev/fail-next-upload?status=503 (X-Potem: 1) makes the next
+// upload answer that status once, after reading its body, so a check can
+// watch the page retry with the same sid. Dev only, like everything here.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { Plugin } from "vite";
 import { generateFeed, pageOf } from "../../../spike/fixture.ts";
-import type { FeedChange, FeedTask } from "../../sync/feed.ts";
+import type { FeedChange, FeedList, FeedTask } from "../../sync/feed.ts";
 import { todayIn } from "../loader.ts";
 import { orderedSteps } from "../model.ts";
+import { compareKeysDesc, orderBetween } from "../../sync/order-key.ts";
 
 const TIMEZONE = "America/New_York";
 const DAY_MS = 86_400_000;
@@ -69,6 +83,9 @@ function showcase(today: string): FeedChange[] {
     my_day: { committed_day: null, committed_order: null, postponed_day: null },
     subresources_complete: true, steps: [], links: [], attachments: [], body: null, due: null,
   } satisfies Omit<FeedTask, "title" | "order">;
+  // Order keys are instants (later nearer the top), as the server's are: on
+  // today's date, above the generated tasks, which start in 2025.
+  const key = (second: number) => `${today}T00:00:${String(second).padStart(2, "0")}.0000000Z`;
   const task = (id: string, order: string, over: Partial<FeedTask> & { title: string }): FeedChange => ({
     kind: "task", id, seq: ++seq, deleted: false, field_clock: {}, data: { ...base, order, ...over },
   });
@@ -83,13 +100,13 @@ function showcase(today: string): FeedChange[] {
         sort_key: null, theme: { color: "dark_blue", background: null }, image_id: null, image_style: null,
       },
     },
-    task("showcase-1", "9999999999", {
+    task("showcase-1", key(59), {
       title: "Plan the example offsite",
       importance: "high",
       due: day(0),
       reminder: { on: true, at: `${day(0)}T19:00:00Z` },
       recurrence: { pattern: { type: "weekly", interval: 1, daysOfWeek: ["monday", "thursday"] }, range: { type: "noEnd" } },
-      my_day: { committed_day: today, committed_order: "9999999999", postponed_day: null },
+      my_day: { committed_day: today, committed_order: key(59), postponed_day: null },
       body: { type: "html", content: "<div>Agenda draft at https://example.com/agenda.</div><div><br></div><div>Questions to mailto:someone@example.com&nbsp;by Friday.</div>" },
       steps: [
         step("st-a", "Pick a date", true),
@@ -99,7 +116,7 @@ function showcase(today: string): FeedChange[] {
       links: [{ id: "ln-1", url: "https://example.com/ticket/42", title: "Ticket 42", app: "Example Desk", external_id: null }],
       attachments: [{ id: "att-1", name: "agenda.txt", size: 325, content_type: "text/plain" }],
     }),
-    task("showcase-2", "9999999998", {
+    task("showcase-2", key(58), {
       title: "A note that tries to run script",
       due: day(-1),
       body: { type: "html", content: '<img src=x onerror=alert(1)>Plain words stay.<script>alert(2)</script> <a href="javascript:alert(3)">click</a>' },
@@ -108,16 +125,16 @@ function showcase(today: string): FeedChange[] {
         { id: "ln-3", url: "data:text/html,<b>x</b>", title: "Not a link either", app: null, external_id: null },
       ],
     }),
-    task("showcase-3", "9999999997", {
+    task("showcase-3", key(57), {
       title: "A text note with lines",
       body: { type: "text", content: "First line\nSecond line <b>stays as typed</b>\n\nhttps://example.com/after-a-blank" },
       due: day(5),
     }),
-    task("showcase-4", "9999999996", {
+    task("showcase-4", key(56), {
       title: "Finished example",
       status: "completed",
       completed_at: today,
-      my_day: { committed_day: today, committed_order: "1", postponed_day: null },
+      my_day: { committed_day: today, committed_order: "2024-12-31T00:00:00.0000000Z", postponed_day: null },
     }),
   ];
 }
@@ -133,7 +150,7 @@ function oldTasks(today: string): FeedChange[] {
     data: {
       list_id: "showcase-list", status: "completed", importance: "normal", categories: [], start: null, due: null,
       reminder: { on: false, at: null }, completed_at: `${day(120 + n)}T15:00:00Z`, recurrence: null,
-      created_at: `${day(200 + n)}T15:00:00Z`, modified_at: `${day(120 + n)}T15:00:00Z`, order: `${1000 + n}`,
+      created_at: `${day(200 + n)}T15:00:00Z`, modified_at: `${day(120 + n)}T15:00:00Z`, order: `${day(120 + n)}T15:00:00.0000000Z`,
       my_day: { committed_day: null, committed_order: null, postponed_day: null },
       subresources_complete: true, steps: [], links: [], attachments: [], body: null, ...over,
     },
@@ -162,9 +179,12 @@ type Result = { id: unknown; status: "applied"; sid: string } | { id: unknown; s
 
 /** The BFF's limit (MUTATIONS_MAX_BYTES in workers/web/src/bff/api.ts). */
 const MUTATIONS_MAX_BYTES = 256 * 1024;
+/** The BFF's upload checks (UPLOAD_MAX_BYTES, UPLOAD_SID in workers/web/src/bff/api.ts). */
+const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+const UPLOAD_SID = /^[0-9A-Za-z-]{1,64}$/;
 const FAKE_OPS = [
-  "task.create", "task.update", "task.delete", "task.move", "myday.add", "myday.remove",
-  "step.create", "step.update", "step.delete", "step.reorder",
+  "task.create", "task.update", "task.delete", "task.move", "task.reorder", "myday.add", "myday.remove", "myday.reorder",
+  "step.create", "step.update", "step.delete", "step.reorder", "attachment.delete",
 ];
 const TASK_FIELDS = ["title", "body", "status", "completed_at", "importance", "due", "start", "reminder", "categories", "recurrence"];
 
@@ -172,13 +192,20 @@ const TASK_FIELDS = ["title", "body", "status", "completed_at", "importance", "d
  * One mutation against the "server's" tasks: the new task data, null for a
  * delete, or the reason it is rejected. A simplified copy of the server's ops
  * (packages/core/sync/mutations.ts): no field clocks, no Graph rules beyond
- * completion's date, and positions only for steps. Ops the web client doesn't
- * send yet (lists, links, attachments, task and My Day reorders) are rejected.
+ * completion's date. A reorder gives the task (or step) a key between its new
+ * neighbours (SYNC-API 5.2): a task among its list's tasks, a My Day task
+ * among today's committed My Day tasks, which is the only kind it accepts
+ * (the server's task_not_on_my_day and reference_not_on_my_day). The list
+ * and group ops go to applySidebarMutation; attachment.delete takes the file
+ * off the task holding it; the others the web client doesn't send yet
+ * (links) are rejected.
  */
 function applyMutation(
   m: Mutation,
   find: (sid: string) => TaskChange | undefined,
   findStep: (sid: string) => TaskChange | undefined,
+  findAttachment: (sid: string) => TaskChange | undefined,
+  all: () => TaskChange[],
   today: string,
   now: string,
 ): { sid: string; data: FeedTask | null } | string {
@@ -199,12 +226,17 @@ function applyMutation(
       data: completion({
         list_id: f.list_id, title: f.title, status: "notStarted", body: null, importance: "normal", categories: [],
         due: null, start: null, reminder: { on: false, at: null }, completed_at: null, recurrence: null,
-        created_at: now, modified_at: now, order: String(Date.now()),
+        created_at: now, modified_at: now, order: orderBetween(null, null, new Date()),
         my_day: { committed_day: null, committed_order: null, postponed_day: null },
         subresources_complete: true, steps: [], links: [], attachments: [],
         ...(pick(TASK_FIELDS) as Partial<FeedTask>),
       }),
     };
+  }
+  if (m.op === "attachment.delete") {
+    const owner = findAttachment(sid);
+    if (!owner) return "not_found";
+    return { sid: owner.id, data: { ...owner.data, attachments: owner.data.attachments.filter((a) => a.id !== sid), modified_at: now } };
   }
   if (m.op.startsWith("step.")) {
     const owner = m.op === "step.create" ? find(typeof f.task_id === "string" ? f.task_id : "") : findStep(sid);
@@ -247,9 +279,142 @@ function applyMutation(
       if (typeof f.list_id !== "string") return "invalid_field:list_id";
       return { sid, data: { ...data, list_id: f.list_id, modified_at: now } };
     case "myday.add":
-      return { sid, data: { ...data, my_day: { ...data.my_day, committed_day: today, committed_order: String(Date.now()) }, modified_at: now } };
+      return { sid, data: { ...data, my_day: { ...data.my_day, committed_day: today, committed_order: orderBetween(null, null, new Date()) }, modified_at: now } };
     case "myday.remove":
       return { sid, data: { ...data, my_day: { ...data.my_day, committed_day: null, committed_order: null }, modified_at: now } };
+    case "task.reorder":
+    case "myday.reorder": {
+      const myDay = m.op === "myday.reorder";
+      const key = (t: FeedTask) => (myDay ? t.my_day.committed_order : t.order);
+      if (myDay && data.my_day.committed_day !== today) return "task_not_on_my_day";
+      // The other tasks in the container, nearest the top first.
+      const rest = all()
+        .filter((c) => c.id !== sid && (myDay ? c.data.my_day.committed_day === today : c.data.list_id === data.list_id))
+        .sort((a, b) => compareKeysDesc(key(a.data), key(b.data)));
+      const p = m.position ?? {};
+      const ref = p.before ?? p.after;
+      let at = p.top ? 0 : p.bottom ? rest.length : rest.findIndex((c) => c.id === ref);
+      if (at === -1) return myDay ? "reference_not_on_my_day" : "reference_not_sibling";
+      if (p.after) at++;
+      const order = orderBetween(at > 0 ? key(rest[at - 1]!.data) : null, at < rest.length ? key(rest[at]!.data) : null, new Date());
+      const next = myDay ? { ...data, my_day: { ...data.my_day, committed_order: order } } : { ...data, order };
+      return { sid, data: { ...next, modified_at: now } };
+    }
+  }
+  return "unknown_op";
+}
+
+type ListChange = Extract<FeedChange, { kind: "list"; deleted: false }>;
+type GroupChange = Extract<FeedChange, { kind: "list_group"; deleted: false }>;
+type SidebarChange = ListChange | GroupChange;
+const SIDEBAR_OPS = [
+  "list.create", "list.update", "list.delete", "list.reorder",
+  "list_group.create", "list_group.update", "list_group.reorder", "list_group.delete",
+];
+
+/**
+ * One list or group op against the "server's" sidebar: the changes to append
+ * to the feed (new states and deletions, a deleted list's tasks included), or
+ * the reason it is rejected. A simplified copy of SYNC-API 5.2 and 10.4: a
+ * later sort_key is nearer the top, a reorder places the entry among its
+ * siblings (top-level lists and groups, or one group's lists) by giving it a
+ * key between its new neighbours, a new list goes to the end and a new group
+ * to the top unless a position says otherwise. No field clocks; of
+ * list.update's fields only name and group_id are applied.
+ */
+function applySidebarMutation(m: Mutation, everything: FeedChange[]): FeedChange[] | string {
+  const sid = typeof m.sid === "string" ? m.sid : "";
+  if (sid === "") return "missing_sid";
+  const f = m.fields ?? {};
+  const lists = () => everything.filter((c): c is ListChange => c.kind === "list" && !c.deleted);
+  const groups = () => everything.filter((c): c is GroupChange => c.kind === "list_group" && !c.deleted);
+  const list = lists().find((l) => l.id === sid);
+  const group = groups().find((g) => g.id === sid);
+  const ms = (key: string | null) => (key === null ? null : Date.parse(key));
+  // The entries sharing a container with `groupId` (null: top level), nearest the top first.
+  const siblings = (groupId: string | null): SidebarChange[] => {
+    const inside = lists().filter((l) => l.data.wellknown !== "defaultList" && l.data.sync !== "reference" && l.data.group_id === groupId);
+    const all: SidebarChange[] = groupId === null ? [...inside, ...groups()] : inside;
+    return all.filter((e) => e.id !== sid).sort((a, b) => (ms(b.data.sort_key) ?? 0) - (ms(a.data.sort_key) ?? 0));
+  };
+  // A sort key for a drop at `position` among `rest`: between its new neighbours.
+  const keyAt = (rest: SidebarChange[], p: Mutation["position"] = {}): string | null => {
+    const keys = rest.map((e) => ms(e.data.sort_key) ?? 0);
+    const ref = p.before ?? p.after;
+    let at = p.top ? 0 : p.bottom ? rest.length : rest.findIndex((e) => e.id === ref);
+    if (at === -1) return null;
+    if (p.after) at++;
+    const above = at > 0 ? keys[at - 1]! : (keys[0] ?? Date.now()) + 60_000;
+    const below = at < keys.length ? keys[at]! : (keys[keys.length - 1] ?? Date.now()) - 60_000;
+    return new Date(Math.round((above + below) / 2)).toISOString();
+  };
+  const listChange = (l: ListChange, data: Partial<FeedList>): ListChange => ({ ...l, data: { ...l.data, ...data } });
+
+  switch (m.op) {
+    case "list.create": {
+      if (list || group) return "sid_exists";
+      if (typeof f.name !== "string" || f.name.trim() === "") return "invalid_field:name";
+      const key = keyAt(siblings(null), { bottom: true })!;
+      return [{
+        kind: "list", id: sid, seq: 0, deleted: false,
+        data: {
+          name: f.name, sync: "todo", wellknown: null, is_owner: true, is_shared: false, group_id: null,
+          sort_key: key, theme: { color: null, background: null }, image_id: null, image_style: null,
+        },
+      }];
+    }
+    case "list.update": {
+      if (!list) return "not_found";
+      const data: Partial<FeedList> = {};
+      if ("name" in f) {
+        if (typeof f.name !== "string" || f.name.trim() === "") return "invalid_field:name";
+        if (list.data.wellknown === "defaultList") return "default_list";
+        data.name = f.name;
+      }
+      if ("group_id" in f) {
+        if (list.data.wellknown === "defaultList") return "default_list";
+        if (f.group_id !== null && !groups().some((g) => g.id === f.group_id)) return "unknown_list_group";
+        data.group_id = f.group_id as string | null;
+        // A moved list gets a new key at its new container's top; a reorder places it.
+        data.sort_key = keyAt(siblings(data.group_id), { top: true });
+      }
+      return [listChange(list, data)];
+    }
+    case "list.delete": {
+      if (!list) return "not_found";
+      if (list.data.wellknown === "defaultList") return "default_list";
+      const tasks = everything.filter((c) => c.kind === "task" && !c.deleted && c.data.list_id === sid);
+      return [...tasks.map((t): FeedChange => ({ kind: "task", id: t.id, seq: 0, deleted: true })), { kind: "list", id: sid, seq: 0, deleted: true }];
+    }
+    case "list.reorder": {
+      if (!list) return "not_found";
+      if (list.data.wellknown === "defaultList") return "default_list";
+      const key = keyAt(siblings(list.data.group_id), m.position);
+      return key === null ? "reference_not_sibling" : [listChange(list, { sort_key: key })];
+    }
+    case "list_group.create": {
+      if (list || group) return "sid_exists";
+      if (typeof f.name !== "string" || f.name.trim() === "") return "invalid_field:name";
+      const key = keyAt(siblings(null), m.position ?? { top: true });
+      if (key === null) return "reference_not_sibling";
+      return [{ kind: "list_group", id: sid, seq: 0, deleted: false, data: { name: f.name, sort_key: key } }];
+    }
+    case "list_group.update": {
+      if (!group) return "not_found";
+      if (typeof f.name !== "string" || f.name.trim() === "") return "invalid_field:name";
+      return [{ ...group, data: { ...group.data, name: f.name } }];
+    }
+    case "list_group.reorder": {
+      if (!group) return "not_found";
+      const key = keyAt(siblings(null), m.position);
+      return key === null ? "reference_not_sibling" : [{ ...group, data: { ...group.data, sort_key: key } }];
+    }
+    case "list_group.delete": {
+      if (!group) return "not_found";
+      // The group's lists move out to the top level and stay.
+      const members = lists().filter((l) => l.data.group_id === sid);
+      return [...members.map((l) => listChange(l, { group_id: null })), { kind: "list_group", id: sid, seq: 0, deleted: true }];
+    }
   }
   return "unknown_op";
 }
@@ -306,9 +471,32 @@ export function fakeBff(): Plugin {
     const isTask = (c: FeedChange): c is TaskChange => c.kind === "task" && !c.deleted;
     const find = (sid: string) => everything.find((c): c is TaskChange => isTask(c) && c.id === sid);
     const findStep = (sid: string) => everything.find((c): c is TaskChange => isTask(c) && c.data.steps.some((s) => s.id === sid));
+    const findAttachment = (sid: string) =>
+      everything.find((c): c is TaskChange => isTask(c) && c.data.attachments.some((a) => a.id === sid));
     const results: Result[] = [];
-    for (const m of Array.isArray(batch.mutations) ? batch.mutations : []) {
-      const out = applyMutation(m, find, findStep, today, new Date().toISOString());
+    const all = () => everything.filter(isTask);
+    const ops = Array.isArray(batch.mutations) ? batch.mutations : [];
+    console.log(`[fake-bff] mutations: ${ops.map((m) => `${String(m.op)} ${String(m.sid).slice(0, 8)} ${JSON.stringify(m.position ?? m.fields ?? {})}`).join("; ")}`);
+    for (const m of ops) {
+      if (typeof m.op === "string" && SIDEBAR_OPS.includes(m.op)) {
+        const out = applySidebarMutation(m, everything);
+        if (typeof out === "string") {
+          results.push({ id: m.id, status: "rejected", error: out });
+          continue;
+        }
+        for (const c of out) {
+          const change = { ...c, seq: ++seq } as FeedChange;
+          const at = everything.findIndex((e) => e.kind === c.kind && e.id === c.id);
+          if (c.deleted) {
+            if (at !== -1) everything.splice(at, 1);
+          } else if (at === -1) everything.push(change);
+          else everything[at] = change;
+          changes.push(change);
+        }
+        results.push({ id: m.id, status: "applied", sid: m.sid as string });
+        continue;
+      }
+      const out = applyMutation(m, find, findStep, findAttachment, all, today, new Date().toISOString());
       if (typeof out === "string") {
         results.push({ id: m.id, status: "rejected", error: out });
         continue;
@@ -354,6 +542,61 @@ export function fakeBff(): Plugin {
     if (batch === 413) return send(res, 413, { error: "body_too_large", max: MUTATIONS_MAX_BYTES });
     if (batch === 400 || typeof batch !== "object" || batch === null) return send(res, 400, { error: "bad_json" });
     return send(res, 200, mutate(batch as { mutations?: Mutation[] }));
+  }
+
+  /** Upload sids already applied, so a repeat answers duplicate. */
+  const uploaded = new Set<string>();
+  /** Uploaded bytes and type by sid, for GET /bff/api/attachments/<sid>. */
+  const files = new Map<string, { type: string; bytes: Buffer }>();
+  /** The status the next upload answers instead of being applied (fail-next-upload). */
+  let failNextUpload: number | null = null;
+
+  async function postUpload(req: IncomingMessage, res: ServerResponse, params: URLSearchParams): Promise<void> {
+    // The BFF's checks, in its order. Origin isn't checked: the dev server's origin varies.
+    if (req.headers["x-potem"] !== "1") return send(res, 403, { error: "forbidden" });
+    const keys = [...params.keys()];
+    const taskId = params.get("task_id") ?? "";
+    const sid = params.get("sid") ?? "";
+    const name = params.get("name") ?? "";
+    const nameChars = [...name].length;
+    if (keys.length !== 3 || !UPLOAD_SID.test(taskId) || !UPLOAD_SID.test(sid) || nameChars < 1 || nameChars > 255) {
+      return send(res, 400, { error: "bad_request" });
+    }
+    const length = req.headers["content-length"];
+    if (length === undefined) return send(res, 411, { error: "length_required" });
+    if (!/^\d{1,16}$/.test(length)) return send(res, 400, { error: "bad_request" });
+    if (Number(length) > UPLOAD_MAX_BYTES) return send(res, 413, { error: "too_large", max: UPLOAD_MAX_BYTES });
+    const chunks: Buffer[] = [];
+    for await (const chunk of req as AsyncIterable<Buffer>) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    const size = bytes.length;
+    if (size === 0) return send(res, 400, { error: "bad_request", detail: "body" });
+
+    const changes = feed();
+    const cursor = String(changes.length);
+    console.log(`[fake-bff] upload: ${sid} to ${taskId.slice(0, 8)}, ${size} bytes${failNextUpload !== null ? `, answered ${failNextUpload}` : ""}`);
+    if (failNextUpload !== null) {
+      const status = failNextUpload;
+      failNextUpload = null;
+      return send(res, status, { error: "fake_failure", retry: true });
+    }
+    if (uploaded.has(sid)) return send(res, 200, { status: "duplicate", sid, cursor });
+    const everything = cached!.everything;
+    const at = everything.findIndex((c) => c.kind === "task" && !c.deleted && c.id === taskId);
+    if (at === -1) return send(res, 404, { error: "unknown_task" });
+    const task = everything[at] as TaskChange;
+    const contentType = (req.headers["content-type"] ?? "").trim() || "application/octet-stream";
+    const attachment = { id: sid, name, size, content_type: contentType };
+    files.set(sid, { type: contentType, bytes });
+    const change: TaskChange = {
+      ...task,
+      seq: ++seq,
+      data: { ...task.data, attachments: [...task.data.attachments, attachment], modified_at: new Date().toISOString() },
+    };
+    everything[at] = change;
+    changes.push(change);
+    uploaded.add(sid);
+    return send(res, 200, { status: "applied", sid, cursor });
   }
 
   function send(res: ServerResponse, status: number, body?: unknown): void {
@@ -404,6 +647,16 @@ export function fakeBff(): Plugin {
       case "POST /bff/api/sync/mutations":
         postMutations(req, res).catch(next);
         return;
+      case "POST /bff/dev/fail-next-upload": {
+        if (req.headers["x-potem"] !== "1") return send(res, 403, { error: "forbidden" });
+        const status = Number(url.searchParams.get("status") ?? "503");
+        if (!Number.isInteger(status) || status < 400 || status > 599) return send(res, 400, { error: "bad_request" });
+        failNextUpload = status;
+        return send(res, 204);
+      }
+      case "POST /bff/api/attachments":
+        postUpload(req, res, url.searchParams).catch(next);
+        return;
       case "GET /bff/api/sync/changes": {
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get("limit") ?? 500) | 0));
         return send(res, 200, pageOf(feed(), url.searchParams.get("cursor"), limit));
@@ -415,6 +668,22 @@ export function fakeBff(): Plugin {
       if (words.length === 0 || words.join(" ").length > 256) return send(res, 400, { error: "bad_query" });
       const hits = everyTask().filter((t) => words.every((w) => t.data.title.toLowerCase().includes(w))).slice(0, 50);
       return send(res, 200, { results: hits });
+    }
+    const file = req.method === "GET" ? /^\/bff\/api\/attachments\/([0-9A-Za-z-]{1,64})$/.exec(url.pathname) : null;
+    if (file) {
+      // Like the BFF: an uploaded file's own type for a raster image or PDF, always as a download.
+      const hit = files.get(file[1]);
+      if (!hit) return send(res, 404, { error: "not_found" });
+      const media = hit.type.split(";")[0].trim().toLowerCase();
+      const keep = /^(image\/(png|jpeg|gif|webp|avif)|application\/pdf)$/.test(media);
+      res.writeHead(200, {
+        "content-type": keep ? hit.type : "application/octet-stream",
+        "content-disposition": "attachment",
+        "content-length": String(hit.bytes.length),
+        "x-content-type-options": "nosniff",
+      });
+      res.end(hit.bytes);
+      return;
     }
     const one = req.method === "GET" ? /^\/bff\/api\/tasks\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname) : null;
     if (one) {

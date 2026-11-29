@@ -558,8 +558,10 @@ a `web` deployment kind. Deploying it is a separate step; see DEPLOYMENT.md, "We
 edits) is built: adding, deleting and moving tasks between lists, and titles, notes, due dates,
 reminders, importance, steps, completion and My Day, sent as sync mutations through an outbox. Milestone 4 (live updates) is built: the page keeps
 a socket to the BFF's `/bff/socket`, which relays the server's push socket, and pulls when it is
-told something changed; the 30-second poll runs only while the socket isn't open. Next, 3b: lists and groups, drag reorder, uploads and the repeat
-editor, and a Light/Dark/System theme toggle; then a persistent mirror with an installable PWA, and a Node host.
+told something changed; the 30-second poll runs only while the socket isn't open. Milestone 3b is built: creating, renaming
+and deleting lists and groups, drag reorder of tasks, steps, lists and groups, file uploads and
+deletes, the repeat editor, and a Light/Dark/System theme choice. Next is milestone 5, a persistent
+mirror with an installable PWA; then link editing (links are still read-only) and a Node host.
 
 **Dated updates above an HTML note (web client, later idea from the owner).** A task whose note
 is HTML, such as a flagged email, is read-only in the web client. This adds a plain-text section
@@ -637,7 +639,7 @@ Today Microsoft is built in at three layers, which set the order of the work:
    (generalizing `packages/core/auth/access.ts`, which already verifies Cloudflare Access).
 2. **Source of truth.** The index is a mirror of Graph, and the write ops call Graph and
    Substrate directly through `OpsContext`. The index has to become authoritative, with
-   writes applied locally first, which is the "local mode" in `docs/SYNC-API.md`.
+   writes applied locally first, which is the "standalone mode" in `docs/SYNC-API.md`.
    `capabilities.source` (currently `"graph"`) is where a client learns which one it is
    talking to.
 3. **Sync.** Delta sync, subscriptions, the Substrate client and the token refresh chain
@@ -666,3 +668,17 @@ that collides with another deployment's Worker, KV namespace, bucket, domain or 
 A deploy also refuses when the live Worker's KV bindings differ from the file (unless
 `--adopt`), and when the shell's `CLOUDFLARE_ACCOUNT_ID` names another account. Adapter
 Workers (section 13) use the same mechanism.
+
+## 16. Standalone mode backups and export
+
+A server in standalone mode (`SYNC_SOURCE=standalone`) holds the only copy of its tasks, and it
+makes no backup of its own. Today the protection is the operator's backups of the
+database and `BLOB_DIR` (Node), Durable Objects SQLite point-in-time recovery
+(Cloudflare), and the apps' export and import. Two additions to consider:
+
+- **A daily database backup on the server.** Not critical. On Node, `VACUUM INTO` a
+  timestamped file beside the database, keeping the last few; on Cloudflare, or as a
+  second copy, a copy to the R2 bucket.
+- **Export and import in the web client**, in the same JSON format as the apps' export,
+  so a file exported from one client can be imported into another.
+

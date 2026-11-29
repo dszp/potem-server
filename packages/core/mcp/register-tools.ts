@@ -1,3 +1,4 @@
+import type { SyncSource } from "../index/sync-source";
 import { z, type ZodRawShape } from "zod";
 import type { McpServer, ToolCallback, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
@@ -6,7 +7,7 @@ import { errResponse, instrument, type McpResponse } from "../observability/inst
 import { log } from "../log";
 import { fetchMe, loadIdentity, loadTokens, myDayEnabled, REFRESH_SKEW_MS } from "../auth/microsoft";
 import { reauthPending, refusalDescription } from "../auth/grant";
-import { isReauthRequired } from "../auth/reauth";
+import { isReauthRequired, ReauthRequiredError } from "../auth/reauth";
 import { GraphClient, GraphError, looksImmutable, type TokenProvider } from "../graph/client";
 import {
   SubstrateClient,
@@ -18,6 +19,7 @@ import {
   epochToIso,
   rowToList,
   rowToSummary,
+  rowToTask,
   type ChecklistSearchRow,
   type ListRow,
   type TaskRow,
@@ -57,6 +59,8 @@ import type { SubstrateTask } from "../graph/substrate-client";
 import { listAttachments } from "../graph/todo-resources";
 import { base64FromBytes, bytesFromBase64 } from "../upload/graph-upload";
 import { readAttachment } from "../attachment-cache";
+import { removeAttachment as removeStandaloneAttachment } from "../ops/standalone/attachments";
+import { standaloneAttachments, standaloneLinks, standaloneSteps, standaloneTaskDetail, standaloneTaskIn } from "../ops/standalone/reads";
 import { checklistCacheEnabled } from "../checklist/gate";
 import { getGraphInnerErrorCode, opsContext, type OpsContext } from "../ops/context";
 import { err, ok, type ToolErr, type ToolResult } from "../ops/result";
@@ -96,10 +100,64 @@ function writeBusyResponse(): McpResponse {
   return errResponse("write_busy", { hint: "Another change to To Do is in progress. Retry in a few seconds." });
 }
 
-function reauthResponse(): McpResponse {
+// get_attachment's answer. For an image, a native MCP `image` content block so
+// the client renders it inline, with contentBytes stripped from the JSON
+// metadata block so the base64 doesn't ship through context twice.
+function attachmentResponse(list_id: string, task_id: string, attachment: z.infer<typeof AttachmentSchema>): McpResponse {
+  const isImage =
+    attachment["@odata.type"] === "#microsoft.graph.taskFileAttachment" &&
+    typeof attachment.contentType === "string" &&
+    attachment.contentType.toLowerCase().startsWith("image/") &&
+    typeof attachment.contentBytes === "string" &&
+    attachment.contentBytes.length > 0;
+  if (isImage) {
+    const { contentBytes, ...metadata } = attachment as typeof attachment & { contentBytes?: string };
+    return {
+      content: [
+        { type: "text", text: JSON.stringify({ ok: true, list_id, task_id, attachment: metadata }) },
+        { type: "image", data: contentBytes as string, mimeType: attachment.contentType as string },
+      ],
+    };
+  }
+  return { content: [{ type: "text", text: JSON.stringify({ ok: true, list_id, task_id, attachment }) }] };
+}
+
+// A token refusal as the tools report it. In standalone mode the token chain refuses
+// with unavailable_in_standalone_mode: there is no Microsoft sign-in to redo.
+export function reauthResponse(e?: unknown): McpResponse {
+  if (e instanceof Error && e.message.includes(UNAVAILABLE_IN_STANDALONE_MODE)) return unavailableInStandaloneMode();
   return errResponse("reauth_required", {
     hint: "Microsoft needs you to sign in again (revoked access or a Conditional Access requirement). Reconnect the MCP server.",
   });
+}
+
+const UNAVAILABLE_IN_STANDALONE_MODE = "unavailable_in_standalone_mode";
+
+function unavailableInStandaloneMode(): McpResponse {
+  return errResponse(UNAVAILABLE_IN_STANDALONE_MODE, {
+    hint: "This server keeps its own task data and does not connect to Microsoft.",
+  });
+}
+
+// A task row as the Substrate detail block the My Day and manual-order tools
+// report (projectSubstrateTaskDetails' fields), read from the index.
+function rowTaskDetails(r: TaskRow) {
+  return {
+    committed_order: r.committed_order,
+    order_datetime: r.order_datetime,
+    status: r.status,
+    importance: r.importance,
+    due_date: epochToIso(r.due_at)?.slice(0, 10) ?? null,
+    start_date: epochToIso(r.start_at)?.slice(0, 10) ?? null,
+    completed_date: epochToIso(r.completed_at) ?? null,
+    is_reminder_on: r.is_reminder_on == null ? null : !!r.is_reminder_on,
+    reminder_date: epochToIso(r.reminder_at) ?? null,
+    has_attachments: r.has_attachments == null ? null : !!r.has_attachments,
+    categories: r.categories_json ? (JSON.parse(r.categories_json) as string[]) : [],
+    body_preview: r.body_plain ? r.body_plain.slice(0, 200) : null,
+    created_date: epochToIso(r.created_at) ?? null,
+    last_modified_date: epochToIso(r.modified_at) ?? null,
+  };
 }
 
 // Wrap a plain JSON result object in the MCP text-content envelope.
@@ -545,6 +603,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   new ToDoTools(server, ctx).register();
 }
 
+// TEST ONLY: the tool layer's token provider, without registering any tool.
+export function __tokenProviderForTest(ctx: ToolContext): TokenProvider {
+  return new ToDoTools(null as unknown as McpServer, ctx);
+}
+
 class ToDoTools implements TokenProvider {
   constructor(
     private readonly server: McpServer,
@@ -601,6 +664,9 @@ class ToDoTools implements TokenProvider {
   // What's left is state that doesn't depend on the caller: Microsoft re-auth
   // pending (it can be set mid-session) and tokens present.
   async #authPreflight(tool: string): Promise<McpResponse | null> {
+    // A standalone index has no Microsoft session to re-authorize or to be missing.
+    // The grant checks in oauth.ts still ran for this request.
+    if (await this.#standaloneMode()) return null;
     if (await reauthPending(this.ctx.env)) {
       log.warn("tool_denied", { name: tool, reason: "reauth_required" });
       return errResponse("reauth_required", { hint: refusalDescription("reauth_required") });
@@ -623,6 +689,9 @@ class ToDoTools implements TokenProvider {
       },
       async (): Promise<McpResponse> =>
         instrument("whoami", async () => {
+          if (await this.#standaloneMode()) {
+            return jsonResult({ ok: true, source: "standalone", mail: this.ctx.env.OWNER_EMAIL });
+          }
           // Pre-flight: distinguish "never authorized" (errResponse, friendly
           // hint) from "tokens present but Graph call failed" (graph_me_failed).
           // getAccessToken() would also throw on no-auth, but mapping that
@@ -814,9 +883,12 @@ class ToDoTools implements TokenProvider {
           const list_id = await this.resolveList(list);
           const limit = top ?? 50;
 
+          // Standalone mode: every list's rows are the index's, and a standalone list
+          // never gets the delta link isListSynced looks for.
+          const standalone = await this.#standaloneMode();
           // An excluded list has no rows in the index: page it live from Graph.
-          const notMirrored = await this.#notMirrored([list_id]);
-          if (notMirrored.length > 0 || cursor?.startsWith(GRAPH_CURSOR_PREFIX)) {
+          const notMirrored = standalone ? [] : await this.#notMirrored([list_id]);
+          if (!standalone && (notMirrored.length > 0 || cursor?.startsWith(GRAPH_CURSOR_PREFIX))) {
             let url: string;
             if (cursor) {
               const link = cursor.startsWith(GRAPH_CURSOR_PREFIX) ? decodeGraphCursor(cursor, list_id) : null;
@@ -843,7 +915,7 @@ class ToDoTools implements TokenProvider {
           // whenever a cursor is supplied (a cursor only ever comes from a prior
           // DO page — the cold fallback below emits none).
           const synced =
-            !!cursor || (await this.#index().isListSynced(list_id).catch(() => false));
+            standalone || !!cursor || (await this.#index().isListSynced(list_id).catch(() => false));
           if (synced) {
             const { rows, next_cursor } = await this.#index().query({
               lists: [list_id],
@@ -913,6 +985,16 @@ class ToDoTools implements TokenProvider {
               task_id,
               hint: "Task not found in the index; pass `list` explicitly.",
             });
+          }
+          if (await this.#standaloneMode()) {
+            // Standalone mode: the index holds the task, its sub-resources, its My
+            // Day fields and its step order.
+            const index = this.#index();
+            const row = await standaloneTaskIn(index, list_id, task_id);
+            if (!row) return errResponse("task_not_found", { list_id, task_id });
+            const task = await standaloneTaskDetail(index, row, include_checklist_order === true);
+            const my_day = include_my_day ? await index.getMyDayFields(task_id) : undefined;
+            return taskResponse({ task, list_id, my_day });
           }
           const url = new URL(
             `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}`,
@@ -1020,7 +1102,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, ...fields }): Promise<McpResponse> =>
         this.withGraph("create_task", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await createTask(this.#ops(graph), { list_id, ...fields });
+          const r = await createTask(await this.#ops(graph), { list_id, ...fields });
           return opResponse(r, ({ task, link_rules }) => jsonResult({ ok: true, list_id, task: detailedTask(task), link_rules }));
         }),
     );
@@ -1097,7 +1179,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, ...fields }): Promise<McpResponse> =>
         this.withGraph("update_task", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await updateTask(this.#ops(graph), { list_id, ...fields });
+          const r = await updateTask(await this.#ops(graph), { list_id, ...fields });
           return opResponse(r, ({ task, link_rules }) =>
             jsonResult({ ok: true, list_id, task: detailedTask(task), ...(link_rules ? { link_rules } : {}) }),
           );
@@ -1120,7 +1202,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, task_id }): Promise<McpResponse> =>
         this.withGraph("delete_task", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await deleteTask(this.#ops(graph), { list_id, task_id });
+          const r = await deleteTask(await this.#ops(graph), { list_id, task_id });
           return opResponse(r, () => jsonResult({ ok: true, task_id, list_id }));
         }),
     );
@@ -1129,7 +1211,7 @@ class ToDoTools implements TokenProvider {
       "move_task",
       {
         description:
-          "Move a task between lists. Prefers a LOSSLESS in-place Substrate re-parent when ENABLE_MY_DAY/EXO is enabled: one PATCH moves the same underlying item, so checklist items, the linked resource, attachments, and My Day all ride along. Task ids are Graph's immutable form, so a re-parent keeps the same `task_id`; the result still returns `previous_task_id` (equal to `task_id` after a re-parent). When Substrate is unavailable it FALLS BACK to a non-atomic create-then-delete full copy: sub-resources are copied individually (checklist in order, the single linked resource, and attachments by round-tripping bytes through the Worker). A required-copy failure aborts with the SOURCE LEFT INTACT — an attachment >25 MiB, a reference-type attachment (no bytes to copy), or attachments that can't be enumerated aborts the move. A retried failed copy can create a second destination task (no idempotency key — documented footgun). `method` ('substrate_reparent' | 'copy_delete') tells you which path ran and whether sub-resources rode along or were copied individually; the copy/delete fallback creates a new task, so read `task_id` and `previous_task_id`. Invalidates both lists' caches. NOTE: disabling ENABLE_MY_DAY silently downgrades moves to the lossy fallback.",
+          "Move a task between lists. Prefers a LOSSLESS in-place Substrate re-parent when ENABLE_MY_DAY/EXO is enabled: one PATCH moves the same underlying item, so checklist items, the linked resource, attachments, and My Day all ride along. Task ids are Graph's immutable form, so a re-parent keeps the same `task_id`; the result still returns `previous_task_id` (equal to `task_id` after a re-parent). When Substrate is unavailable it FALLS BACK to a non-atomic create-then-delete full copy: sub-resources are copied individually (checklist in order, the single linked resource, and attachments by round-tripping bytes through the Worker). A required-copy failure aborts with the SOURCE LEFT INTACT — an attachment >25 MiB, a reference-type attachment (no bytes to copy), or attachments that can't be enumerated aborts the move. A retried failed copy can create a second destination task (no idempotency key — documented footgun). `method` ('substrate_reparent' | 'copy_delete' | 'standalone') tells you which path ran and whether sub-resources rode along or were copied individually; the copy/delete fallback creates a new task, so read `task_id` and `previous_task_id`. Invalidates both lists' caches. NOTE: disabling ENABLE_MY_DAY silently downgrades moves to the lossy fallback.",
         inputSchema: {
           task_id: z.string().min(1).describe("Microsoft Graph task id to move."),
           from_list: z.string().min(1).describe("Source list — alias, display name, or Graph list ID."),
@@ -1139,7 +1221,7 @@ class ToDoTools implements TokenProvider {
       async ({ task_id, from_list, to_list }): Promise<McpResponse> =>
         this.withGraph("move_task", async (graph) => {
           const [from_list_id, to_list_id] = await Promise.all([this.resolveList(from_list), this.resolveList(to_list)]);
-          const r = await moveTask(this.#ops(graph), { task_id, from_list_id, to_list_id });
+          const r = await moveTask(await this.#ops(graph), { task_id, from_list_id, to_list_id });
           // An aborted copy is reported as ok:false in a normal (non-error) result.
           return opResponse(r, ({ status, ...rest }) => jsonResult({ ok: status === "moved", ...rest }));
         }),
@@ -1156,7 +1238,7 @@ class ToDoTools implements TokenProvider {
       },
       async ({ display_name }): Promise<McpResponse> =>
         this.withGraph("create_list", async (graph) => {
-          const r = await createList(this.#ops(graph), { display_name });
+          const r = await createList(await this.#ops(graph), { display_name });
           return opResponse(r, ({ list }) => jsonResult({ ok: true, list: summarizeList(list) }));
         }),
     );
@@ -1177,7 +1259,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, display_name }): Promise<McpResponse> =>
         this.withGraph("update_list", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await updateList(this.#ops(graph), { list_id, display_name });
+          const r = await updateList(await this.#ops(graph), { list_id, display_name });
           return opResponse(r, ({ list }) => jsonResult({ ok: true, list: summarizeList(list) }));
         }),
     );
@@ -1199,7 +1281,7 @@ class ToDoTools implements TokenProvider {
       async ({ list }): Promise<McpResponse> =>
         this.withGraph("delete_list", async (graph) => {
           const list_id = await this.resolveList(list);
-          const r = await deleteList(this.#ops(graph), { list_id });
+          const r = await deleteList(await this.#ops(graph), { list_id });
           return opResponse(r, () => jsonResult({ ok: true, list_id }));
         }),
     );
@@ -1227,6 +1309,12 @@ class ToDoTools implements TokenProvider {
               task_id,
               hint: "Task not found in the index; pass `list` explicitly.",
             });
+          }
+          if (await this.#standaloneMode()) {
+            const index = this.#index();
+            if (!(await standaloneTaskIn(index, list_id, task_id))) return errResponse("task_not_found", { list_id, task_id });
+            const items = await standaloneSteps(index, task_id);
+            return jsonResult({ ok: true, list_id, task_id, ordered: true, count: items.length, items });
           }
           const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}/checklistItems`;
           try {
@@ -1288,7 +1376,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("create_checklist_item", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await createStep(this.#ops(graph), { list_id, task_id, display_name, is_checked });
+          const r = await createStep(await this.#ops(graph), { list_id, task_id, display_name, is_checked });
           return opResponse(r, ({ item }) => jsonResult({ ok: true, list_id, task_id, item }));
         }),
     );
@@ -1310,7 +1398,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("update_checklist_item", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await updateStep(this.#ops(graph), { list_id, task_id, item_id, display_name, is_checked });
+          const r = await updateStep(await this.#ops(graph), { list_id, task_id, item_id, display_name, is_checked });
           return opResponse(r, ({ item }) => jsonResult({ ok: true, list_id, task_id, item }));
         }),
     );
@@ -1333,7 +1421,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("delete_checklist_item", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await deleteStep(this.#ops(graph), { list_id, task_id, item_id });
+          const r = await deleteStep(await this.#ops(graph), { list_id, task_id, item_id });
           return opResponse(r, () => jsonResult({ ok: true, list_id, task_id, item_id }));
         }),
     );
@@ -1360,6 +1448,12 @@ class ToDoTools implements TokenProvider {
               task_id,
               hint: "Task not found in the index; pass `list` explicitly.",
             });
+          }
+          if (await this.#standaloneMode()) {
+            const index = this.#index();
+            if (!(await standaloneTaskIn(index, list_id, task_id))) return errResponse("task_not_found", { list_id, task_id });
+            const linked_resources = await standaloneLinks(index, task_id);
+            return jsonResult({ ok: true, list_id, task_id, count: linked_resources.length, linked_resources });
           }
           const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}/linkedResources`;
           try {
@@ -1411,6 +1505,14 @@ class ToDoTools implements TokenProvider {
               task_id,
               hint: "Task not found in the index; pass `list` explicitly.",
             });
+          }
+          if (await this.#standaloneMode()) {
+            const index = this.#index();
+            const resource = (await standaloneTaskIn(index, list_id, task_id))
+              ? (await standaloneLinks(index, task_id)).find((l) => l.id === resource_id)
+              : undefined;
+            if (!resource) return errResponse("linked_resource_not_found", { list_id, task_id, resource_id });
+            return jsonResult({ ok: true, list_id, task_id, linked_resource: resource });
           }
           const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}/linkedResources/${encodeURIComponent(resource_id)}`;
           try {
@@ -1469,7 +1571,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("create_linked_resource", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await createLink(this.#ops(graph), { list_id, task_id, ...fields });
+          const r = await createLink(await this.#ops(graph), { list_id, task_id, ...fields });
           return opResponse(r, ({ linked_resource }) => jsonResult({ ok: true, list_id, task_id, linked_resource }));
         }),
     );
@@ -1496,7 +1598,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("update_linked_resource", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await updateLink(this.#ops(graph), { list_id, task_id, ...fields });
+          const r = await updateLink(await this.#ops(graph), { list_id, task_id, ...fields });
           return opResponse(r, ({ linked_resource }) => jsonResult({ ok: true, list_id, task_id, linked_resource }));
         }),
     );
@@ -1519,7 +1621,7 @@ class ToDoTools implements TokenProvider {
         this.withGraph("delete_linked_resource", async (graph) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await deleteLink(this.#ops(graph), { list_id, task_id, resource_id });
+          const r = await deleteLink(await this.#ops(graph), { list_id, task_id, resource_id });
           return opResponse(r, () => jsonResult({ ok: true, list_id, task_id, resource_id }));
         }),
     );
@@ -1543,6 +1645,12 @@ class ToDoTools implements TokenProvider {
               task_id,
               hint: "Task not found in the index; pass `list` explicitly.",
             });
+          }
+          if (await this.#standaloneMode()) {
+            const index = this.#index();
+            if (!(await standaloneTaskIn(index, list_id, task_id))) return errResponse("task_not_found", { list_id, task_id });
+            const attachments = await standaloneAttachments(index, task_id);
+            return jsonResult({ ok: true, list_id, task_id, count: attachments.length, attachments });
           }
           try {
             const attachments = await listAttachments(graph, list_id, task_id);
@@ -1598,6 +1706,23 @@ class ToDoTools implements TokenProvider {
               hint: "Task not found in the index; pass `list` explicitly.",
             });
           }
+          if (await this.#standaloneAttachments()) {
+            if (!this.ctx.env.BLOBS) return errResponse("attachments_unavailable");
+            // Standalone mode: the blob store holds the only copy.
+            const index = this.#index();
+            const ref = await index.attachmentBlobRef(attachment_id);
+            if (!ref || ref.task_id !== task_id) return errResponse("attachment_not_found", { list_id, task_id, attachment_id });
+            const read = await readAttachment(this.ctx.env, index, { list_id, task_id, attachment_id }, null);
+            if (!read) return errResponse("attachment_bytes_missing", { list_id, task_id, attachment_id });
+            return attachmentResponse(list_id, task_id, {
+              "@odata.type": "#microsoft.graph.taskFileAttachment",
+              id: attachment_id,
+              name: ref.name ?? undefined,
+              contentType: ref.content_type ?? null,
+              size: read.bytes.byteLength,
+              contentBytes: base64FromBytes(read.bytes),
+            } as z.infer<typeof AttachmentSchema>);
+          }
           const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}/attachments/${encodeURIComponent(attachment_id)}`;
           try {
             // The blob store's copy when there is one (built into Graph's
@@ -1624,42 +1749,7 @@ class ToDoTools implements TokenProvider {
                 contentBytes: base64FromBytes(read!.bytes),
               } as z.infer<typeof AttachmentSchema>;
             }
-            // For an image, return a native MCP `image` content block so the
-            // client renders it inline — no base64-decode round-trip. The bytes
-            // are carried in the image block, so strip contentBytes from the JSON
-            // metadata block to avoid shipping the base64 through context twice.
-            const isImage =
-              attachment["@odata.type"] === "#microsoft.graph.taskFileAttachment" &&
-              typeof attachment.contentType === "string" &&
-              attachment.contentType.toLowerCase().startsWith("image/") &&
-              typeof attachment.contentBytes === "string" &&
-              attachment.contentBytes.length > 0;
-            if (isImage) {
-              const { contentBytes, ...metadata } = attachment as typeof attachment & {
-                contentBytes?: string;
-              };
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: JSON.stringify({ ok: true, list_id, task_id, attachment: metadata }),
-                  },
-                  {
-                    type: "image",
-                    data: contentBytes as string,
-                    mimeType: attachment.contentType as string,
-                  },
-                ],
-              };
-            }
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({ ok: true, list_id, task_id, attachment }),
-                },
-              ],
-            };
+            return attachmentResponse(list_id, task_id, attachment);
           } catch (e) {
             if (e instanceof GraphError) {
               const innerCode = getGraphInnerErrorCode(e.detail);
@@ -1735,6 +1825,9 @@ class ToDoTools implements TokenProvider {
             });
           }
 
+          const standalone = await this.#standaloneAttachments();
+          if (standalone && !this.ctx.env.BLOBS) return errResponse("attachments_unavailable");
+
           const scope: UploadCapabilityScope = { list_id, task_id };
           if (content_type) scope.content_type = content_type;
           if (filename) {
@@ -1755,7 +1848,10 @@ class ToDoTools implements TokenProvider {
           // this list (an explicit `list`, or a task too new to be mirrored) is
           // checked live, so the person isn't sent to a page whose upload fails
           // after they've picked files.
-          if (meta?.list_id !== list_id) {
+          if (meta?.list_id !== list_id && standalone) {
+            // Standalone mode: the index is the only record of the task.
+            return errResponse("task_not_found", { list_id, task_id });
+          } else if (meta?.list_id !== list_id) {
             // No $select: Graph answers `$select` on a To Do task with 400
             // RequestBroker--ParseUri (observed 2026-11-25), even for a real id.
             const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}`;
@@ -1852,10 +1948,27 @@ class ToDoTools implements TokenProvider {
             });
           }
 
+          // Standalone mode: the metadata is the index's, and the bytes are in the
+          // blob store.
+          const standaloneRef = (await this.#standaloneAttachments())
+            ? (this.ctx.env.BLOBS ? await this.#index().attachmentBlobRef(attachment_id) : "unavailable")
+            : undefined;
+          if (standaloneRef === "unavailable") return errResponse("attachments_unavailable");
+          if (standaloneRef !== undefined && (!standaloneRef || standaloneRef.task_id !== task_id)) {
+            return errResponse("attachment_not_found", { list_id, task_id, attachment_id });
+          }
           // Read metadata from the attachments COLLECTION (omits contentBytes), so
           // minting never pulls the whole file into Worker memory — the bytes are
           // fetched lazily at /download time.
-          const attachments = await listAttachments(graph, list_id, task_id);
+          const attachments = standaloneRef
+            ? [{
+                "@odata.type": "#microsoft.graph.taskFileAttachment",
+                id: attachment_id,
+                name: standaloneRef.name ?? undefined,
+                contentType: standaloneRef.content_type ?? null,
+                size: standaloneRef.size ?? undefined,
+              }]
+            : await listAttachments(graph, list_id, task_id);
           const att = attachments.find((a) => a.id === attachment_id);
           if (!att) {
             return errResponse("attachment_not_found", { list_id, task_id, attachment_id });
@@ -1922,6 +2035,15 @@ class ToDoTools implements TokenProvider {
               task_id,
               hint: "Task not found in the index; pass `list` explicitly.",
             });
+          }
+          if (await this.#standaloneAttachments()) {
+            if (!this.ctx.env.BLOBS) return errResponse("attachments_unavailable");
+            const index = this.#index();
+            const ref = await index.attachmentBlobRef(attachment_id);
+            if (!ref || ref.task_id !== task_id) return errResponse("attachment_not_found", { list_id, task_id, attachment_id });
+            const r = await removeStandaloneAttachment({ env: this.ctx.env, index }, attachment_id);
+            if (!r.ok) return errResponse(r.reason, { list_id, task_id, attachment_id });
+            return { content: [{ type: "text", text: JSON.stringify({ ok: true, list_id, task_id, attachment_id }) }] };
           }
           const url = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}/attachments/${encodeURIComponent(attachment_id)}`;
           try {
@@ -2032,6 +2154,7 @@ class ToDoTools implements TokenProvider {
       async ({ list, task_id, dry_run = false }): Promise<McpResponse> =>
         this.withGraph("extract_links", async (graph) => {
           const list_id = await this.resolveList(list);
+          const standalone = await this.#standaloneMode();
           // Expand linkedResources so we can dedup against existing URLs.
           const taskUrl = new URL(
             `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}`,
@@ -2040,7 +2163,15 @@ class ToDoTools implements TokenProvider {
 
           let task: TodoTask;
           try {
-            task = await graph.getJson(taskUrl.toString(), TodoTaskSchema);
+            if (standalone) {
+              // Standalone mode: the task and its links are the index's rows.
+              const index = this.#index();
+              const row = await standaloneTaskIn(index, list_id, task_id);
+              if (!row) return errResponse("task_not_found", { list_id, task_id });
+              task = { ...rowToTask(row), linkedResources: await standaloneLinks(index, task_id) };
+            } else {
+              task = await graph.getJson(taskUrl.toString(), TodoTaskSchema);
+            }
           } catch (e) {
             if (e instanceof GraphError) {
               const innerCode = getGraphInnerErrorCode(e.detail);
@@ -2092,16 +2223,33 @@ class ToDoTools implements TokenProvider {
               continue;
             }
             try {
-              await graph.postJson(
-                lrBaseUrl,
-                {
-                  applicationName: match.applicationName,
-                  displayName: match.displayName,
-                  externalId: match.externalId,
-                  webUrl: match.url,
-                },
-                LinkedResourceSchema,
-              );
+              if (standalone) {
+                // The standalone link op writes the index; it refuses only a task
+                // that went away since the read above.
+                const r = await createLink(await this.#ops(graph), {
+                  list_id,
+                  task_id,
+                  application_name: match.applicationName,
+                  display_name: match.displayName,
+                  external_id: match.externalId,
+                  web_url: match.url,
+                });
+                if (!r.ok) {
+                  failed.push({ match, error: r.reason });
+                  continue;
+                }
+              } else {
+                await graph.postJson(
+                  lrBaseUrl,
+                  {
+                    applicationName: match.applicationName,
+                    displayName: match.displayName,
+                    externalId: match.externalId,
+                    webUrl: match.url,
+                  },
+                  LinkedResourceSchema,
+                );
+              }
               created.push(match);
               hasLink = true;
             } catch (e) {
@@ -2768,6 +2916,9 @@ class ToDoTools implements TokenProvider {
             };
           }
 
+          // Standalone mode: the index is the only record, so a miss is final.
+          if (await this.#standaloneMode()) return errResponse("task_not_found", { task_id });
+
           // Cold-index fallback: probe each roster list for the task id. Graph
           // has no "get task by id without a list", so this is N bounded GETs;
           // 404 is expected on all but the owning list. Stop once one hits.
@@ -2934,6 +3085,17 @@ class ToDoTools implements TokenProvider {
       async (): Promise<McpResponse> =>
         instrument("sync_status", async () => {
           const status = await this.#index().syncStatus();
+          if (await this.#standaloneMode()) {
+            // No delta cycles, resources or notifications to report: the index
+            // is the source, so only what it holds is worth counting.
+            const { totals, attachments } = status;
+            return jsonResult({
+              ok: true,
+              source: "standalone",
+              totals: { tasks: totals.tasks, lists: totals.lists },
+              attachments: { files: attachments.files, bytes: attachments.bytes },
+            });
+          }
           return {
             content: [{ type: "text", text: JSON.stringify({ ok: true, ...status }) }],
           };
@@ -2955,6 +3117,7 @@ class ToDoTools implements TokenProvider {
       },
       async ({ list }): Promise<McpResponse> =>
         instrument("resync", async () => {
+          if (await this.#standaloneMode()) return this.#unavailableInStandaloneMode();
           const list_id = list !== undefined ? await this.resolveList(list) : undefined;
           await this.#index().resync(list_id);
           return {
@@ -2972,7 +3135,7 @@ class ToDoTools implements TokenProvider {
       "subscription_status",
       {
         description:
-          "Read-only introspection for the Graph change-notification (webhook) layer. Returns the effective env-derived config (subscriptions on/off, webhook URL, lifetime, renew margin, max ops/cycle, delta interval, My Day scan cadence) and a three-way coverage diff: `dark` (roster lists with no live Graph subscription), `dead` (local records whose Graph subscription is gone — the silent-drift case the reconciler now self-heals), and `orphan` (subscriptions on this Worker's webhook URL that are unwanted or untracked, leaking tenant quota). `summary` has counts; `graph_subs_ours` is -1 when Graph was unreachable, in which case `graph_error` is set and `dark` falls back to roster-without-local-record. Also reports `lifecycle` (how many of our live subs carry a lifecycleNotificationUrl). Pass `include_raw: true` to also dump the raw Graph subscription objects under `graph_raw` (applicationId/creatorId/changeType/expiration per sub; clientState omitted) for deeper diagnostics — omitted by default. Never writes. Config is read from runtime env bindings (what the deployment's rendered config produced), not the file itself.",
+          "Read-only introspection for the Graph change-notification (webhook) layer. Returns the effective env-derived config (subscriptions on/off, webhook URL, lifetime, renew margin, max ops/cycle, delta interval, My Day scan cadence) and a three-way coverage diff: `dark` (roster lists with no live Graph subscription), `dead` (standalone records whose Graph subscription is gone — the silent-drift case the reconciler now self-heals), and `orphan` (subscriptions on this Worker's webhook URL that are unwanted or untracked, leaking tenant quota). `summary` has counts; `graph_subs_ours` is -1 when Graph was unreachable, in which case `graph_error` is set and `dark` falls back to roster-without-standalone-record. Also reports `lifecycle` (how many of our live subs carry a lifecycleNotificationUrl). Pass `include_raw: true` to also dump the raw Graph subscription objects under `graph_raw` (applicationId/creatorId/changeType/expiration per sub; clientState omitted) for deeper diagnostics — omitted by default. Never writes. Config is read from runtime env bindings (what the deployment's rendered config produced), not the file itself.",
         inputSchema: {
           include_raw: z
             .boolean()
@@ -2984,6 +3147,7 @@ class ToDoTools implements TokenProvider {
       },
       async ({ include_raw }): Promise<McpResponse> =>
         instrument("subscription_status", async () => {
+          if (await this.#standaloneMode()) return this.#unavailableInStandaloneMode();
           const status = await this.#index().subscriptionStatus({ includeRaw: include_raw === true });
           return {
             content: [{ type: "text", text: JSON.stringify(status) }],
@@ -3008,6 +3172,7 @@ class ToDoTools implements TokenProvider {
       },
       async ({ list }): Promise<McpResponse> =>
         instrument("recreate_subscriptions", async () => {
+          if (await this.#standaloneMode()) return this.#unavailableInStandaloneMode();
           const list_id = list !== undefined ? await this.resolveList(list) : undefined;
           const r = await this.#index().recreateSubscriptions(list_id);
           return {
@@ -3050,7 +3215,7 @@ class ToDoTools implements TokenProvider {
         this.withSubstrate("add_to_my_day", async (sub) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await addToMyDay(this.#ops(new GraphClient(this), sub), { list_id, task_id, date });
+          const r = await addToMyDay(await this.#ops(new GraphClient(this), sub), { list_id, task_id, date });
           return opResponse(r, ({ day, task }) => {
             const committed_day = committedDatePart(task.CommittedDay);
             return jsonResult({
@@ -3088,7 +3253,7 @@ class ToDoTools implements TokenProvider {
         this.withSubstrate("remove_from_my_day", async (sub) => {
           const list_id = await this.resolveListForTask(list, task_id);
           if (!list_id) return listRequired(task_id);
-          const r = await removeFromMyDay(this.#ops(new GraphClient(this), sub), { list_id, task_id });
+          const r = await removeFromMyDay(await this.#ops(new GraphClient(this), sub), { list_id, task_id });
           return opResponse(r, ({ task }) => {
             const committed_day = committedDatePart(task.CommittedDay);
             return jsonResult({
@@ -3141,21 +3306,8 @@ class ToDoTools implements TokenProvider {
             title: r.title,
             committed_day: r.committed_day,
             committed_day_raw: r.committed_day ? `${r.committed_day}T00:00:00Z` : null,
-            committed_order: r.committed_order,
-            order_datetime: r.order_datetime,
             postponed_day: r.postponed_day,
-            status: r.status,
-            importance: r.importance,
-            due_date: epochToIso(r.due_at)?.slice(0, 10) ?? null,
-            start_date: epochToIso(r.start_at)?.slice(0, 10) ?? null,
-            completed_date: epochToIso(r.completed_at) ?? null,
-            is_reminder_on: r.is_reminder_on == null ? null : !!r.is_reminder_on,
-            reminder_date: epochToIso(r.reminder_at) ?? null,
-            has_attachments: r.has_attachments == null ? null : !!r.has_attachments,
-            categories: r.categories_json ? (JSON.parse(r.categories_json) as string[]) : [],
-            body_preview: r.body_plain ? r.body_plain.slice(0, 200) : null,
-            created_date: epochToIso(r.created_at) ?? null,
-            last_modified_date: epochToIso(r.modified_at) ?? null,
+            ...rowTaskDetails(r),
           }));
 
           // "stale" = the scan hasn't completed within ~3× the configured
@@ -3183,7 +3335,7 @@ class ToDoTools implements TokenProvider {
                   cache_status: scan.status,
                   stale,
                   ...notMirroredFields(
-                    lists
+                    (await this.#standaloneMode() ? [] : lists)
                       .filter((l) => l.sync === "excluded")
                       .map((l) => ({ list_id: l.list_id, display_name: l.display_name })),
                     MY_DAY_NOT_MIRRORED_NOTE,
@@ -3224,6 +3376,17 @@ class ToDoTools implements TokenProvider {
           const list_id = await this.resolveList(list);
           const limit = top ?? 100;
           const want = status ?? "incomplete";
+
+          if (await this.#standaloneMode()) {
+            // Standalone mode: the order is the index's order_datetime.
+            const rows = (await this.#allTasksIn(list_id)).filter((r) => {
+              const completed = r.status === "completed";
+              return want === "completed" ? completed : want === "incomplete" ? !completed : true;
+            });
+            rows.sort((a, b) => compareOrderDateTimeDesc(a.order_datetime, b.order_datetime));
+            const tasks = rows.slice(0, limit).map((r) => ({ list_id, task_id: r.task_id, title: r.title, ...rowTaskDetails(r) }));
+            return jsonResult({ ok: true, list_id, status: want, count: tasks.length, truncated: rows.length > limit, tasks });
+          }
 
           const folderTasks = await sub.listFolderTasks(list_id);
           // Substrate returns ALL tasks (incl. completed); filter client-side on
@@ -3310,7 +3473,7 @@ class ToDoTools implements TokenProvider {
             { reference: "reference_task_id", order: "order_datetime" },
           );
           if (!pos.ok) return errFrom(pos);
-          const r = await reorderTask(this.#ops(new GraphClient(this), sub), { list_id, task_id, position: pos.value });
+          const r = await reorderTask(await this.#ops(new GraphClient(this), sub), { list_id, task_id, position: pos.value });
           return opResponse(r, ({ task, order_datetime: newOrder }) =>
             jsonResult({
               ok: true,
@@ -3369,7 +3532,7 @@ class ToDoTools implements TokenProvider {
             { reference: "reference_item_id", order: "order_datetime" },
           );
           if (!pos.ok) return errFrom(pos);
-          const r = await reorderStep(this.#ops(new GraphClient(this), sub), { list_id, task_id, item_id, position: pos.value });
+          const r = await reorderStep(await this.#ops(new GraphClient(this), sub), { list_id, task_id, item_id, position: pos.value });
           return opResponse(r, ({ order_datetime: newOrder, ordered_items }) =>
             jsonResult({ ok: true, list_id, task_id, item_id, position, order_datetime: newOrder, ordered_items }),
           );
@@ -3424,7 +3587,7 @@ class ToDoTools implements TokenProvider {
             { reference: "reference_task_id", order: "committed_order" },
           );
           if (!pos.ok) return errFrom(pos);
-          const r = await reorderMyDayTask(this.#ops(new GraphClient(this), sub), { list_id, task_id, date, position: pos.value });
+          const r = await reorderMyDayTask(await this.#ops(new GraphClient(this), sub), { list_id, task_id, date, position: pos.value });
           return opResponse(r, ({ day, task, committed_order: newOrder }) =>
             reorderMyDayResponse({ list_id, task_id, date: day, position, task, newOrder }),
           );
@@ -3435,8 +3598,10 @@ class ToDoTools implements TokenProvider {
   // The excluded lists among `listIds`, by the setting stored in the index
   // (what is actually mirrored). Empty when no filter was given: an unfiltered
   // read never promised those lists.
+  // A standalone index keeps an excluded list's tasks (it is their only copy) and
+  // the tools read them, so nothing is reported missing there.
   async #notMirrored(listIds: string[] | undefined): Promise<NotMirrored> {
-    if (!listIds || listIds.length === 0) return [];
+    if (!listIds || listIds.length === 0 || (await this.#standaloneMode())) return [];
     let roster: ListRow[] = [];
     try {
       roster = await this.#index().listLists();
@@ -3502,11 +3667,25 @@ class ToDoTools implements TokenProvider {
         });
     const found = await lookup(taskId);
     if (found?.list_id || looksImmutable(taskId)) return found?.list_id ?? null;
+    // Standalone mode keys rows by sid; there is no Graph ID to translate.
+    if (await this.#standaloneMode()) return null;
     // A default REST ID from an older conversation: the mirror is keyed on
     // immutable IDs, so translate once and retry.
     const map = await new GraphClient(this).translateToImmutable([taskId]).catch(() => new Map<string, string>());
     const translated = map.get(taskId);
     return translated ? ((await lookup(translated))?.list_id ?? null) : null;
+  }
+
+  // Every task row in one list, page by page.
+  async #allTasksIn(list_id: string): Promise<TaskRow[]> {
+    const out: TaskRow[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.#index().query({ lists: [list_id], limit: 200, cursor });
+      out.push(...page.rows);
+      cursor = page.next_cursor;
+    } while (cursor);
+    return out;
   }
 
   // Roster source for list_lists/get_list. Reads the DO `lists` table (the
@@ -3522,6 +3701,8 @@ class ToDoTools implements TokenProvider {
       log.warn("index_roster_read_failed", { error: String(e) });
     }
     if (rows.length > 0) return { lists: rows.map(rowToList), source: "index" };
+    // A standalone index is never cold: its roster is all there is.
+    if (await this.#standaloneMode()) return { lists: [], source: "index" };
 
     // Cold index: serve live and warm the index for next time.
     const result = await graph.getAllPages(LISTS_URL, TodoTaskListSchema);
@@ -3547,7 +3728,7 @@ class ToDoTools implements TokenProvider {
       try {
         return await fn(new GraphClient(this));
       } catch (e) {
-        if (isReauthRequired(e)) return reauthResponse();
+        if (isReauthRequired(e)) return reauthResponse(e);
         if (e instanceof WriteBusyError) return writeBusyResponse();
         if (e instanceof GraphError) {
           return errResponse(`graph_${e.status}`, { detail: e.detail ?? "" });
@@ -3569,7 +3750,10 @@ class ToDoTools implements TokenProvider {
     fn: (sub: SubstrateClient) => Promise<McpResponse>,
   ): Promise<McpResponse> {
     return instrument(tool, async () => {
-      if (!myDayEnabled(this.ctx.env)) {
+      // My Day is a column in the index in standalone mode: no flag, no Exchange
+      // consent. The standalone ops never touch the client passed here.
+      const standalone = await this.#standaloneMode();
+      if (!standalone && !myDayEnabled(this.ctx.env)) {
         return errResponse("my_day_disabled", {
           hint: "Set ENABLE_MY_DAY=true on the Worker and re-run /authorize to consent the Exchange Online Tasks scope.",
         });
@@ -3578,7 +3762,7 @@ class ToDoTools implements TokenProvider {
       try {
         return await fn(sub);
       } catch (e) {
-        if (isReauthRequired(e)) return reauthResponse();
+        if (isReauthRequired(e)) return reauthResponse(e);
         if (e instanceof WriteBusyError) return writeBusyResponse();
         // The DO throws a plain Error("my_day_unavailable") across RPC when the
         // EXO scope isn't consented (AADSTS65001). RPC flattens it to a message.
@@ -3652,13 +3836,15 @@ class ToDoTools implements TokenProvider {
   // The ops context for one write tool call: its own WriteLease (one writer),
   // the call's GraphClient, and the Substrate client withSubstrate built (or
   // one built on demand — move_task's re-parent).
-  #ops(graph: GraphClient, sub?: SubstrateClient): OpsContext {
+  async #ops(graph: GraphClient, sub?: SubstrateClient): Promise<OpsContext> {
+    const index = this.#index();
     return opsContext({
       env: this.ctx.env,
       graph,
-      index: this.#index(),
+      index,
       substrate: sub ? async () => sub : () => this.#buildSubstrateClient(),
       accessToken: () => this.getAccessToken(),
+      source: await this.#syncSource(),
     });
   }
 
@@ -3671,6 +3857,45 @@ class ToDoTools implements TokenProvider {
       log.warn("lists_config_index_read_failed", { error: String(e) });
       return loadListsConfig(this.ctx.env);
     }
+  }
+
+  // Standalone mode keeps attachments in the blob store alone; the four attachment
+  // tools that would reach Graph answer from the index and the store instead.
+  async #standaloneAttachments(): Promise<boolean> {
+    return this.#standaloneMode();
+  }
+
+  // The stored source, not SYNC_SOURCE: a mismatched variable never flips it.
+  // It is decided once per index and never changes while the server runs, so
+  // one read serves this instance (on Cloudflare each read is a DO round trip,
+  // and a session lives up to a day). Only a resolved read is kept: a failed
+  // one is retried on the next call rather than failing every later call.
+  // One exception: an index with nothing stored (an invalid SYNC_SOURCE) reads
+  // as "graph" unstored, and a later deploy may store "standalone"; a deploy
+  // restarts the session, and until then it fails closed (no tokens).
+  #storedSource: Promise<SyncSource> | null = null;
+
+  #syncSource(): Promise<SyncSource> {
+    if (!this.#storedSource) {
+      const read = this.#index()
+        .syncSource()
+        .then((s) => s.stored);
+      this.#storedSource = read;
+      read.catch(() => {
+        if (this.#storedSource === read) this.#storedSource = null;
+      });
+    }
+    return this.#storedSource;
+  }
+
+  async #standaloneMode(): Promise<boolean> {
+    return (await this.#syncSource()) === "standalone";
+  }
+
+  #unavailableInStandaloneMode(): McpResponse {
+    return errResponse("unavailable_in_standalone_mode", {
+      hint: "This server keeps its own task data, so there is no Microsoft sync to manage.",
+    });
   }
 
   // Singleton TodoIndex DO stub — the cross-list index + sole token refresher.
@@ -3705,7 +3930,10 @@ class ToDoTools implements TokenProvider {
   // refresh to the DO (sole refresher, global single-flight). A fresh token is
   // returned directly — no RPC on the hot path.
 
+  // In standalone mode both refuse before reading anything: the server holds no
+  // Microsoft session, and a token left in KV from before must not be used.
   async getAccessToken(): Promise<string> {
+    if (await this.#standaloneMode()) throw new ReauthRequiredError(UNAVAILABLE_IN_STANDALONE_MODE);
     const stored = await loadTokens(this.ctx.env);
     if (!stored) throw new Error("not_authenticated");
     if (stored.expires_at > Date.now() + REFRESH_SKEW_MS) return stored.access_token;
@@ -3713,6 +3941,7 @@ class ToDoTools implements TokenProvider {
   }
 
   async forceRefresh(): Promise<string> {
+    if (await this.#standaloneMode()) throw new ReauthRequiredError(UNAVAILABLE_IN_STANDALONE_MODE);
     return this.#index().refreshToken();
   }
 

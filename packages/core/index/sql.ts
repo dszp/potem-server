@@ -296,6 +296,34 @@ export function taskToRow(t: TodoTask, listId: string): TaskRow {
   };
 }
 
+// tasks row → Graph-shaped task, the inverse of taskToRow: what a standalone op
+// returns where the Graph op returns Graph's response, so the MCP formatting
+// is the same in both modes. Dates come back as Graph writes them (UTC,
+// seven fractional digits); a column that is null is left out, as Graph
+// leaves out an unset field.
+const toDtz = (ms: number | null) => (ms == null ? undefined : { dateTime: new Date(ms).toISOString().replace("Z", "0000"), timeZone: "UTC" });
+export function rowToTask(r: TaskRow): TodoTask {
+  const t: TodoTask = {
+    id: r.task_id,
+    title: r.title,
+    status: r.status,
+    categories: r.categories_json ? (JSON.parse(r.categories_json) as string[]) : [],
+    createdDateTime: epochToIso(r.created_at),
+    lastModifiedDateTime: epochToIso(r.modified_at),
+    importance: r.importance ?? undefined,
+    isReminderOn: r.is_reminder_on == null ? undefined : !!r.is_reminder_on,
+    hasAttachments: r.has_attachments == null ? undefined : !!r.has_attachments,
+    body: r.body_content == null ? undefined : { content: r.body_content, contentType: r.body_type ?? "text" },
+    dueDateTime: toDtz(r.due_at),
+    startDateTime: toDtz(r.start_at),
+    reminderDateTime: toDtz(r.reminder_at),
+    completedDateTime: toDtz(r.completed_at),
+    recurrence: r.recurrence_json ? JSON.parse(r.recurrence_json) : undefined,
+  };
+  for (const k of Object.keys(t) as Array<keyof TodoTask>) if (t[k] === undefined) delete t[k];
+  return t;
+}
+
 // Graph checklistItem → checklist_items row. isChecked defaults to false (the
 // NOT NULL is_checked column); createdDateTime/checkedDateTime flatten to epoch.
 export function checklistItemToRow(

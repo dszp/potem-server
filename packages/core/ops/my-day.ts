@@ -1,9 +1,10 @@
-import type { SubstrateTask } from "../graph/substrate-client";
+import type { SubstrateClient, SubstrateTask } from "../graph/substrate-client";
 import { bestEffort, type OpsContext } from "./context";
-import { collectMyDayNeighborOrders, findMyDayRowById } from "./my-day-order";
-import { computeOrder, type ReorderPosition } from "./position";
+import { findMyDayRowById, isIncompleteRow, myDaySlot, planMyDayMove, secondsToCommittedOrder } from "./my-day-order";
+import type { ReorderPosition } from "./position";
 import { orderToMs } from "./reorder";
 import { err, ok, type ToolResult } from "./result";
+import * as standalone from "./standalone/my-day";
 
 // myday.add / myday.remove / myday.reorder (docs/SYNC-API.md section 5.2). My
 // Day is invisible to Graph: membership is the Substrate task's CommittedDay
@@ -22,7 +23,7 @@ export function todayInTimeZone(timeZone: string): string {
 }
 
 // `date` defaulted to today and validated.
-function myDayDate(ctx: OpsContext, date: string | undefined): ToolResult<string> {
+export function myDayDate(ctx: OpsContext, date: string | undefined): ToolResult<string> {
   const day = date ?? todayInTimeZone(ctx.env.TIMEZONE);
   if (!MY_DAY_DATE_RE.test(day)) return err("invalid_date", { date: day, hint: "Use YYYY-MM-DD." });
   return ok(day);
@@ -43,6 +44,7 @@ export function addToMyDay(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; date?: string },
 ): Promise<ToolResult<MyDayResult>> {
+  if (ctx.source === "standalone") return standalone.addToMyDay(ctx, input);
   const { list_id, task_id } = input;
   return ctx.writes.run(async () => {
     const day = myDayDate(ctx, input.date);
@@ -77,6 +79,7 @@ export function removeFromMyDay(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; postponed_day?: string },
 ): Promise<ToolResult<{ list_id: string; task_id: string; task: SubstrateTask }>> {
+  if (ctx.source === "standalone") return standalone.removeFromMyDay(ctx, input);
   const { list_id, task_id, postponed_day } = input;
   return ctx.writes.run(async () => {
     const sub = await ctx.substrate();
@@ -97,7 +100,7 @@ export function removeFromMyDay(
 }
 
 // Moves the task within My Day for `date`. My Day spans lists, so neighbors are
-// read from the cache and the only Substrate call is the write. For today they
+// read from the cache and the only Substrate calls are writes. For today they
 // are the day's incomplete My Day tasks plus the open tasks due today, which To
 // Do shows in My Day when "Show tasks due today in My Day" is on and orders by
 // CommittedOrder without committing them (queryMyDayReorderSet). Counting them
@@ -105,46 +108,56 @@ export function removeFromMyDay(
 // both views. The task, and any reference, must be in that set — except for
 // `set`, which writes the raw value with no membership check. Only
 // CommittedOrder is written, so an uncommitted task stays uncommitted.
+//
+// Positions are resolved against the cache's display order, not by value, so
+// "after X" lands directly below X even when X is tied with its neighbors. To
+// Do keeps CommittedOrder to whole seconds; when no second is free at the
+// slot, neighbors on one side are re-written first (planMyDayMove).
 export function reorderMyDayTask(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; date?: string; position: ReorderPosition },
-): Promise<ToolResult<MyDayResult & { committed_order: string }>> {
+): Promise<ToolResult<MyDayResult & { committed_order: string; respaced: number }>> {
+  if (ctx.source === "standalone") return standalone.reorderMyDayTask(ctx, input);
   const { list_id, task_id, position } = input;
   return ctx.writes.run(async () => {
     const day = myDayDate(ctx, input.date);
     if (!day.ok) return day;
-    let newOrder: string;
     if (position.kind === "set") {
       if (orderToMs(position.order) === null) return err("invalid_order", { order: position.order, hint: "Use an ISO 8601 timestamp." });
-      newOrder = position.order;
-    } else {
-      const today = todayInTimeZone(ctx.env.TIMEZONE);
-      const { rows } = await ctx.index.queryMyDayReorderSet(day.value, ctx.env.TIMEZONE, day.value === today);
-      if (!findMyDayRowById(rows, task_id)) {
-        return err("task_not_on_my_day", {
-          task_id,
-          date: day.value,
-          hint: "Add the task to My Day for this date first (add_to_my_day), pass the correct `date`, or wait for the My Day cache to warm. An open task due today counts as on today's My Day.",
-        });
-      }
-      const computed = await computeOrder(position, {
-        neighbors: () => collectMyDayNeighborOrders(rows, task_id),
-        reference: async (id) => {
-          const ref = findMyDayRowById(rows, id);
-          return ref ? ok(ref.committed_order) : err("reference_not_on_my_day", { reference_task_id: id, date: day.value });
-        },
-        noOrder: (id) =>
-          err("reference_has_no_committed_order", {
-            reference_task_id: id,
-            hint: "The reference task has no My Day order; move it first (e.g. position 'top').",
-          }),
+      const sub = await ctx.substrate();
+      const task = await writeCommittedOrder(ctx, sub, list_id, task_id, position.order);
+      return ok({ list_id, task_id, day: day.value, task, committed_order: position.order, respaced: 0 });
+    }
+    const today = todayInTimeZone(ctx.env.TIMEZONE);
+    const { rows } = await ctx.index.queryMyDayReorderSet(day.value, ctx.env.TIMEZONE, day.value === today);
+    if (!findMyDayRowById(rows, task_id)) {
+      return err("task_not_on_my_day", {
+        task_id,
+        date: day.value,
+        hint: "Add the task to My Day for this date first (add_to_my_day), pass the correct `date`, or wait for the My Day cache to warm. An open task due today counts as on today's My Day.",
       });
-      if (!computed.ok) return computed;
-      newOrder = computed.value;
+    }
+    const neighbors = rows.filter((r) => r.task_id !== task_id && isIncompleteRow(r) && orderToMs(r.committed_order) !== null);
+    const slot = await myDaySlot(position, rows, neighbors, day.value);
+    if (!slot.ok) return slot;
+    const plan = planMyDayMove(neighbors, slot.value, Date.now());
+    if (!plan.ok) {
+      return err(plan.reason, { hint: "Too many My Day tasks share nearly the same order to make room; move one to 'top' or 'bottom' first." });
     }
     const sub = await ctx.substrate();
-    const task = await sub.patchTask(list_id, task_id, { CommittedOrder: newOrder });
-    await bestEffort("index_update_my_day_failed", { task_id }, () => ctx.index.updateMyDayFields(task_id, { committed_order: newOrder }));
-    return ok({ list_id, task_id, day: day.value, task, committed_order: newOrder });
+    for (const n of plan.respace) await writeCommittedOrder(ctx, sub, n.list_id, n.task_id, secondsToCommittedOrder(n.seconds));
+    const newOrder = secondsToCommittedOrder(plan.seconds);
+    const task = await writeCommittedOrder(ctx, sub, list_id, task_id, newOrder);
+    return ok({ list_id, task_id, day: day.value, task, committed_order: newOrder, respaced: plan.respace.length });
   });
+}
+
+// PATCHes CommittedOrder alone and mirrors the echo (falling back to the sent
+// value) into the cache.
+async function writeCommittedOrder(ctx: OpsContext, sub: SubstrateClient, list_id: string, task_id: string, order: string): Promise<SubstrateTask> {
+  const task = await sub.patchTask(list_id, task_id, { CommittedOrder: order });
+  await bestEffort("index_update_my_day_failed", { task_id }, () =>
+    ctx.index.updateMyDayFields(task_id, { committed_order: task.CommittedOrder ?? order }),
+  );
+  return task;
 }
