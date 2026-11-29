@@ -33,7 +33,7 @@ export function UpdatePrompt({ update }: { update: UpdateWatch }) {
 
 /**
  * The corner of the page that reports on edits: "Saving…" while the outbox
- * holds unsent ones, that edits are saved while offline (with how many wait),
+ * holds unsent ones, that edits will be sent once back online (with how many wait),
  * and a notice for each edit the server refused or partly skipped. Online
  * comes from the page's one connectivity source. Screen readers hear the
  * notices (role="status"), not the status line.
@@ -44,6 +44,7 @@ export function EditStatus({
   connectivity,
   message = null,
   update,
+  stored,
 }: {
   outbox: Pick<Outbox, "unsent" | "subscribe">;
   notices: Notices;
@@ -52,6 +53,8 @@ export function EditStatus({
   message?: string | null;
   /** A new version of the app, when the host can have one. */
   update?: UpdateWatch;
+  /** The page keeps edits in storage (not memory only), so the offline line may say they are saved. */
+  stored: boolean;
 }) {
   const unsent = useSyncExternalStore(outbox.subscribe, () => outbox.unsent().length);
   const state = useSyncExternalStore(connectivity.subscribe, connectivity.state);
@@ -74,14 +77,14 @@ export function EditStatus({
         ))}
       </div>
       {/* Outside the live region: a screen reader shouldn't announce every save. */}
-      <StatusLine state={state} unsent={unsent} />
+      <StatusLine state={state} unsent={unsent} stored={stored} />
     </div>
   );
 }
 
 /** The status line: nothing, "Saving…", or the offline or server sentence with the count of edits waiting beside it. */
-export function StatusLine({ state, unsent }: { state: ConnectivityState; unsent: number }) {
-  const text = editStatusText(unsent > 0, state);
+export function StatusLine({ state, unsent, stored }: { state: ConnectivityState; unsent: number; stored: boolean }) {
+  const text = editStatusText(unsent > 0, state, stored);
   if (text === null) return null;
   const waiting = state === "online" ? null : waitingText(unsent);
   return (

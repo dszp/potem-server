@@ -28,7 +28,7 @@
 // /auth/login, which loads a fresh page.
 
 import type { MirrorStore } from "../sync/store.ts";
-import { type SignOutReason, noAnswer } from "./host.ts";
+import { NetworkError, type SignOutReason, noAnswer } from "./host.ts";
 import type { Deadlines } from "./offline.ts";
 
 /** GET /bff/session. Times are epoch seconds on the BFF's clock; `now` is that clock when it answered. */
@@ -91,8 +91,15 @@ export interface SessionClient {
    * a network error) throws: the session may still be fine.
    */
   refreshOnce(opts?: { force?: boolean }): Promise<boolean>;
-  /** POST /auth/logout, then the signed-out flow with reason "signed_out". Throws, still signed in, when the server refuses. */
+  /**
+   * POST /auth/logout, then the signed-out flow with reason "signed_out". A
+   * POST that gets no answer still runs it, so this device keeps nothing, and
+   * sets signedOutLocally. Throws, still signed in, when the server answers
+   * with a refusal.
+   */
   logout(): Promise<void>;
+  /** true when the sign-out got no answer: this device's data is gone, the server's session may not be. */
+  readonly signedOutLocally: boolean;
   /**
    * Runs the signed-out flow with `reason`; later calls do nothing, so the
    * first reason wins. The other tabs are told unless `broadcast` is false,
@@ -149,6 +156,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
   let lastActivity = Date.now();
   let lastBroadcast = 0;
   let lastContact = 0;
+  let signedOutLocally = false;
 
   const underLock = <T,>(cb: () => Promise<T>): Promise<T> => (locks ? locks.request(LOCK, cb) : cb());
 
@@ -277,13 +285,27 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     async logout() {
       loggingOut = true;
       try {
-        const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER });
+        const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER }).catch((e: unknown) => {
+          throw noAnswer(e);
+        });
         if (!res.ok) throw new Error(`sign-out failed: ${res.status}`);
       } catch (e) {
+        // No answer (offline): the person asked to sign out, so this device
+        // keeps nothing; the server's session ends at its own deadline, or at
+        // the next sign-out that reaches it.
+        if (e instanceof NetworkError) {
+          signedOutLocally = signOutReason === null;
+          endSession(true, "signed_out");
+          return;
+        }
         loggingOut = false;
         throw e;
       }
       endSession(true, "signed_out");
+    },
+
+    get signedOutLocally() {
+      return signedOutLocally;
     },
 
     markSignedOut: (reason = "expired", opts) => endSession(opts?.broadcast !== false && !seeded, reason),

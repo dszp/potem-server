@@ -11,7 +11,7 @@ import {
 import type { MirrorStore } from "../sync/store.ts";
 import { type Loader, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
-import { type TaskView, droppedUploadsText, lapsedEditsText, unsavedEditsText } from "./model.ts";
+import { type TaskView, signedOutLines } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { type Editing, flushWithin } from "./editing.ts";
 import { useToday } from "./use-today.ts";
@@ -40,6 +40,8 @@ export interface AppDeps {
   droppedText: string | null;
   /** A new version of the app waiting to take over; the host's (the page's service worker). */
   updates: UpdateWatch;
+  /** Edits are kept in storage, so they outlive a reload; false on memory storage. */
+  storageKeepsEdits: boolean;
 }
 
 export const AppContext = createContext<AppDeps | null>(null);
@@ -174,22 +176,54 @@ function LoadFailed({ onRetry, onSignOut }: { onRetry: () => void; onSignOut: ()
   );
 }
 
-function SignedOut() {
+export function SignedOut() {
   const { host, editing } = useApp();
+  const { session } = host;
   const returnTo = window.location.pathname + window.location.search;
-  // An explicit sign-out drops edits the server hadn't received; an expired
-  // session keeps them for the next sign-in (editing.ts).
-  const lines =
-    host.session.signOutReason === "expired"
-      ? [lapsedEditsText(editing.lapsedEdits()), droppedUploadsText(editing.droppedUploads())]
-      : [unsavedEditsText(editing.discarded())];
+  // After an expiry the edits wait in storage for the next sign-in
+  // (editing.ts); Sign out here deletes them instead.
+  const [discard, setDiscard] = useState<"no" | "running" | "done" | "failed">("no");
+  const expired = session.signOutReason === "expired";
+  const lines = signedOutLines({
+    reason: session.signOutReason,
+    lapsedEdits: editing.lapsedEdits(),
+    droppedUploads: editing.droppedUploads(),
+    discarded: editing.discarded(),
+    signedOutLocally: session.signedOutLocally,
+    discardedSaved: discard === "done",
+  });
   return (
     <main className="status-page">
       <h1>Potem</h1>
-      {lines.map((line) => line && <p key={line}>{line}</p>)}
-      <button type="button" className="text-button link" onClick={() => host.session.signIn(returnTo)}>
+      {lines.map((line) => (
+        <p key={line}>{line}</p>
+      ))}
+      <button type="button" className="text-button link" onClick={() => session.signIn(returnTo)}>
         Sign in
       </button>
+      {expired && discard !== "done" && (
+        <>
+          {" "}
+          <button
+            type="button"
+            className="text-button link"
+            disabled={discard === "running"}
+            onClick={() => {
+              setDiscard("running");
+              session.discardSaved().then(
+                () => setDiscard("done"),
+                (e: unknown) => {
+                  console.error("sign-out failed", e);
+                  setDiscard("failed");
+                },
+              );
+            }}
+          >
+            {discard === "running" ? "Signing out…" : "Sign out"}
+          </button>
+        </>
+      )}
+      {discard === "failed" && <p className="small">Sign-out didn't finish. Try again.</p>}
     </main>
   );
 }
@@ -206,7 +240,7 @@ function useRoute(): Route {
  * list, with a back control on each.
  */
 function Ready() {
-  const { host, store, loader, editing, appearance, droppedText, connectivity, updates } = useApp();
+  const { host, store, loader, editing, appearance, droppedText, connectivity, updates, storageKeepsEdits } = useApp();
   const online = networkUp(useSyncExternalStore(connectivity.subscribe, connectivity.state));
   const { session, transport } = host;
   const route = useRoute();
@@ -363,7 +397,7 @@ function Ready() {
           onClose={() => setPreview(null)}
         />
       )}
-      <EditStatus outbox={editing.outbox} notices={editing.notices} connectivity={connectivity} message={droppedText} update={updates} />
+      <EditStatus outbox={editing.outbox} notices={editing.notices} connectivity={connectivity} message={droppedText} update={updates} stored={storageKeepsEdits} />
     </div>
   );
 }

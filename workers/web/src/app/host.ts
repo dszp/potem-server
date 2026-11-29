@@ -103,8 +103,21 @@ export interface Session {
   expire(): void;
   /** Starts sign-in, returning to `returnTo` (a path and query) afterwards. */
   signIn(returnTo: string): void;
-  /** Ends the session with reason "signed_out"; throws, still signed in, when the server refuses. */
+  /**
+   * Ends the session with reason "signed_out" and deletes what this device
+   * saved. With no answer from the server it still does both, and sets
+   * signedOutLocally; it throws, still signed in, only when the server answers
+   * with a refusal.
+   */
   signOut(): Promise<void>;
+  /** true when the sign-out got no answer: nothing is left on this device, but the server's session may still be live. */
+  readonly signedOutLocally: boolean;
+  /**
+   * After the session expired: deletes what this device saved for it, the
+   * unsent edits included, and asks the server to end it (best-effort: no
+   * answer, or a refusal, still deletes). Rejects while signed in.
+   */
+  discardSaved(): Promise<void>;
 }
 
 /** Small per-install settings (theme, client_id). Not secrets. */

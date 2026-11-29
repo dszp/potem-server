@@ -8,7 +8,8 @@ import { openAttachment, saveWithAnchor } from "./download.ts";
 import type { Host, OpenedStorage, Prefs } from "./host.ts";
 import { serverIdOf } from "./loader.ts";
 import { DEADLINES_META, type Deadlines, parseDeadlines } from "./offline.ts";
-import { openWebStorage } from "./open-storage.ts";
+import { type OpenedAccount, SERVER_ID_PREF, openWebStorage } from "./open-storage.ts";
+import { isServerId } from "./server-id.ts";
 import { createSessionClient, watchSession } from "./session.ts";
 
 export interface WebHostEnv {
@@ -60,6 +61,51 @@ export function createWebHost(env: WebHostEnv): Host {
     return p;
   };
 
+  // What an explicit sign-out deletes: the opened database, then every other
+  // potem-<server id> database this browser holds (one left by an earlier
+  // server, or by a delete that was blocked), and the remembered server id.
+  // Nothing once the database was handed to another tab: it is that tab's.
+  let account: OpenedAccount | null = null;
+  let handedOver = false;
+  let destroying: Promise<void> | null = null;
+  const destroyLocal = (): Promise<void> =>
+    (destroying ??= (async () => {
+      if (handedOver) return;
+      await account?.destroy().catch((e: unknown) => console.warn("could not delete the local database", e));
+      let idb: IDBFactory | undefined;
+      try {
+        idb = win.indexedDB;
+      } catch {
+        /* no IndexedDB: nothing saved */
+      }
+      if (idb && typeof idb.databases === "function") {
+        const all = await idb.databases().catch(() => []);
+        await Promise.all(
+          all
+            .map((d) => d.name ?? "")
+            .filter((name) => name.startsWith("potem-") && isServerId(name.slice("potem-".length)))
+            .map(
+              (name) =>
+                new Promise<void>((resolve) => {
+                  const r = idb.deleteDatabase(name);
+                  r.onsuccess = r.onerror = r.onblocked = () => resolve();
+                }),
+            ),
+        );
+      }
+      try {
+        prefs?.removeItem(SERVER_ID_PREF);
+      } catch {
+        /* prefs unavailable */
+      }
+    })());
+  // Run after every sign-out listener, editing's included: its erase is queued
+  // first, and destroy's erase, close and delete follow it. An expiry keeps
+  // everything, for the next sign-in to re-key, unless discardSaved() is asked.
+  client.onSignedOut((reason) => {
+    if (reason === "signed_out") queueMicrotask(() => void destroyLocal());
+  });
+
   // One database per page: a second call gets the first one's answer.
   let opening: Promise<OpenedStorage> | null = null;
   async function openStorage(): Promise<OpenedStorage> {
@@ -89,29 +135,21 @@ export function createWebHost(env: WebHostEnv): Host {
       const saved = parseDeadlines(await opened.storage.meta(DEADLINES_META).catch(() => null));
       if (saved) client.seedLimits(saved);
     }
-    // An explicit sign-out destroys the key and the database. Run after every
-    // sign-out listener, editing's included (registered after this one): its
-    // erase is queued first, and destroy's erase, close and delete follow it.
-    // An expiry keeps both, for the next sign-in to re-key.
-    // Set synchronously, so close() after a sign-out waits for the delete.
-    let destroying: Promise<void> | null = null;
-    client.onSignedOut((reason) => {
-      if (reason !== "signed_out") return;
-      destroying = new Promise<void>((resolve) => {
-        queueMicrotask(() => {
-          opened.account
-            .destroy()
-            .catch((e: unknown) => console.warn("could not delete the local database", e))
-            .finally(resolve);
-        });
-      });
-    });
+    account = opened.account;
+    // A sign-out that finished while the database opened ran destroyLocal()
+    // without it: delete it now, after that run.
+    if (client.signOutReason === "signed_out") {
+      destroying = (destroying ?? Promise.resolve())
+        .then(() => opened.account.destroy())
+        .catch((e: unknown) => console.warn("could not delete the local database", e));
+    }
     return {
       ...opened,
       async close() {
         await loggingOut;
-        // A finished sign-out deletes the database, which also closes it.
+        // A sign-out deletes the database, which also closes it.
         if (destroying) return destroying;
+        handedOver = true;
         return opened.close();
       },
     };
@@ -150,6 +188,16 @@ export function createWebHost(env: WebHostEnv): Host {
       expire: () => client.markSignedOut("expired", { broadcast: false }),
       signIn: (returnTo) => win.location.assign(`/auth/login?${new URLSearchParams({ return_to: returnTo })}`),
       signOut,
+      get signedOutLocally() {
+        return client.signedOutLocally;
+      },
+      async discardSaved() {
+        if (!client.signedOut) throw new Error("discardSaved: the session hasn't ended");
+        await fetchFn("/auth/logout", { method: "POST", headers: { "x-potem": "1" } }).catch((e: unknown) =>
+          console.warn("sign-out request failed", e),
+        );
+        await destroyLocal();
+      },
     },
     openSocket: () => new win.WebSocket(new URL("/bff/socket", win.location.href).href.replace(/^http/, "ws")),
     hiddenSocketCloseMs: HIDDEN_SOCKET_CLOSE_MS,

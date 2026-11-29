@@ -150,7 +150,18 @@ async function start(): Promise<void> {
         if (mayReloadSilently(leaveState())) leavingOnPurpose = true;
         window.location.reload();
       });
-  const deps: AppDeps = { host, store, loader, editing, appearance, gate, connectivity, droppedText: dropped || null, updates };
+  const deps: AppDeps = {
+    host,
+    store,
+    loader,
+    editing,
+    appearance,
+    gate,
+    connectivity,
+    droppedText: dropped || null,
+    updates,
+    storageKeepsEdits: opened !== null,
+  };
 
   // Another tab's Use here: unsent edits get up to 3 s to go, as at sign-out;
   // what is still unsent stays stored, for that tab's outbox to start from.

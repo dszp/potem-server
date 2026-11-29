@@ -383,6 +383,64 @@ describe("createWebHost: openStorage", () => {
     expect(ls.getItem("potem.server_id")).toBeNull();
   });
 
+  it("an explicit sign-out that gets no answer still deletes the database and forgets the server id", async () => {
+    const { host, idb, ls } = storageSetup({
+      logout: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await host.openStorage();
+    await host.session.signOut();
+    expect(host.session.signOutReason).toBe("signed_out");
+    expect(host.session.signedOutLocally).toBe(true);
+    await eventually(async () => (await names(idb)).length === 0);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+  });
+
+  it("an explicit sign-out also deletes the other potem- databases, and nothing else", async () => {
+    const { host, idb } = storageSetup();
+    await host.openStorage();
+    for (const name of ["potem-old-server", "potem-dev", "other-app", "potem-", "potem-bad_name"]) {
+      await new Promise<void>((resolve, reject) => {
+        const r = idb.open(name);
+        r.onsuccess = () => {
+          r.result.close();
+          resolve();
+        };
+        r.onerror = () => reject(r.error);
+      });
+    }
+    await host.session.signOut();
+    await eventually(async () => !(await names(idb)).includes("potem-old-server"));
+    expect((await names(idb)).sort()).toEqual(["other-app", "potem-", "potem-bad_name"]);
+  });
+
+  it("after an expiry, Sign out deletes the database and forgets the server id", async () => {
+    const { host, fake, idb, ls, setSession } = storageSetup();
+    await host.openStorage();
+    setSession(() => json({ signed_in: false }));
+    expect(await host.session.ensureFresh()).toBe(false);
+    expect(host.session.signOutReason).toBe("expired");
+    await host.session.discardSaved();
+    expect(await names(idb)).toEqual([]);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+    expect(fake.fetch.mock.calls.map((c) => `${(c[1] as RequestInit | undefined)?.method ?? "GET"} ${String(c[0])}`)).toContain("POST /auth/logout");
+  });
+
+  it("after an expiry, Sign out deletes the database even when the server can't be reached", async () => {
+    const { host, idb, ls, setSession } = storageSetup({
+      logout: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await host.openStorage();
+    setSession(() => json({ signed_in: false }));
+    await host.session.ensureFresh();
+    await host.session.discardSaved();
+    expect(await names(idb)).toEqual([]);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+  });
+
   it("close() waits for a sign-out in flight, which then deletes the database", async () => {
     let answerLogout = (_r: Response) => {};
     const logout = new Promise<Response>((r) => (answerLogout = r));

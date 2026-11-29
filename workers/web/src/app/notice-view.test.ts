@@ -57,7 +57,8 @@ describe("copyText", () => {
 });
 
 describe("StatusLine", () => {
-  const render = (props: { state: "online" | "offline" | "server"; unsent: number }) => renderToStaticMarkup(createElement(StatusLine, props));
+  const render = (props: { state: "online" | "offline" | "server"; unsent: number; stored?: boolean }) =>
+    renderToStaticMarkup(createElement(StatusLine, { stored: true, ...props }));
 
   it("is empty while online with nothing unsent", () => {
     expect(render({ state: "online", unsent: 0 })).toBe("");
@@ -83,6 +84,13 @@ describe("StatusLine", () => {
     const html = render({ state: "server", unsent: 2 });
     expect(html).toContain("The server isn&#x27;t answering. Edits are saved and will be sent when it does.");
     expect(html).not.toContain("Offline");
+    expect(html).toContain('<span class="waiting">2 waiting</span>');
+  });
+
+  it("on memory storage doesn't claim edits are saved, and still counts them", () => {
+    const html = render({ state: "offline", unsent: 2, stored: false });
+    expect(html).toContain("Offline. Edits will be sent when you reconnect.");
+    expect(html).not.toContain("saved");
     expect(html).toContain('<span class="waiting">2 waiting</span>');
   });
 });

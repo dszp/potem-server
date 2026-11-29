@@ -312,6 +312,27 @@ describe("createSessionClient", () => {
     await expect(client.logout()).rejects.toThrow();
     expect(client.signedOut).toBe(false);
     expect(store.lists()).toHaveLength(1);
+    expect(client.signedOutLocally).toBe(false);
+  });
+
+  it("logout() that gets no answer still signs out on this device, as signed_out", async () => {
+    const { fn } = stubFetch(() => Promise.reject(new TypeError("Failed to fetch")));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    await client.logout();
+    expect(client.signOutReason).toBe("signed_out");
+    expect(seen).toHaveBeenCalledWith("signed_out");
+    expect(store.lists()).toHaveLength(0);
+    expect(client.signedOutLocally).toBe(true);
+  });
+
+  it("logout() the server answered isn't a local-only sign-out", async () => {
+    const { fn } = stubFetch(() => new Response(null, { status: 204 }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    expect(client.signedOutLocally).toBe(false);
+    await client.logout();
+    expect(client.signedOutLocally).toBe(false);
   });
 
   it("posts signed_out on potem-session, and another tab receiving it clears its store", async () => {

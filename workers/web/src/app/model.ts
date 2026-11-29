@@ -12,6 +12,7 @@ import { compareSidebarOrder as sidebarOrder, orderedSteps } from "../sync/order
 import { bodyText } from "../sync/plain-text.ts";
 import { listTasks, smartListTasks } from "../sync/smart-lists.ts";
 import type { MirrorList, MirrorStore, MirrorTask } from "../sync/store.ts";
+import type { SignOutReason } from "./host.ts";
 import type { ConnectivityState } from "./offline.ts";
 import { ID } from "./route.ts";
 
@@ -319,12 +320,16 @@ export function noticeText(op: Op, error: string, fields: readonly string[] = []
 
 /**
  * The line beside the notices: Saving… while edits are unsent and the server
- * is reachable (null when none are), and otherwise that edits are saved and
- * will go when the connection or the server returns, whether or not any wait.
+ * is reachable (null when none are), and otherwise that edits will go when the
+ * connection or the server returns, whether or not any wait. `stored`: the
+ * page keeps edits in storage, so the line may say they are saved; on memory
+ * storage a reload loses them.
  */
-export function editStatusText(unsent: boolean, state: ConnectivityState): string | null {
-  if (state === "offline") return "Offline. Edits are saved and will be sent when you reconnect.";
-  if (state === "server") return "The server isn't answering. Edits are saved and will be sent when it does.";
+export function editStatusText(unsent: boolean, state: ConnectivityState, stored: boolean): string | null {
+  if (state === "offline") return stored ? "Offline. Edits are saved and will be sent when you reconnect." : "Offline. Edits will be sent when you reconnect.";
+  if (state === "server") {
+    return stored ? "The server isn't answering. Edits are saved and will be sent when it does." : "The server isn't answering. Edits will be sent when it does.";
+  }
   return unsent ? "Saving…" : null;
 }
 
@@ -364,6 +369,30 @@ export function unsavedEditsText(count: number | null): string | null {
 export function droppedUploadsText(count: number): string | null {
   if (count <= 0) return null;
   return count === 1 ? "1 file wasn't uploaded." : `${count} files weren't uploaded.`;
+}
+
+/** What the signed-out screen says: what the end of the session kept or lost, in order. */
+export function signedOutLines(s: {
+  reason: SignOutReason | null;
+  /** Edits an expiry kept in storage for the next sign-in. */
+  lapsedEdits: number;
+  /** Uploads an expiry lost. */
+  droppedUploads: number;
+  /** Edits and uploads an explicit sign-out discarded; null when there was none. */
+  discarded: number | null;
+  /** The explicit sign-out got no answer from the server. */
+  signedOutLocally: boolean;
+  /** After an expiry, the person pressed Sign out and the kept edits were deleted. */
+  discardedSaved: boolean;
+}): string[] {
+  const lines =
+    s.reason === "expired"
+      ? [s.discardedSaved ? unsavedEditsText(s.lapsedEdits) : lapsedEditsText(s.lapsedEdits), droppedUploadsText(s.droppedUploads)]
+      : [
+          unsavedEditsText(s.discarded),
+          s.signedOutLocally ? "Signed out on this device. Sign in again when you're online to end the session everywhere." : null,
+        ];
+  return lines.filter((l): l is string => l !== null);
 }
 
 /** The signed-out screen's line for an expired session whose unsent edits are kept. */
