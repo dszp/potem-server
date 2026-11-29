@@ -57,6 +57,7 @@ export function createWebHost(env: WebHostEnv): Host {
       random: (n) => win.crypto.getRandomValues(new Uint8Array(n)),
       prefs,
       // Any network failure (offline, or an Access redirect fetch can't follow) rejects here: "no network".
+      // A signed-out answer ends the session as "expired" here, before editing exists to count anything.
       session: { dataKey: async () => ((await client.current()).signed_in ? client.dataKey() : null) },
       async serverId() {
         const res = await bff("sync/info");

@@ -178,14 +178,57 @@ describe("openWebStorage", () => {
 
   it("a remembered server id is not trusted for a different server: sync/info's id wins", async () => {
     const idb = new IDBFactory();
-    // potem-a exists but has no key (an earlier start that never finished).
-    (await openAccountDb({ idb, subtle: crypto.subtle, random }, "a")).close();
-    const env = makeEnv({ idb, prefs: memoryPrefs({ [SERVER_PREF]: "a" }), serverId: async () => "b" });
-    const opened = await openWebStorage(env);
+    await seed(idb, "a", KEY_A, { rows: [task("t1")], cursor: "c1", complete: true, putMutations: [unsent("m1")] });
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    const opened = await openWebStorage(
+      makeEnv({ idb, prefs, session: { dataKey: async () => KEY_B }, serverId: async () => "b" }),
+    );
+    expect(opened.offline).toBe(true);
+    expect(await opened.keyCheck).toEqual({ status: "wrong_server", from: "a", to: "b", unsent: 1, switched: true });
+    // potem-a was never re-keyed under b's key: it is gone, with its edits.
+    expect(await databaseNames(idb)).toEqual(["potem-b"]);
+    expect(prefs.getItem(SERVER_PREF)).toBe("b");
+    expect(opened.account.serverId).toBe("b");
+    const b = await inspect(idb, "b", KEY_B);
+    expect(b.fingerprintMatches).toBe(true);
+    expect(b.account).toEqual({ cursor: null, complete: false, rows: [], outbox: [] });
+    // The page's storage now writes to potem-b.
+    await opened.storage.commit({ rows: [task("t2")], cursor: "c2" });
+    expect((await inspect(idb, "b", KEY_B)).account?.rows.map((r) => r.id)).toEqual(["t2"]);
+  });
+
+  it("verifyKey refuses another server's answer: no re-key, and nothing more is written", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A, { rows: [task("t1")], putMutations: [unsent("m1")] });
+    const opened = await openWebStorage(makeEnv({ idb, prefs: memoryPrefs({ [SERVER_PREF]: "a" }), session: { dataKey: never } }));
+    const pull = opened.storage.commit({ rows: [task("t9")], cursor: "c9" });
+    expect(await verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" })).toEqual({
+      status: "wrong_server",
+      from: "a",
+      to: "b",
+      unsent: 1,
+      switched: false,
+    });
+    await expect(pull).rejects.toThrow("another server");
+    await expect(opened.storage.commit({ putMutations: [unsent("m2")] })).rejects.toThrow();
+    const a = await inspect(idb, "a", KEY_A);
+    expect(a.fingerprintMatches).toBe(true);
+    expect(a.account?.rows.map((r) => r.id)).toEqual(["t1"]);
+    expect(a.account?.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
+  });
+
+  it("probing a remembered server id creates no database when there is none", async () => {
+    const env = makeEnv({ prefs: memoryPrefs({ [SERVER_PREF]: "ghost" }) });
+    await openWebStorage(env);
+    expect(await databaseNames(env.idb)).toEqual(["potem-srv-a"]);
+  });
+
+  it("a remembered database without a key is deleted and the online path runs", async () => {
+    const idb = new IDBFactory();
+    (await openAccountDb({ idb, subtle: crypto.subtle, random }, "old")).close();
+    const opened = await openWebStorage(makeEnv({ idb, prefs: memoryPrefs({ [SERVER_PREF]: "old" }) }));
     expect(opened.offline).toBe(false);
-    expect(env.prefs!.getItem(SERVER_PREF)).toBe("b");
-    expect((await inspect(idb, "b", KEY_A)).fingerprintMatches).toBe(true);
-    expect((await inspect(idb, "a", KEY_A)).hasKey).toBe(false);
+    expect(await databaseNames(idb)).toEqual(["potem-srv-a"]);
   });
 
   it("works without prefs: always the online path", async () => {
@@ -195,80 +238,108 @@ describe("openWebStorage", () => {
 });
 
 describe("verifyKey", () => {
+  const SAME = "srv-a";
   async function offlineOpen(dataKey: () => Promise<string | null> = never) {
     const idb = new IDBFactory();
-    await seed(idb, "srv-a", KEY_A, { rows: [task("t1")], cursor: "c1", complete: true, putMutations: [unsent("m1")] });
-    const prefs = memoryPrefs({ [SERVER_PREF]: "srv-a" });
+    await seed(idb, SAME, KEY_A, { rows: [task("t1")], cursor: "c1", complete: true, putMutations: [unsent("m1")] });
+    const prefs = memoryPrefs({ [SERVER_PREF]: SAME });
     const opened = await openWebStorage(makeEnv({ idb, prefs, session: { dataKey } }));
     expect(opened.offline).toBe(true);
     return { idb, prefs, opened };
   }
+  const answer = (dataKey: string | null) => ({ dataKey, serverId: SAME });
 
   it("verifyKey re-keys an offline-opened database when the sign-in changed", async () => {
     const { idb, opened } = await offlineOpen();
-    await verifyKey(opened.account, KEY_B);
-    const after = await inspect(idb, "srv-a", KEY_B);
+    expect(await verifyKey(opened.account, answer(KEY_B))).toEqual({ status: "rekeyed" });
+    const after = await inspect(idb, SAME, KEY_B);
     expect(after.fingerprintMatches).toBe(true);
     expect(after.account?.rows).toEqual([]);
     expect(after.account?.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
     // The page's storage now writes under the new key.
     await opened.storage.commit({ rows: [task("t2")], cursor: "c2" });
     expect((await opened.storage.load()).rows.map((r) => r.id)).toEqual(["t2"]);
-    expect((await inspect(idb, "srv-a", KEY_B)).account?.rows.map((r) => r.id)).toEqual(["t2"]);
+    expect((await inspect(idb, SAME, KEY_B)).account?.rows.map((r) => r.id)).toEqual(["t2"]);
   });
 
   it("verifyKey with the same key changes nothing", async () => {
     const { idb, opened } = await offlineOpen();
-    await verifyKey(opened.account, KEY_A);
-    const after = await inspect(idb, "srv-a", KEY_A);
+    expect(await verifyKey(opened.account, answer(KEY_A))).toEqual({ status: "same" });
+    const after = await inspect(idb, SAME, KEY_A);
     expect(after.account?.rows.map((r) => r.id)).toEqual(["t1"]);
     expect(after.account?.cursor).toBe("c1");
   });
 
-  it("an offline open checks the key itself once the session answers", async () => {
-    let answer!: (k: string | null) => void;
-    const { idb, opened } = await offlineOpen(() => new Promise((r) => (answer = r)));
-    answer(KEY_B);
-    await opened.account.verified;
-    expect((await inspect(idb, "srv-a", KEY_B)).fingerprintMatches).toBe(true);
+  it("verifyKey does nothing once it has checked an answer", async () => {
+    const { idb, opened } = await offlineOpen();
+    await verifyKey(opened.account, answer(KEY_B));
+    expect(await verifyKey(opened.account, answer(KEY_A))).toEqual({ status: "rekeyed" });
+    expect((await inspect(idb, SAME, KEY_B)).fingerprintMatches).toBe(true);
   });
 
-  it("no write reaches an offline-opened database before its key is checked", async () => {
+  it("verifyKey after an online open does nothing", async () => {
+    const env = makeEnv();
+    const opened = await openWebStorage(env);
+    expect(await opened.keyCheck).toEqual({ status: "same" });
+    expect(await verifyKey(opened.account, { dataKey: KEY_B, serverId: "srv-a" })).toEqual({ status: "same" });
+    expect((await inspect(env.idb, "srv-a", KEY_A)).fingerprintMatches).toBe(true);
+  });
+
+  it("an offline open checks the key itself once the session and /sync/info answer", async () => {
+    let reply!: (k: string | null) => void;
+    const { idb, opened } = await offlineOpen(() => new Promise((r) => (reply = r)));
+    reply(KEY_B);
+    expect(await opened.keyCheck).toEqual({ status: "rekeyed" });
+    expect((await inspect(idb, SAME, KEY_B)).fingerprintMatches).toBe(true);
+  });
+
+  it("no pull commit reaches an offline-opened database before its key is checked", async () => {
     const { idb, opened } = await offlineOpen();
     let landed = false;
     const write = opened.storage.commit({ rows: [task("t9")], cursor: "c9", complete: true }).then(() => (landed = true));
-    // A read issued after the write waits behind it.
-    const read = opened.storage.load();
     await tick();
     await tick();
     expect(landed).toBe(false);
-    expect((await inspect(idb, "srv-a", KEY_A)).account?.cursor).toBe("c1");
-    await verifyKey(opened.account, KEY_B);
+    expect((await inspect(idb, SAME, KEY_A)).account?.cursor).toBe("c1");
+    await verifyKey(opened.account, answer(KEY_B));
     await write;
-    // The write landed after the re-key, under the new key, so the re-key didn't drop it.
-    const after = await inspect(idb, "srv-a", KEY_B);
+    // The commit landed after the re-key, under the new key, so the re-key didn't drop it.
+    const after = await inspect(idb, SAME, KEY_B);
     expect(after.account?.rows.map((r) => r.id)).toEqual(["t9"]);
     expect(after.account?.cursor).toBe("c9");
-    expect((await read).rows.map((r) => r.id)).toEqual(["t9"]);
   });
 
-  it("with no network (null), held writes go ahead under the stored key", async () => {
+  it("an outbox put made during a slow key check reaches the database before the check settles", async () => {
+    const { idb, opened } = await offlineOpen();
+    await opened.storage.commit({ putMutations: [unsent("m2")] });
+    await opened.storage.setMeta("client_id", "c-1");
+    const before = await inspect(idb, SAME, KEY_A);
+    expect(before.account?.outbox.map((m) => m.mutation.id)).toEqual(["m1", "m2"]);
+    // The re-key then carries it to the new key.
+    await verifyKey(opened.account, answer(KEY_B));
+    expect((await inspect(idb, SAME, KEY_B)).account?.outbox.map((m) => m.mutation.id)).toEqual(["m1", "m2"]);
+    expect(await opened.storage.meta("client_id")).toBe("c-1");
+  });
+
+  it("with no network, held pull commits go ahead under the stored key", async () => {
     const { idb, opened } = await offlineOpen(() => Promise.reject(new TypeError("Failed to fetch")));
-    await opened.account.verified;
-    await opened.storage.commit({ rows: [task("t2")] });
-    const after = await inspect(idb, "srv-a", KEY_A);
+    const pull = opened.storage.commit({ rows: [task("t2")] });
+    expect(await opened.keyCheck).toEqual({ status: "unchecked" });
+    await pull;
+    const after = await inspect(idb, SAME, KEY_A);
     expect(after.fingerprintMatches).toBe(true);
     expect(after.account?.rows.map((r) => r.id).sort()).toEqual(["t1", "t2"]);
   });
 
-  it("a key check that fails keeps the old key and ciphertexts and releases held writes", async () => {
+  it("a key check that fails keeps the old key and ciphertexts and releases held commits", async () => {
     const { idb, opened } = await offlineOpen();
-    const write = opened.storage.commit({ putMutations: [unsent("m2")] });
-    await expect(verifyKey(opened.account, "not-a-key")).rejects.toThrow();
-    await write;
-    const after = await inspect(idb, "srv-a", KEY_A);
+    const pull = opened.storage.commit({ rows: [task("t2")] });
+    await expect(verifyKey(opened.account, answer("not-a-key"))).rejects.toThrow();
+    await pull;
+    const after = await inspect(idb, SAME, KEY_A);
     expect(after.fingerprintMatches).toBe(true);
-    expect(after.account?.outbox.map((m) => m.mutation.id)).toEqual(["m1", "m2"]);
+    expect(after.account?.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
+    expect(after.account?.rows.map((r) => r.id).sort()).toEqual(["t1", "t2"]);
   });
 });
 
@@ -277,10 +348,12 @@ describe("destroy (explicit sign-out)", () => {
     const env = makeEnv();
     const opened = await openWebStorage(env);
     // editing's own erase on sign-out goes first; destroy follows it.
-    void opened.storage.commit({ rows: [task("t1")], putMutations: [unsent("m1")] });
-    const erased = opened.storage.erase();
+    const order: string[] = [];
+    const committed = opened.storage.commit({ rows: [task("t1")], putMutations: [unsent("m1")] }).then(() => order.push("commit"));
+    const erased = opened.storage.erase().then(() => order.push("erase"));
     await opened.account.destroy();
-    await erased;
+    await Promise.all([committed, erased]);
+    expect(order).toEqual(["commit", "erase"]);
     expect(env.prefs!.getItem(SERVER_PREF)).toBeNull();
     expect(await databaseNames(env.idb)).toEqual([]);
   });
