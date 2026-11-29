@@ -807,7 +807,13 @@ and Open at Login and the quick-add shortcut work after a reboot.
 Delivers a local-only account: tasks kept only on the device, with no server and no
 sign-in. It is planned. The work is a TypeScript port of SyncKit's `LocalEngine` and
 `NextOccurrence`, in `src/sync`, so the web client could offer it too, and the account
-uses the storage design's `kind: "local"` (see "Local accounts" under "Storage"):
+uses the storage design's `kind: "local"` (see "Local accounts" under "Storage").
+
+Local mode is the app's own mode, as in the Apple apps. It is not the server's
+standalone mode (`SYNC_SOURCE=standalone`), where a Potem server keeps the data without
+Microsoft To Do and an app still signs in to it and syncs.
+
+The work in this phase:
 
 - On first start, the local account gets the Tasks list and the settings entity that
   smart-list themes live in.
