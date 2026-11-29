@@ -11,7 +11,14 @@ import { createEditing, flushWithin, warnOnLeave, watchOnline } from "./editing.
 import type { Host, OpenedStorage } from "./host.ts";
 import { createLoader } from "./loader.ts";
 import { createConnectivity } from "./offline.ts";
-import { createStorageGate, leaveOldServer, readSavedStart, takeDroppedEditsText } from "./start.ts";
+import {
+  createStorageGate,
+  leaveOldServer,
+  readSavedStart,
+  rememberDroppedUploads,
+  takeDroppedEditsText,
+  takeDroppedUploadsText,
+} from "./start.ts";
 import { getTheme, setTheme } from "./theme.ts";
 import { createWebHost } from "./web-host.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
@@ -124,7 +131,9 @@ async function start(): Promise<void> {
     get: () => getTheme({ storage: host.prefs }),
     set: (theme: Parameters<typeof setTheme>[0]) => setTheme(theme, { storage: host.prefs, root: document.documentElement }),
   };
-  const deps: AppDeps = { host, store, loader, editing, appearance, gate, connectivity, droppedEdits: takeDroppedEditsText(host.prefs) };
+  // Edits a server switch discarded, and uploads a takeover by this tab dropped in the other one, each said once.
+  const dropped = [takeDroppedEditsText(host.prefs), takeDroppedUploadsText(host.prefs)].filter((t) => t !== null).join(" ");
+  const deps: AppDeps = { host, store, loader, editing, appearance, gate, connectivity, droppedText: dropped || null };
 
   // Another tab's Use here: unsent edits get up to 3 s to go, as at sign-out;
   // what is still unsent stays stored, for that tab's outbox to start from.
@@ -133,9 +142,9 @@ async function start(): Promise<void> {
       flush: () => flushWithin(editing.outbox),
       stop() {
         leavingOnPurpose = true;
-        // Stops sending and writing without touching storage: the stored edits are the next tab's.
-        editing.outbox.halt();
-        editing.uploads.drop();
+        // Stops sending without touching storage (the stored edits are the next tab's) and
+        // stops listening for a sign-out. Uploads aren't stored: the next tab says how many were lost.
+        rememberDroppedUploads(host.prefs, editing.handOver());
         // Unmounting the app stops live sync (socket and poll), the focus pull and the session watch.
         flushSync(() => root.render(null));
         // This tab holds no data from here on.

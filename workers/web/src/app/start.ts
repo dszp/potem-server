@@ -12,7 +12,7 @@ import type { StoredMutation } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type KeyCheck, NetworkError, type OpenedStorage, type Prefs, type Session, SignedOutError } from "./host.ts";
 import { INFO_META, type Loader, type SavedSync } from "./loader.ts";
-import { unsavedEditsText } from "./model.ts";
+import { droppedUploadsText, unsavedEditsText } from "./model.ts";
 import { DEADLINES_META, lapsedAt, parseDeadlines } from "./offline.ts";
 import type { Uploader } from "./uploads.ts";
 
@@ -276,4 +276,34 @@ export function takeDroppedEditsText(prefs: Prefs | null): string | null {
   if (value === null) return null;
   if (value === "unknown") return "Unsent edits from another server were discarded.";
   return /^[1-9][0-9]*$/.test(value) ? unsavedEditsText(Number(value)) : null;
+}
+
+/** The prefs key that carries the count of uploads a takeover by another tab dropped (uploads aren't stored). */
+export const DROPPED_UPLOADS_PREF = "potem.dropped_uploads";
+
+const countOf = (value: string | null): number => (value !== null && /^[1-9][0-9]*$/.test(value) ? Number(value) : 0);
+
+/**
+ * Remembers `n` dropped uploads for the tab that takes over, added to any
+ * count no page has shown yet. Nothing for none; never throws.
+ */
+export function rememberDroppedUploads(prefs: Prefs | null, n: number): void {
+  if (n <= 0 || !prefs) return;
+  try {
+    prefs.setItem(DROPPED_UPLOADS_PREF, String(countOf(prefs.getItem(DROPPED_UPLOADS_PREF)) + n));
+  } catch (e) {
+    console.warn("could not remember the dropped uploads", e);
+  }
+}
+
+/** The line about uploads a takeover dropped, once: it forgets the count as it reads it. Null when there is none. */
+export function takeDroppedUploadsText(prefs: Prefs | null): string | null {
+  let value: string | null;
+  try {
+    value = prefs?.getItem(DROPPED_UPLOADS_PREF) ?? null;
+    if (value !== null) prefs?.removeItem(DROPPED_UPLOADS_PREF);
+  } catch {
+    return null;
+  }
+  return droppedUploadsText(countOf(value));
 }

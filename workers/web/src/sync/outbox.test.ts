@@ -736,6 +736,15 @@ describe("outbox stored()", () => {
     await all;
     expect((await inner.load()).outbox.map((m) => m.mutation.id)).toEqual(["m-1", "m-2"]);
   });
+
+  it("an edit enqueued after halt is in storage once stored() resolves", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    h.outbox.halt();
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.stored();
+    expect((await r.inner.load()).outbox.map((m) => [m.mutation.id, m.state])).toEqual([["m-1", "unsent"]]);
+  });
 });
 
 describe("outbox storage", () => {

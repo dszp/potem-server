@@ -204,4 +204,19 @@ describe("stepAside", () => {
     });
     expect(order).toEqual(["flush", "stop", "logged", "release", "show"]);
   });
+
+  it("a stop that throws is logged, and the tab still closes, releases and shows the screen", async () => {
+    const order: string[] = [];
+    await stepAside({
+      flush: async () => void order.push("flush"),
+      stop: () => {
+        throw new Error("boom");
+      },
+      close: async () => void order.push("close"),
+      release: () => void order.push("release"),
+      show: () => void order.push("show"),
+      log: () => order.push("logged"),
+    });
+    expect(order).toEqual(["flush", "logged", "close", "release", "show"]);
+  });
 });

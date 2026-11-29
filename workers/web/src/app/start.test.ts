@@ -10,6 +10,9 @@ import { createLoader } from "./loader.ts";
 import { createSessionClient } from "./session.ts";
 import {
   DROPPED_EDITS_PREF,
+  DROPPED_UPLOADS_PREF,
+  rememberDroppedUploads,
+  takeDroppedUploadsText,
   type StartState,
   type Verdict,
   createStart,
@@ -383,6 +386,41 @@ describe("takeDroppedEditsText", () => {
     const odd = prefsStub({ [DROPPED_EDITS_PREF]: "lots" });
     expect(takeDroppedEditsText(odd)).toBeNull();
     expect(odd.data.has(DROPPED_EDITS_PREF)).toBe(false);
+  });
+});
+
+describe("dropped uploads at a takeover", () => {
+  it("remembers the count under potem.dropped_uploads, adding to one not yet shown, and nothing for none", () => {
+    expect(DROPPED_UPLOADS_PREF).toBe("potem.dropped_uploads");
+    const prefs = prefsStub();
+    rememberDroppedUploads(prefs, 0);
+    expect(prefs.data.has(DROPPED_UPLOADS_PREF)).toBe(false);
+    rememberDroppedUploads(prefs, 2);
+    expect(prefs.data.get(DROPPED_UPLOADS_PREF)).toBe("2");
+    rememberDroppedUploads(prefs, 1);
+    expect(prefs.data.get(DROPPED_UPLOADS_PREF)).toBe("3");
+  });
+
+  it("never throws, with no prefs or prefs that throw", () => {
+    const throwing = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); }, removeItem: () => {} };
+    expect(() => rememberDroppedUploads(throwing, 1)).not.toThrow();
+    expect(() => rememberDroppedUploads(null, 1)).not.toThrow();
+  });
+
+  it("the next start reads it once, as droppedUploadsText says it", () => {
+    const one = prefsStub({ [DROPPED_UPLOADS_PREF]: "1" });
+    expect(takeDroppedUploadsText(one)).toBe("1 file wasn't uploaded.");
+    expect(one.data.has(DROPPED_UPLOADS_PREF)).toBe(false);
+    expect(takeDroppedUploadsText(one)).toBeNull();
+    expect(takeDroppedUploadsText(prefsStub({ [DROPPED_UPLOADS_PREF]: "3" }))).toBe("3 files weren't uploaded.");
+  });
+
+  it("is null with nothing remembered, no prefs, or a value it can't read, which it removes", () => {
+    expect(takeDroppedUploadsText(prefsStub())).toBeNull();
+    expect(takeDroppedUploadsText(null)).toBeNull();
+    const odd = prefsStub({ [DROPPED_UPLOADS_PREF]: "lots" });
+    expect(takeDroppedUploadsText(odd)).toBeNull();
+    expect(odd.data.has(DROPPED_UPLOADS_PREF)).toBe(false);
   });
 });
 

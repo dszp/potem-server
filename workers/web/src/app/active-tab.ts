@@ -107,15 +107,21 @@ export interface StepAsideSteps {
 /**
  * The holder's side of a takeover, each step after the last has finished:
  * the next tab opens the database only once this one has closed it. A close
- * that fails still releases, so the other tab isn't left waiting.
+ * or stop that throws still releases, so the other tab isn't left waiting.
  */
 export async function stepAside(steps: StepAsideSteps): Promise<void> {
+  const log = steps.log ?? ((e: unknown) => console.warn("could not step aside cleanly", e));
   await steps.flush();
-  steps.stop();
+  // A stop or close that throws must not keep the lock: the other tab would wait for good.
+  try {
+    steps.stop();
+  } catch (e) {
+    log(e);
+  }
   try {
     await steps.close();
   } catch (e) {
-    (steps.log ?? ((err: unknown) => console.warn("could not close the local database", err)))(e);
+    log(e);
   }
   steps.release();
   steps.show();

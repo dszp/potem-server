@@ -36,8 +36,8 @@ export interface AppDeps {
   gate: StorageGate;
   /** Whether the page can reach the server: the one source for the offline line and the file limits. */
   connectivity: Connectivity;
-  /** The line about edits a switch to another server discarded on the last page; null when none. */
-  droppedEdits: string | null;
+  /** What the last page dropped: edits a switch to another server discarded, uploads another tab's takeover lost. null when none. */
+  droppedText: string | null;
 }
 
 export const AppContext = createContext<AppDeps | null>(null);
@@ -199,7 +199,7 @@ function useRoute(): Route {
  * list, with a back control on each.
  */
 function Ready() {
-  const { host, store, loader, editing, appearance, droppedEdits, connectivity } = useApp();
+  const { host, store, loader, editing, appearance, droppedText, connectivity } = useApp();
   const online = networkUp(useSyncExternalStore(connectivity.subscribe, connectivity.state));
   const { session, transport } = host;
   const route = useRoute();
@@ -356,7 +356,7 @@ function Ready() {
           onClose={() => setPreview(null)}
         />
       )}
-      <EditStatus outbox={editing.outbox} notices={editing.notices} connectivity={connectivity} message={droppedEdits} />
+      <EditStatus outbox={editing.outbox} notices={editing.notices} connectivity={connectivity} message={droppedText} />
     </div>
   );
 }

@@ -117,6 +117,13 @@ export interface Editing {
   lapsedEdits(): number;
   /** How many unsent uploads the expired session lost (uploads aren't stored); 0 otherwise. */
   droppedUploads(): number;
+  /**
+   * Another tab takes over the database: stops the outbox for good without
+   * touching storage, so its stored edits are that tab's to send, drops the
+   * uploads and stops listening for the session's end, whose erase or reset
+   * would hit storage this page no longer has. Returns how many uploads it dropped.
+   */
+  handOver(): number;
 }
 
 export interface EditingDeps {
@@ -346,7 +353,7 @@ export function createEditing(deps: EditingDeps): Editing {
   // An expired session is the same account's to resume: the outbox stops
   // without a storage write, so its stored edits wait for the next sign-in,
   // and only the rows are reset, so a reload before then can't show them.
-  session.onSignedOut((reason) => {
+  const stopListening = session.onSignedOut((reason) => {
     if (reason === "signed_out") {
       discarded = outbox.discard() + uploads.drop();
       erased = true;
@@ -395,5 +402,10 @@ export function createEditing(deps: EditingDeps): Editing {
     lapsed: () => lapsedEdits > 0,
     lapsedEdits: () => lapsedEdits,
     droppedUploads: () => droppedUploads,
+    handOver() {
+      stopListening();
+      outbox.halt();
+      return uploads.drop();
+    },
   };
 }

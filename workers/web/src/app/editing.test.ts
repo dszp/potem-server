@@ -498,6 +498,45 @@ describe("createEditing: sign-out", () => {
   });
 });
 
+describe("createEditing: handOver (another tab takes over)", () => {
+  const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
+  it("keeps the stored edits, stops sending, and returns how many uploads it dropped", async () => {
+    const kept = memorySyncStorage();
+    const { editing, posted } = setup({ syncStorage: kept });
+    editing.edits.rename("t1", "A");
+    editing.uploads.add("t1", new File(["made-up"], "a.txt"));
+    editing.uploads.add("t1", new File(["made-up"], "b.txt"));
+    await tick();
+    expect(editing.handOver()).toBe(2);
+    expect(editing.uploads.pending()).toEqual([]);
+    await editing.outbox.flush();
+    expect(posted).toEqual([]);
+    expect((await kept.load()).outbox.map((m) => m.state)).toEqual(["unsent"]);
+  });
+
+  it("a session end after it leaves storage alone: the database is the other tab's", async () => {
+    for (const reason of ["signed_out", "expired"] as const) {
+      const kept = memorySyncStorage();
+      const calls: string[] = [];
+      const syncStorage: SyncStorage = {
+        ...kept,
+        commit: (c) => (calls.push("commit"), kept.commit(c)),
+        erase: () => (calls.push("erase"), kept.erase()),
+      };
+      const { editing, session } = setup({ syncStorage });
+      editing.edits.rename("t1", "A");
+      await tick();
+      calls.length = 0;
+      editing.handOver();
+      session.end(reason);
+      await tick();
+      expect(calls, reason).toEqual([]);
+      expect((await kept.load()).outbox, reason).toHaveLength(1);
+    }
+  });
+});
+
 describe("createEditing: an expired session", () => {
   const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
