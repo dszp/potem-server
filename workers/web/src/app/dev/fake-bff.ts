@@ -44,8 +44,8 @@ const TIMEZONE = "America/New_York";
 const DAY_MS = 86_400_000;
 const SEED = 1;
 const LISTS = 40;
-/** Exported for build.test.ts, which checks no build contains it. */
-export const DATA_KEY = "ZmFrZS1kZXYtZGF0YS1rZXktbm90LWEtc2VjcmV0LTAw";
+/** base64url of 32 bytes, like the real BFF's, so importDataKey accepts it. Exported for build.test.ts, which checks no build contains it. */
+export const DATA_KEY = "ZmFrZS1kZXYtZGF0YS1rZXktbm90LWEtc2VjcmV0LTA";
 const CAPABILITIES = {
   my_day: true,
   step_order: true,

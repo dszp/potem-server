@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { NoticeItem, copyText } from "./views/Notice.tsx";
+import { NoticeItem, UpdatePrompt, StatusLine, copyText } from "./views/Notice.tsx";
 
 describe("NoticeItem", () => {
   it("offers Copy my text for a refused note", () => {
@@ -53,5 +53,59 @@ describe("copyText", () => {
     await expect(copyText("x", { writeText: () => Promise.reject(new Error("denied")) })).resolves.toBe(false);
     await expect(copyText("x", { writeText: () => { throw new Error("sync"); } })).resolves.toBe(false);
     await expect(copyText("x", { writeText: async () => {} })).resolves.toBe(true);
+  });
+});
+
+describe("StatusLine", () => {
+  const render = (props: { state: "online" | "offline" | "server"; unsent: number; stored?: boolean }) =>
+    renderToStaticMarkup(createElement(StatusLine, { stored: true, ...props }));
+
+  it("is empty while online with nothing unsent", () => {
+    expect(render({ state: "online", unsent: 0 })).toBe("");
+  });
+
+  it("says Saving while online with edits unsent", () => {
+    expect(render({ state: "online", unsent: 2 })).toContain("Saving…");
+  });
+
+  it("says edits are saved offline, with the count beside the sentence", () => {
+    const html = render({ state: "offline", unsent: 3 });
+    expect(html).toContain("Offline. Edits are saved and will be sent when you reconnect.");
+    expect(html).toContain('<span class="waiting">3 waiting</span>');
+  });
+
+  it("says it offline with no count when nothing waits", () => {
+    const html = render({ state: "offline", unsent: 0 });
+    expect(html).toContain("Offline. Edits are saved and will be sent when you reconnect.");
+    expect(html).not.toContain("waiting</span>");
+  });
+
+  it("says the server isn't answering, not offline, when the network is up", () => {
+    const html = render({ state: "server", unsent: 2 });
+    expect(html).toContain("The server isn&#x27;t answering. Edits are saved and will be sent when it does.");
+    expect(html).not.toContain("Offline");
+    expect(html).toContain('<span class="waiting">2 waiting</span>');
+  });
+
+  it("on memory storage doesn't claim edits are saved, and still counts them", () => {
+    const html = render({ state: "offline", unsent: 2, stored: false });
+    expect(html).toContain("Offline. Edits will be sent when you reconnect.");
+    expect(html).not.toContain("saved");
+    expect(html).toContain('<span class="waiting">2 waiting</span>');
+  });
+});
+
+describe("UpdatePrompt", () => {
+  const render = (ready: boolean) =>
+    renderToStaticMarkup(createElement(UpdatePrompt, { update: { ready: () => ready, subscribe: () => () => {}, apply: () => {} } }));
+
+  it("says a new version is ready, with a Reload button", () => {
+    const html = render(true);
+    expect(html).toContain("<span>A new version is ready.</span>");
+    expect(html).toContain(">Reload</button>");
+  });
+
+  it("shows nothing when no new version waits", () => {
+    expect(render(false)).toBe("");
   });
 });

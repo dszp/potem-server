@@ -217,7 +217,7 @@ describe("upstream", () => {
 });
 
 describe("app icon", () => {
-  const ICON_PATHS = ["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png"];
+  const ICON_PATHS = ["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"];
 
   it("serves the blue icons as they are when WEB_ICON is absent or blue", async () => {
     for (const over of [{}, { WEB_ICON: "blue" }]) {
@@ -243,6 +243,54 @@ describe("app icon", () => {
     await call(env, `${WEB}/robots.txt`);
     await call(env, `${WEB}/favicon.svg.map`);
     expect(assets.calls.map((r) => new URL(r.url).pathname)).toEqual(["/robots.txt", "/favicon.svg.map"]);
+  });
+});
+
+describe("service worker and manifest", () => {
+  const SECURITY = ["content-security-policy", "x-content-type-options", "referrer-policy", "x-robots-tag", "strict-transport-security"];
+
+  it("serves sw.js as JavaScript that is revalidated every time, with the security headers", async () => {
+    const { env } = fakeEnv();
+    const res = await call(env, `${WEB}/sw.js`);
+    expect(res.headers.get("cache-control")).toBe("no-cache");
+    expect(res.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+    for (const h of SECURITY) expect(res.headers.get(h), h).not.toBeNull();
+    expect(res.headers.get("content-security-policy")).toBe(CSP);
+  });
+
+  it("serves the asset list revalidated too, so an update is seen at once", async () => {
+    const { env } = fakeEnv();
+    const res = await call(env, `${WEB}/sw-assets.json`);
+    expect(res.headers.get("cache-control")).toBe("no-cache");
+  });
+
+  it("serves the manifest as application/manifest+json, with the security headers", async () => {
+    const { env } = fakeEnv();
+    const res = await call(env, `${WEB}/manifest.webmanifest`);
+    expect(res.headers.get("content-type")).toBe("application/manifest+json");
+    for (const h of SECURITY) expect(res.headers.get(h), h).not.toBeNull();
+  });
+
+  it("passes the body through", async () => {
+    const { env } = fakeEnv();
+    expect(await (await call(env, `${WEB}/sw.js`)).text()).toBe("<!doctype html><title>Potem</title>");
+  });
+
+  it("leaves other paths' cache-control and type as the assets set them", async () => {
+    const { env } = fakeEnv();
+    const res = await call(env, `${WEB}/robots.txt`);
+    expect(res.headers.get("content-type")).toBe("text/plain");
+    expect(res.headers.get("cache-control")).toBeNull();
+  });
+
+  it("serves the teal icons under the manifest's names for WEB_ICON teal", async () => {
+    const { env, assets } = fakeEnv({ WEB_ICON: "teal" });
+    const manifest = JSON.parse(readFileSync(new URL("../../../public/manifest.webmanifest", import.meta.url), "utf8")) as {
+      icons: { src: string }[];
+    };
+    expect(manifest.icons.length).toBeGreaterThan(0);
+    for (const icon of manifest.icons) await call(env, `${WEB}${icon.src}`);
+    expect(assets.calls.map((r) => new URL(r.url).pathname)).toEqual(manifest.icons.map((i) => `/icons/teal${i.src}`));
   });
 });
 

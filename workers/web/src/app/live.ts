@@ -22,6 +22,8 @@ export interface LiveDeps {
   /** In [0, 1), for the reconnect jitter. */
   random(): number;
   log(event: string): void;
+  /** Called at each hello: the server answered, so a start that failed can retry. */
+  onHello?: () => void;
 }
 
 /**
@@ -91,7 +93,10 @@ export function watchLive(deps: LiveDeps): () => void {
     open: deps.openSocket,
     schedule: deps.schedule,
     random: deps.random,
-    onHello: pull,
+    onHello: () => {
+      pull();
+      deps.onHello?.();
+    },
     onChanged: pull,
     onSessionCheck: async () => {
       if (await session.ensureFresh()) return "ok";

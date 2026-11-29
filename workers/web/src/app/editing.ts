@@ -1,17 +1,18 @@
 // Wires the edit path together, once per page: the outbox posts to the sync
 // API's mutations route and the uploader sends through the host's transport,
-// the store shows what is pending, sign-out drops the unsent edits and uploads
-// and erases the sync storage, and refused edits become notices for the UI to
-// show.
+// the store shows what is pending, an explicit sign-out drops the unsent edits
+// and uploads and erases the sync storage, an expired session stops the outbox
+// and resets only the stored rows (the stored edits wait for the next
+// sign-in), and refused edits become notices for the UI to show.
 
 import type { Mutation, Op, SendResult } from "../sync/mutation.ts";
 import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
-import type { SyncStorage } from "../sync/storage.ts";
+import type { StoredMutation, SyncStorage } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
 import { type Loader, canArrangeLists, myDayDueToday } from "./loader.ts";
 import { type Uploader, createUploader } from "./uploads.ts";
-import { type ApiFetch, type Prefs, type Session, SignedOutError, type Transport } from "./host.ts";
+import { type ApiFetch, type Prefs, type Session, type SignOutReason, SignedOutError, type Transport } from "./host.ts";
 
 /** The prefs key for this install's client_id (SYNC-API §5.1). Not sensitive. */
 export const CLIENT_ID_KEY = "potem.client_id";
@@ -101,29 +102,53 @@ export interface Editing {
   outbox: Outbox;
   edits: Edits;
   uploads: Uploader;
-  /** Edits and uploads the server hasn't answered: what closing the tab would lose. */
+  /** Edits and uploads the server hasn't answered. */
   unsent(): number;
+  /** Unsent edits storage doesn't hold yet (a write running or failed): what closing the tab would lose. */
+  unsaved(): number;
   notices: Notices;
   /** Gives the store today's date again; the app calls it when its today changes (midnight, a wake). */
   refreshContext(): void;
-  /** How many edits and uploads sign-out dropped unsent; null while signed in. */
+  /** How many edits and uploads the end of the session left unsent; null while signed in. */
   discarded(): number | null;
+  /** true when the session expired with unsent edits: they stay stored and send after the next sign-in. */
+  lapsed(): boolean;
+  /** How many unsent edits the expired session kept in storage; 0 otherwise. */
+  lapsedEdits(): number;
+  /** How many unsent uploads the expired session lost (uploads aren't stored); 0 otherwise. */
+  droppedUploads(): number;
+  /**
+   * Another tab takes over the database: stops the outbox for good without
+   * touching storage, so its stored edits are that tab's to send, drops the
+   * uploads and stops listening for the session's end, whose erase or reset
+   * would hit storage this page no longer has. Returns how many uploads it dropped.
+   */
+  handOver(): number;
 }
 
 export interface EditingDeps {
   api: ApiFetch;
   store: MirrorStore;
   loader: Pick<Loader, "pullAfter" | "today" | "info" | "onPulled">;
-  session: Pick<Session, "onSignedOut">;
+  /** A session that has already ended (its answer came before editing existed) is handled as soon as editing is created. */
+  session: Pick<Session, "onSignedOut" | "signOutReason">;
   /** The host's prefs, or null when it has none. */
   prefs: Prefs | null;
-  /** Where the outbox writes each mutation's state; erased on sign-out. */
+  /** Where the outbox writes each mutation's state; erased on an explicit sign-out, its rows reset when the session expires. */
   syncStorage: SyncStorage;
   random?: () => string;
   now?: () => Date;
   schedule?: (fn: () => void, ms: number) => Cancel;
   /** Sends one upload: the host's transport.uploadAttachment. */
   upload: Transport["uploadAttachment"];
+  /** The outbox saved by an earlier page, in order: unsent edits queue with their ids, applied ones wait for a pull. */
+  initial?: readonly StoredMutation[];
+  /**
+   * Resolves once edits and uploads may go to the server: the page's check
+   * that the saved data belongs to the server the session reaches. Edits are
+   * stored while it waits. Omitted, they go at once.
+   */
+  ready?: () => Promise<void>;
 }
 
 // The stored id, or a new one saved for next time. Storage can throw (blocked
@@ -180,6 +205,36 @@ export function watchOnline(outbox: Pick<Outbox, "flush">, target: EventTarget):
   return () => target.removeEventListener("online", onOnline);
 }
 
+/** What leaving the page would lose, for the beforeunload warning. */
+export interface LeaveState {
+  /** An edit box holds a change it hasn't saved (unloading doesn't unmount it, so it can't save). */
+  editorDirty: boolean;
+  /** Uploads the server hasn't answered: they live in memory only. */
+  unsentUploads: number;
+  unsentEdits: number;
+  /** Unsent edits storage doesn't hold: the write is still running, or it failed. */
+  unsavedEdits: number;
+  /** false when the page runs on memory storage, which a reload loses. */
+  storageKeepsEdits: boolean;
+  /** The page is reloading itself (a server switch): nothing to ask. */
+  leavingOnPurpose: boolean;
+}
+
+/** Whether closing or reloading the tab should ask first. */
+export function warnOnLeave(s: LeaveState): boolean {
+  if (s.leavingOnPurpose) return false;
+  return s.editorDirty || s.unsentUploads > 0 || (s.storageKeepsEdits ? s.unsavedEdits : s.unsentEdits) > 0;
+}
+
+/**
+ * Whether a reload the person asked for (Reload on a new version) may skip the
+ * leave prompt: only when leaving wouldn't warn about something this page
+ * can't keep. Otherwise the browser asks, as it would for any reload.
+ */
+export function mayReloadSilently(s: LeaveState): boolean {
+  return !warnOnLeave({ ...s, leavingOnPurpose: false });
+}
+
 /** How long an explicit sign-out waits for unsent edits to go before it signs out anyway. */
 export const SIGN_OUT_FLUSH_MS = 3_000;
 
@@ -221,8 +276,14 @@ export function createEditing(deps: EditingDeps): Editing {
   const id = clientId(deps.prefs, random);
 
   const schedule = deps.schedule ?? platformSchedule;
-  // How many edits and uploads sign-out dropped; null while signed in.
+  // How many edits and uploads the end of the session left unsent; null while signed in.
   let discarded: number | null = null;
+  let lapsedEdits = 0;
+  let droppedUploads = 0;
+  // Set only by an explicit sign-out, which erases the storage: from then on
+  // it refuses every write. After an expiry nothing is erased, so a failed
+  // put is a real failure (an unsent edit's only copy).
+  let erased = false;
   const outbox = createOutbox({
     send: (batch) => sendMutations(api, id, batch),
     // Not reload(): a pull already in flight may predate the server's write.
@@ -238,8 +299,10 @@ export function createEditing(deps: EditingDeps): Editing {
     // After sign-out the storage is erased and refuses every write (the drops
     // discard() queues, a put still in flight); that refusal is expected.
     onStorageError: (e) => {
-      if (discarded === null) console.warn("outbox storage write failed", e);
+      if (!erased) console.warn("outbox storage write failed", e);
     },
+    initial: deps.initial,
+    ready: deps.ready,
   });
 
   // The store's PendingContext. The default list is kept through a resync's
@@ -262,8 +325,10 @@ export function createEditing(deps: EditingDeps): Editing {
   // notice, so the uploader needs no onDone here. An upload waits until the
   // base (the server's state) has its task, and is rechecked whenever the
   // store's tasks change: the pull that brings a new task notifies "tasks".
+  const ready = deps.ready;
   const uploads = createUploader({
-    send: deps.upload,
+    // Waits as the outbox does: a file for a saved task must not reach another server.
+    send: ready ? (req) => ready().then(() => deps.upload(req)) : deps.upload,
     pullAfter: () => loader.pullAfter(),
     sleep: (ms) => new Promise<void>((resolve) => void schedule(resolve, ms)),
     ready: (taskId) => store.baseTask(taskId) !== undefined,
@@ -292,13 +357,32 @@ export function createEditing(deps: EditingDeps): Editing {
   // signed-out screen reads it. endSession has already cleared and sealed the
   // store, and seal() drops the overlay, so discarding after it shows nothing
   // different on screen. Dropping the uploads also stops an upload whose send
-  // throws SignedOutError from being retried. The sync storage is erased
-  // after the count: the next account must not inherit this one's rows or
-  // outbox.
-  session.onSignedOut(() => {
-    discarded = outbox.discard() + uploads.drop();
-    deps.syncStorage.erase().catch((e: unknown) => console.warn("sync storage erase failed", e));
-  });
+  // throws SignedOutError from being retried.
+  // An explicit sign-out discards the edits and erases the sync storage after
+  // the count: the next account must not inherit this one's rows or outbox.
+  // An expired session is the same account's to resume: the outbox stops
+  // without a storage write, so its stored edits wait for the next sign-in,
+  // and only the rows are reset, so a reload before then can't show them.
+  const onEnded = (reason: SignOutReason) => {
+    if (reason === "signed_out") {
+      discarded = outbox.discard() + uploads.drop();
+      erased = true;
+      deps.syncStorage.erase().catch((e: unknown) => console.warn("sync storage erase failed", e));
+      return;
+    }
+    lapsedEdits = outbox.halt();
+    droppedUploads = uploads.drop();
+    discarded = lapsedEdits + droppedUploads;
+    // Safe against a put still in flight landing after it: reset deletes only
+    // rows, never mutations (storage.ts Commit), so the stored edits survive.
+    // complete: false, because a kept cursor over no rows would make the next
+    // start pull incrementally into an empty mirror; it does a full sync instead.
+    deps.syncStorage.commit({ reset: true, rows: [], complete: false }).catch((e: unknown) => console.warn("sync storage reset failed", e));
+  };
+  const stopListening = session.onSignedOut(onEnded);
+  // An end that came before this listener (a signed-out answer while storage
+  // opened) has already run the other listeners: run this one now.
+  if (session.signOutReason !== null) onEnded(session.signOutReason);
   // After sign-out an edit has nowhere to go (the store is sealed and the
   // outbox stopped); queuing it would only miscount what was lost.
   const guarded = { enqueue: (m: Parameters<Outbox["enqueue"]>[0]) => (discarded === null ? outbox.enqueue(m) : null) };
@@ -319,6 +403,7 @@ export function createEditing(deps: EditingDeps): Editing {
     outbox,
     uploads,
     unsent: () => outbox.unsent().length + uploads.unsent(),
+    unsaved: () => outbox.unsaved(),
     edits: createEdits(guarded, store, loader, {
       newSid: random,
       onNoteRefused: (sid, text) => notices.add({ op: "task.update", sid, error: "note_changed", ...recover(text) }),
@@ -328,5 +413,13 @@ export function createEditing(deps: EditingDeps): Editing {
     notices,
     refreshContext,
     discarded: () => discarded,
+    lapsed: () => lapsedEdits > 0,
+    lapsedEdits: () => lapsedEdits,
+    droppedUploads: () => droppedUploads,
+    handOver() {
+      stopListening();
+      outbox.halt();
+      return uploads.drop();
+    },
   };
 }

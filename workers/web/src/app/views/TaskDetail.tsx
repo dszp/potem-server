@@ -82,6 +82,7 @@ export function TaskDetail({
   myDay,
   stepOrder = false,
   uploads,
+  online = true,
   task,
   placeholder,
 }: {
@@ -103,6 +104,8 @@ export function TaskDetail({
   stepOrder?: boolean;
   /** The uploader, when the server takes uploads (canUploadAttachments); used only with `edits`. */
   uploads?: Uploader;
+  /** false while offline: adding, downloading and previewing files are refused (FilesCard). */
+  online?: boolean;
   task?: MirrorTask;
   placeholder?: ReactNode;
 }) {
@@ -166,6 +169,11 @@ export function TaskDetail({
   const addFiles = (files: Iterable<File>) => {
     if (!uploader) return;
     for (const f of files) {
+      if (!online) {
+        // Dropped on the pane: uploads are refused offline, not queued.
+        setRefused((prev) => [...prev, { key: ++refusedKey.current, taskId: t.id, name: f.name, reason: "offline" }]);
+        continue;
+      }
       const r = uploader.add(t.id, f);
       if ("refused" in r && r.refused !== "stopped") {
         const reason = r.refused;
@@ -332,6 +340,7 @@ export function TaskDetail({
           onAdd={uploader && addFiles}
           onDismissUpload={(sid) => uploads?.dismiss(sid)}
           onDismissRefused={(key) => setRefused((prev) => prev.filter((r) => r.key !== key))}
+          online={online}
         />
 
         {noteEditable ? (
@@ -418,6 +427,9 @@ export function TaskDetail({
   );
 }
 
+/** Shown beside the disabled Add file while offline (uploads are refused, not queued). */
+export const OFFLINE_ADD = "Connect to add files.";
+
 const noSubscribe = () => () => {};
 const NO_UPLOADS: readonly Upload[] = [];
 const noUploads = () => NO_UPLOADS;
@@ -442,6 +454,7 @@ export function FilesCard({
   onAdd,
   onDismissUpload,
   onDismissRefused,
+  online = true,
 }: {
   /** The URL a file's link points to. */
   attachmentUrl: (id: string) => string;
@@ -456,6 +469,8 @@ export function FilesCard({
   onAdd?: (files: Iterable<File>) => void;
   onDismissUpload: (sid: string) => void;
   onDismissRefused: (key: number) => void;
+  /** false: adding, downloading and previewing need the network, so they are refused. */
+  online?: boolean;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   if (links.length + attachments.length + uploads.length + refused.length === 0 && !onAdd) return null;
@@ -490,14 +505,14 @@ export function FilesCard({
               download={name}
               onClick={(e) => {
                 e.preventDefault();
-                (preview ?? onOpen)(a.id, name);
+                if (online) (preview ?? onOpen)(a.id, name);
               }}
             >
               {name}
             </a>
             {size !== null && <span className="file-size">{size}</span>}
             {preview && (
-              <button type="button" className="icon-button" aria-label={`Download ${name}`} onClick={() => onOpen(a.id, name)}>
+              <button type="button" className="icon-button" aria-label={`Download ${name}`} onClick={() => online && onOpen(a.id, name)}>
                 <DownloadIcon />
               </button>
             )}
@@ -509,6 +524,7 @@ export function FilesCard({
           </p>
         );
       })}
+      {!online && attachments.length > 0 && <p className="small hint">Opening a file needs a connection.</p>}
       {/* A live region, so a screen reader hears an upload fail. */}
       <div className="uploads" aria-live="polite">
         {uploads.map((u) => (
@@ -537,9 +553,16 @@ export function FilesCard({
       </div>
       {onAdd && (
         <>
-          <button type="button" className="detail-line detail-button" onClick={() => picker.current?.click()}>
+          <button
+            type="button"
+            className="detail-line detail-button"
+            disabled={!online}
+            title={online ? undefined : OFFLINE_ADD}
+            onClick={() => picker.current?.click()}
+          >
             <FileIcon /> Add file
           </button>
+          {!online && <p className="small hint">{OFFLINE_ADD}</p>}
           <input
             ref={picker}
             type="file"

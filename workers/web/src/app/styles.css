@@ -807,6 +807,7 @@ dialog.name-prompt .confirm-buttons { margin-top: 16px; }
   cursor: pointer;
 }
 .saving { padding: 4px 10px; background: var(--card); color: var(--text-2); font-size: 12px; }
+.saving .waiting { font-weight: 600; }
 
 /* ------------------------------------------------------------ drag */
 
@@ -924,3 +925,6 @@ dialog.name-prompt .confirm-buttons { margin-top: 16px; }
 .repeat-actions button[type="submit"] { background: var(--accent-default); border-color: var(--accent-default); color: #fff; }
 .repeat-actions button:disabled { opacity: 0.5; cursor: default; }
 @media (max-width: 700px) { .repeat-every input, .repeat-every select { font-size: 17px; } }
+
+/* The line under a disabled file control or the files: why it can't be used now. */
+.hint { margin: 4px 0 0; color: var(--text-2); }

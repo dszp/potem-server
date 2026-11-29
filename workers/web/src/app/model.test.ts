@@ -19,6 +19,7 @@ import {
   noticeText,
   uploadFailureText,
   editStatusText,
+  waitingText,
   reminderFromInput,
   reminderInputValue,
   noteText,
@@ -32,6 +33,9 @@ import {
   searchText,
   sidebarTree,
   taskRows,
+  droppedUploadsText,
+  lapsedEditsText,
+  signedOutLines,
   unsavedEditsText,
 } from "./model.ts";
 import { LinkedText } from "./views/LinkedText.tsx";
@@ -558,11 +562,58 @@ describe("reminder input", () => {
 });
 
 describe("editStatusText", () => {
-  it("says Saving while edits are unsent, and Offline when the browser is offline", () => {
-    expect(editStatusText(false, true)).toBeNull();
-    expect(editStatusText(false, false)).toBeNull();
-    expect(editStatusText(true, true)).toBe("Saving…");
-    expect(editStatusText(true, false)).toBe("Offline — changes will be sent when you reconnect.");
+  it("says Saving while edits are unsent and the server is reachable", () => {
+    expect(editStatusText(false, "online", true)).toBeNull();
+    expect(editStatusText(true, "online", true)).toBe("Saving…");
+  });
+
+  it("says edits are saved while offline, with or without unsent edits", () => {
+    const text = "Offline. Edits are saved and will be sent when you reconnect.";
+    expect(editStatusText(false, "offline", true)).toBe(text);
+    expect(editStatusText(true, "offline", true)).toBe(text);
+  });
+
+  it("says the server isn't answering, in its own words, when only the server is down", () => {
+    const text = "The server isn't answering. Edits are saved and will be sent when it does.";
+    expect(editStatusText(false, "server", true)).toBe(text);
+    expect(editStatusText(true, "server", true)).toBe(text);
+  });
+});
+
+describe("editStatusText without storage", () => {
+  it("doesn't say edits are saved when a reload would lose them", () => {
+    expect(editStatusText(true, "offline", false)).toBe("Offline. Edits will be sent when you reconnect.");
+    expect(editStatusText(false, "offline", false)).toBe("Offline. Edits will be sent when you reconnect.");
+    expect(editStatusText(true, "server", false)).toBe("The server isn't answering. Edits will be sent when it does.");
+    expect(editStatusText(true, "online", false)).toBe("Saving…");
+  });
+});
+
+describe("signedOutLines", () => {
+  const base = { lapsedEdits: 0, droppedUploads: 0, discarded: null, discardedSaved: false };
+
+  it("an expired session says how many edits wait for the next sign-in, and the files that were lost", () => {
+    expect(signedOutLines({ ...base, reason: "expired", lapsedEdits: 2, droppedUploads: 1, discarded: 3 })).toEqual([
+      "Sign in to send 2 edits.",
+      "1 file wasn't uploaded.",
+    ]);
+  });
+
+  it("after Sign out on the expired screen, the kept edits count as not saved", () => {
+    expect(signedOutLines({ ...base, reason: "expired", lapsedEdits: 2, discarded: 2, discardedSaved: true })).toEqual(["2 changes weren't saved."]);
+  });
+
+  it("an explicit sign-out counts what it discarded", () => {
+    expect(signedOutLines({ ...base, reason: "signed_out", discarded: 1 })).toEqual(["1 change wasn't saved."]);
+    expect(signedOutLines({ ...base, reason: "signed_out", discarded: 0 })).toEqual([]);
+  });
+});
+
+describe("waitingText", () => {
+  it("counts the edits waiting, and says nothing for none", () => {
+    expect(waitingText(0)).toBeNull();
+    expect(waitingText(1)).toBe("1 waiting");
+    expect(waitingText(12)).toBe("12 waiting");
   });
 });
 
@@ -714,6 +765,28 @@ describe("moveTargets", () => {
   it("leaves out a group whose only list is the task's own", () => {
     const only = storeOf(group("G", { name: "G", sort_key: null }), list("A", { name: "A", group_id: "G" }), list("B", { name: "B" }));
     expect(moveTargets(sidebarTree(only), "A")).toEqual([{ kind: "list", id: "B", label: "B" }]);
+  });
+});
+
+describe("droppedUploadsText", () => {
+  it("counts the uploads that were lost, singular for one", () => {
+    expect(droppedUploadsText(1)).toBe("1 file wasn't uploaded.");
+    expect(droppedUploadsText(2)).toBe("2 files weren't uploaded.");
+  });
+
+  it("is null when none were", () => {
+    expect(droppedUploadsText(0)).toBeNull();
+  });
+});
+
+describe("lapsedEditsText", () => {
+  it("tells the person to sign in to send the edits, singular for one", () => {
+    expect(lapsedEditsText(1)).toBe("Sign in to send 1 edit.");
+    expect(lapsedEditsText(3)).toBe("Sign in to send 3 edits.");
+  });
+
+  it("is null when nothing is waiting", () => {
+    expect(lapsedEditsText(0)).toBeNull();
   });
 });
 

@@ -62,7 +62,27 @@ type Checked = { ok: true; cfg: BffConfig; icon: Icon; fetchFn: Fetch } | { ok: 
 // The icon files at the site root are the blue set; a teal deployment serves
 // the same names from public/icons/teal/, so index.html and the sidebar logo
 // never need to know which deployment they are on.
-const ICON_FILES = new Set(["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png"]);
+// The manifest's icon-192.png and icon-512.png are in the set for the same reason.
+const ICON_FILES = new Set(["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"]);
+
+// The service worker script and the list of files it caches must be revalidated
+// on every load, or a deploy waits on the browser's HTTP cache before the page
+// sees an update. Types are set here, not left to the asset host's guess: a
+// service worker script with a non-JavaScript type is refused by the browser.
+const ASSET_HEADERS: Record<string, Record<string, string>> = {
+  "/sw.js": { "cache-control": "no-cache", "content-type": "text/javascript; charset=utf-8" },
+  "/sw-assets.json": { "cache-control": "no-cache" },
+  "/manifest.webmanifest": { "content-type": "application/manifest+json" },
+};
+
+/** `res` with the fixed headers for its path, when it has some. Copied: ASSETS headers are immutable. */
+function withAssetHeaders(res: Response, pathname: string): Response {
+  const fixed = ASSET_HEADERS[pathname];
+  if (!fixed) return res;
+  const headers = new Headers(res.headers);
+  for (const [k, v] of Object.entries(fixed)) headers.set(k, v);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
 
 /** An https origin with no path, query or userinfo; plain http only for loopback. */
 function originOf(value: unknown): string | null {
@@ -178,7 +198,7 @@ export async function handleRequest(req: Request, env: Env, sockets: SocketRunti
     teal.pathname = `/icons/teal${url.pathname}`;
     return withSecurityHeaders(await env.ASSETS.fetch(new Request(teal, req)), cfg, url.pathname);
   }
-  return withSecurityHeaders(await env.ASSETS.fetch(req), cfg, url.pathname);
+  return withSecurityHeaders(withAssetHeaders(await env.ASSETS.fetch(req), url.pathname), cfg, url.pathname);
 }
 
 export default {

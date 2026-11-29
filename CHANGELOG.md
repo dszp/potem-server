@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.21.2] – 2026-11-29
 
 ### Added
+- Web client: it now starts from saved data and keeps working offline. Tasks, lists and unsent edits are
+  stored in the browser in an encrypted IndexedDB database (one per server, sealed with a key made from the
+  session; the stored key can't be exported, though page script reads the key in the session answer while
+  the session is live). Reloading shows the saved tasks before the server answers, and an edit made offline
+  is kept and sent when the connection returns, with an offline line and a count of waiting edits. Signing
+  out deletes the database and its key, also when offline (the sign-out is then sent the next time the page
+  starts online); a session that merely expires keeps the unsent edits until the next sign-in to the same
+  server, or until Sign out on the expired screen, and signing in to a different server discards them. An
+  offline start past the saved session deadlines shows no tasks until the session answers. Only one tab is active at a time ("Potem is open in another tab",
+  with Use here to move to this one), and the app installs as a PWA whose service worker serves the app
+  shell with no network and never handles sign-in or API requests.
 - **The server logs each sync mutation.** `POST /api/v1/sync/mutations` writes one `mutation`
   log line per mutation with its `op`, `mutation_id`, `sid`, `status` and `error`, so what a
   client sent can be read back from the Workers logs. It logs no field values and not who

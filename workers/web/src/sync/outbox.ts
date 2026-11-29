@@ -24,6 +24,12 @@ export interface OutboxDeps {
   initial?: readonly StoredMutation[];
   /** A failed write; the outbox goes on as if it had succeeded. */
   onStorageError?(err: unknown): void;
+  /**
+   * Awaited at the start of each send run, before anything is sent: the page
+   * holds sending here until it knows which server the edits belong to.
+   * Edits still go to storage while it waits. Omitted, a run starts at once.
+   */
+  ready?(): Promise<void>;
 }
 
 export interface Rejection {
@@ -44,10 +50,24 @@ export interface Outbox {
   pending(): readonly Mutation[];
   /** Edits the server hasn't answered yet: what closing the tab or signing out would lose. */
   unsent(): readonly Mutation[];
+  /** How many unsent edits storage doesn't hold yet: the write is still running, or it failed. */
+  unsaved(): number;
   subscribe(fn: () => void): () => void;
   flush(): Promise<void>;
   /** Drops everything; returns how many edits were unsent. */
   discard(): number;
+  /**
+   * Stops the outbox for good and clears its memory without touching storage,
+   * so the stored edits survive to be restored later; returns how many edits
+   * were unsent. Fires no onRejected.
+   */
+  halt(): number;
+  /**
+   * Resolves once every storage write issued so far has finished (or failed),
+   * halted ones included: a page handing its database to another tab waits
+   * for it before closing, so no unsent edit is left unwritten. Never rejects.
+   */
+  stored(): Promise<void>;
   onRejected(fn: (m: Mutation, rejection: Rejection) => void): () => void;
   /** An applied edit some of whose fields the server skipped, because a newer edit had set them (§6). */
   onSuperseded(fn: (m: Mutation, fields: string[]) => void): () => void;
@@ -122,7 +142,7 @@ function utf8Bytes(s: string): number {
 //   A thrown send doesn't pull: the edits stay unsent and the retry's answer
 //   pulls.
 // - A signed-out error (from send or pull) stops the outbox for good. The
-//   unsent edits stay until discard(), so sign-out can say how many were lost.
+//   unsent edits stay until discard() or halt(), so the session's end can say how many were unsent.
 // - onRejected and onSuperseded fire only for mutations not discarded; a
 //   discard during a request silences the answer for what it dropped.
 // - flush() sends now, skipping any window or backoff timer. Called during a
@@ -142,6 +162,9 @@ function utf8Bytes(s: string): number {
 //   mutations queue with their ids, the applied ones wait in pending() for a
 //   pull. A window is set for them, as for an edit.
 //   That window sends restored edits without any user action.
+// - `ready`, when given, is awaited at the start of every run, before the
+//   writes wait and the first batch. flush() during that wait joins the run.
+//   A halt or a sign-out meanwhile still stops it: nothing is sent.
 export function createOutbox(deps: OutboxDeps): Outbox {
   const initial = deps.initial ?? [];
   let queue: readonly Mutation[] = initial.filter((s) => s.state === "unsent").map((s) => s.mutation);
@@ -166,6 +189,8 @@ export function createOutbox(deps: OutboxDeps): Outbox {
   const rejectWatchers = new Set<(m: Mutation, r: Rejection) => void>();
   const supersededWatchers = new Set<(m: Mutation, fields: string[]) => void>();
 
+  // Enqueued edits whose unsent put hasn't landed: still running, or failed.
+  const unstored = new Set<string>();
   // A listener that throws must not break the send loop or the other listeners.
   const each = <A extends unknown[]>(fns: Set<(...a: A) => void>, ...args: A) => {
     for (const fn of [...fns]) {
@@ -177,13 +202,19 @@ export function createOutbox(deps: OutboxDeps): Outbox {
     }
   };
   const changed = () => {
+    if (unstored.size > 0) {
+      // An edit that left the queue is the server's or gone: nothing left to lose.
+      const queued = new Set(queue.map((m) => m.id));
+      for (const id of unstored) if (!queued.has(id)) unstored.delete(id);
+    }
     shown = landed.length === 0 ? queue : [...landed, ...queue];
     each(watchers);
   };
 
-  const write = (c: Commit) => {
+  const write = (c: Commit, stored?: () => void) => {
     writes = writes
       .then(() => deps.storage.commit(c))
+      .then(stored)
       .catch((err: unknown) => {
         try {
           deps.onStorageError?.(err);
@@ -351,6 +382,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
   };
 
   const loop = async () => {
+    if (deps.ready) await deps.ready();
     while (!stopped && queue.length > 0) {
       // Send only what storage already holds. An edit enqueued during the wait
       // chains another write, so wait again until the chain stops growing.
@@ -441,13 +473,15 @@ export function createOutbox(deps: OutboxDeps): Outbox {
     enqueue(input) {
       const m: Mutation = { ...input, id: deps.random(), at: deps.now().toISOString() };
       queue = [...queue, m];
-      put([m], "unsent");
+      unstored.add(m.id);
+      write({ putMutations: [{ mutation: m, state: "unsent" }] }, () => unstored.delete(m.id));
       changed();
       if (!stopped && !run && (!timer || timerIsBackoff)) later(BATCH_WINDOW_MS, false);
       return m;
     },
     pending: () => shown,
     unsent: () => queue,
+    unsaved: () => (unstored.size === 0 ? 0 : queue.filter((m) => unstored.has(m.id)).length),
     subscribe(fn) {
       watchers.add(fn);
       return () => watchers.delete(fn);
@@ -468,6 +502,20 @@ export function createOutbox(deps: OutboxDeps): Outbox {
       if (had > 0) changed();
       return n;
     },
+    halt() {
+      const n = queue.length;
+      const had = n + landed.length;
+      stop();
+      failures = 0;
+      pullFailures = 0;
+      failedAnswers.clear();
+      epoch += 1;
+      queue = [];
+      landed = [];
+      if (had > 0) changed();
+      return n;
+    },
+    stored: () => writes,
     onRejected(fn) {
       rejectWatchers.add(fn);
       return () => rejectWatchers.delete(fn);

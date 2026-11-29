@@ -1,6 +1,8 @@
+import { IDBFactory } from "fake-indexeddb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
 import { UPLOAD_TIMEOUT_MS, REQUEST_TIMEOUT_MS } from "./api.ts";
+import { beginStart, readSavedStart } from "./start.ts";
 import { createWebHost } from "./web-host.ts";
 
 const json = (body: unknown, status = 200) =>
@@ -35,7 +37,13 @@ function eventTarget(listeners: Fake["listeners"]) {
   };
 }
 
-function setup(opts: { localStorage?: () => Storage; answer?: (url: string, init?: RequestInit) => Response } = {}) {
+function setup(
+  opts: {
+    localStorage?: () => Storage;
+    answer?: (url: string, init?: RequestInit) => Response;
+    indexedDB?: () => IDBFactory;
+  } = {},
+) {
   const fake: Fake = {
     fetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -71,6 +79,11 @@ function setup(opts: { localStorage?: () => Storage; answer?: (url: string, init
       if (opts.localStorage) return opts.localStorage();
       throw new Error("not set");
     },
+    get indexedDB(): IDBFactory {
+      if (opts.indexedDB) return opts.indexedDB();
+      throw new Error("not set");
+    },
+    crypto,
   } as unknown as Window & typeof globalThis;
   const host = createWebHost({ win, store: new MirrorStore() });
   return { host, fake };
@@ -243,6 +256,19 @@ describe("createWebHost", () => {
     expect(host.session.signedOut).toBe(true);
   });
 
+  it("session.signOutReason is null while signed in, signed_out after signOut, expired when the BFF ends it", async () => {
+    const out = setup();
+    expect(out.host.session.signOutReason).toBeNull();
+    const seen = vi.fn();
+    out.host.session.onSignedOut(seen);
+    await out.host.session.signOut();
+    expect(out.host.session.signOutReason).toBe("signed_out");
+    expect(seen).toHaveBeenCalledWith("signed_out");
+    const over = setup({ answer: () => json({ signed_in: false }) });
+    await over.host.session.ensureFresh();
+    expect(over.host.session.signOutReason).toBe("expired");
+  });
+
   it("session.signOut throws, still signed in, when the server refuses", async () => {
     const { host } = setup({ answer: () => json({ error: "nope" }, 500) });
     await expect(host.session.signOut()).rejects.toThrow();
@@ -272,7 +298,390 @@ describe("createWebHost", () => {
     expect(setup({ localStorage: () => ls }).host.prefs).toBe(ls);
   });
 
-  it("storage is an in-memory sync storage", () => {
-    expect(setup().host.storage).toBeDefined();
+});
+
+describe("createWebHost: openStorage", () => {
+  const DATA_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+  function memoryStorage(): Storage {
+    const map = new Map<string, string>();
+    return {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => void map.set(k, v),
+      removeItem: (k: string) => void map.delete(k),
+    } as unknown as Storage;
+  }
+
+  function storageSetup(over: { session?: () => Response; logout?: () => Response } = {}) {
+    const idb = new IDBFactory();
+    const ls = memoryStorage();
+    let session =
+      over.session ??
+      (() => {
+        const now = Math.floor(Date.now() / 1000);
+        return json({ signed_in: true, expires_at: now + 3600, idle_minutes: 60, refresh_at: now + 1800, now, data_key: DATA_KEY });
+      });
+    const { host, fake } = setup({
+      localStorage: () => ls,
+      indexedDB: () => idb,
+      answer: (url) => {
+        if (url === "/bff/session") return session();
+        if (url === "/bff/api/sync/info") return json({ server_id: "srv-w", timezone: "UTC", capabilities: {} });
+        if (url === "/auth/logout") return (over.logout ?? (() => json({})))();
+        return json({});
+      },
+    });
+    return { host, fake, idb, ls, setSession: (fn: () => Response) => (session = fn) };
+  }
+
+  const names = async (idb: IDBFactory) => (await idb.databases()).map((d) => d.name);
+  /** Waits for `check` to hold, up to a second. */
+  async function eventually(check: () => Promise<boolean>) {
+    for (let i = 0; i < 100; i++) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error("timed out");
+  }
+
+  it("opens potem-<server_id> with the session's data_key and remembers the server", async () => {
+    const { host, fake, idb, ls } = storageSetup();
+    const opened = await host.openStorage();
+    expect(opened.offline).toBe(false);
+    expect(opened.saved.rows).toEqual([]);
+    expect(await names(idb)).toEqual(["potem-srv-w"]);
+    expect(ls.getItem("potem.server_id")).toBe("srv-w");
+    expect(await opened.keyCheck).toEqual({ status: "same" });
+    expect(typeof opened.acknowledgeWrongServer).toBe("function");
+    expect(await opened.recheck()).toEqual({ status: "same" });
+    const urls = fake.fetch.mock.calls.map((c) => String(c[0]));
+    expect(urls.filter((u) => u === "/bff/session")).toHaveLength(1);
+    expect(urls).toContain("/bff/api/sync/info");
+  });
+
+  it("the next page opens the same database offline, before the network", async () => {
+    const first = storageSetup();
+    await (await first.host.openStorage()).storage.commit({ cursor: "c1", complete: true });
+    const { host, fake } = setup({
+      localStorage: () => first.ls,
+      indexedDB: () => first.idb,
+      answer: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    const opened = await host.openStorage();
+    expect(opened.offline).toBe(true);
+    expect(opened.saved.cursor).toBe("c1");
+    expect(fake.fetch.mock.calls.map((c) => String(c[0]))).not.toContain("/bff/api/sync/info");
+  });
+
+  it("an explicit sign-out deletes the database and forgets the server id", async () => {
+    const { host, idb, ls } = storageSetup();
+    await host.openStorage();
+    await host.session.signOut();
+    await eventually(async () => (await names(idb)).length === 0);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+  });
+
+  it("an explicit sign-out that gets no answer still deletes the database and forgets the server id", async () => {
+    const { host, idb, ls } = storageSetup({
+      logout: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await host.openStorage();
+    await host.session.signOut();
+    expect(host.session.signOutReason).toBe("signed_out");
+    // The cookie is still in the browser: the sign-out stays pending until the server hears it.
+    expect(host.session.signOutPending).toBe(true);
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
+    await eventually(async () => (await names(idb)).length === 0);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+  });
+
+  it("an answered sign-out leaves nothing pending", async () => {
+    const { host, ls } = storageSetup();
+    await host.openStorage();
+    await host.session.signOut();
+    expect(host.session.signOutPending).toBe(false);
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
+  });
+
+  /** A page whose prefs say a sign-out is pending; `logout` answers its POSTs. */
+  function pendingSetup(logout: () => Response) {
+    const s = storageSetup({ logout });
+    s.ls.setItem("potem.pending_logout", "1");
+    const calls = () => s.fake.fetch.mock.calls.map((c) => `${(c[1] as RequestInit | undefined)?.method ?? "GET"} ${String(c[0])}`);
+    return { ...s, calls };
+  }
+  const offline = () => {
+    throw new TypeError("Failed to fetch");
+  };
+
+  it("a pending flag makes the next start POST logout before any session read", async () => {
+    const { host, ls, calls, idb } = pendingSetup(() => json({ error: "signed_out" }, 401));
+    expect(await beginStart(host)).toEqual({ signedOut: "finished" });
+    expect(calls()).toEqual(["POST /auth/logout"]);
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
+    expect(host.session.signOutPending).toBe(false);
+    expect(await names(idb)).toEqual([]);
+  });
+
+  it("a start with the flag and no network neither reads the session nor opens storage", async () => {
+    const { host, ls, calls, idb } = pendingSetup(offline);
+    expect(await beginStart(host)).toEqual({ signedOut: "pending" });
+    expect(calls()).toEqual(["POST /auth/logout"]);
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
+    expect(await names(idb)).toEqual([]);
+  });
+
+  it("a start without the flag opens storage", async () => {
+    const { host } = storageSetup();
+    const begun = await beginStart(host);
+    expect("opened" in begun && begun.opened?.offline).toBe(false);
+  });
+
+  it("the flag clears after an answered logout, and stays after one that got no answer", async () => {
+    let answer: () => Response = offline;
+    const { host, ls } = pendingSetup(() => answer());
+    expect(await host.session.finishSignOut()).toBe(false);
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
+    answer = () => new Response(null, { status: 204 });
+    expect(await host.session.finishSignOut()).toBe(true);
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
+    // Nothing pending: nothing to send.
+    expect(await host.session.finishSignOut()).toBe(true);
+  });
+
+  for (const [label, answer] of [
+    ["a 503", () => new Response(null, { status: 503 })],
+    ["a 302", () => new Response(null, { status: 302, headers: { location: "https://access.example.com/" } })],
+    ["an opaque redirect", () => Object.defineProperties(new Response(null), { type: { value: "opaqueredirect" }, status: { value: 0 } })],
+    ["a 200 page that isn't the BFF's", () => new Response("<!doctype html>", { status: 200, headers: { "content-type": "text/html" } })],
+    ["a 401 without signed_out", () => json({ error: "unauthorized" }, 401)],
+    ["a 403", () => new Response(null, { status: 403 })],
+  ] as const) {
+    it(`${label} from the logout keeps the sign-out pending`, async () => {
+      const { host, ls } = pendingSetup(answer as () => Response);
+      expect(await host.session.finishSignOut()).toBe(false);
+      expect(ls.getItem("potem.pending_logout")).toBe("1");
+      expect(await beginStart(host)).toEqual({ signedOut: "pending" });
+    });
+  }
+
+  it("the BFF's 204 and a 401 signed_out clear the pending sign-out, and the POST doesn't follow redirects", async () => {
+    for (const answer of [() => new Response(null, { status: 204 }), () => json({ error: "signed_out" }, 401)]) {
+      const { host, ls, fake } = pendingSetup(answer);
+      expect(await host.session.finishSignOut()).toBe(true);
+      expect(ls.getItem("potem.pending_logout")).toBeNull();
+      expect((fake.fetch.mock.calls[0]![1] as RequestInit).redirect).toBe("manual");
+    }
+  });
+
+  it("the online event retries a pending sign-out, and tells the page", async () => {
+    let answer: () => Response = offline;
+    const { host, ls, fake, calls } = pendingSetup(() => answer());
+    const heard = vi.fn();
+    host.session.onSignOutPending(heard);
+    answer = () => new Response(null, { status: 204 });
+    for (const fn of fake.listeners.get("online") ?? []) fn(new Event("online"));
+    await eventually(async () => ls.getItem("potem.pending_logout") === null);
+    expect(calls()).toEqual(["POST /auth/logout"]);
+    expect(heard).toHaveBeenCalled();
+    // Nothing pending: a later online event sends nothing.
+    for (const fn of fake.listeners.get("online") ?? []) fn(new Event("online"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(calls()).toEqual(["POST /auth/logout"]);
+  });
+
+  it("an explicit sign-out also deletes the other potem- databases, and nothing else", async () => {
+    const { host, idb } = storageSetup();
+    await host.openStorage();
+    for (const name of ["potem-old-server", "potem-dev", "other-app", "potem-", "potem-bad_name"]) {
+      await new Promise<void>((resolve, reject) => {
+        const r = idb.open(name);
+        r.onsuccess = () => {
+          r.result.close();
+          resolve();
+        };
+        r.onerror = () => reject(r.error);
+      });
+    }
+    await host.session.signOut();
+    await eventually(async () => !(await names(idb)).includes("potem-old-server"));
+    expect((await names(idb)).sort()).toEqual(["other-app", "potem-", "potem-bad_name"]);
+  });
+
+  it("after an expiry, Sign out deletes the database and forgets the server id", async () => {
+    const { host, fake, idb, ls, setSession } = storageSetup();
+    await host.openStorage();
+    setSession(() => json({ signed_in: false }));
+    expect(await host.session.ensureFresh()).toBe(false);
+    expect(host.session.signOutReason).toBe("expired");
+    await host.session.discardSaved();
+    expect(await names(idb)).toEqual([]);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+    expect(fake.fetch.mock.calls.map((c) => `${(c[1] as RequestInit | undefined)?.method ?? "GET"} ${String(c[0])}`)).toContain("POST /auth/logout");
+  });
+
+  it("after an expiry, Sign out deletes the database even when the server can't be reached", async () => {
+    const { host, idb, ls, setSession } = storageSetup({
+      logout: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await host.openStorage();
+    setSession(() => json({ signed_in: false }));
+    await host.session.ensureFresh();
+    await host.session.discardSaved();
+    expect(await names(idb)).toEqual([]);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
+    expect(host.session.signOutPending).toBe(true);
+  });
+
+  it("close() waits for a sign-out in flight, which then deletes the database", async () => {
+    let answerLogout = (_r: Response) => {};
+    const logout = new Promise<Response>((r) => (answerLogout = r));
+    const { host, idb, ls } = storageSetup({ logout: () => logout as unknown as Response });
+    const opened = await host.openStorage();
+    const signingOut = host.session.signOut();
+    let closed = false;
+    const closing = opened.close().then(() => (closed = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closed).toBe(false);
+    answerLogout(json({}));
+    await signingOut;
+    await closing;
+    // Deleted by the sign-out before close() resolved, not left for the next tab to open.
+    expect(await names(idb)).toEqual([]);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+  });
+
+  it("close() keeps the database and the server id for the next tab", async () => {
+    const { host, idb, ls } = storageSetup();
+    const opened = await host.openStorage();
+    await opened.close();
+    await expect(opened.storage.load()).rejects.toThrow();
+    expect(await names(idb)).toEqual(["potem-srv-w"]);
+    expect(ls.getItem("potem.server_id")).toBe("srv-w");
+  });
+
+  it("a sign-out another tab announces after close() leaves the database alone", async () => {
+    const { host, idb } = storageSetup();
+    const opened = await host.openStorage();
+    await opened.close();
+    const otherTab = new BroadcastChannel("potem-session");
+    otherTab.postMessage({ type: "signed_out", reason: "signed_out" });
+    await eventually(async () => host.session.signOutReason === "signed_out");
+    otherTab.close();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await names(idb)).toEqual(["potem-srv-w"]);
+  });
+
+  it("an expired session keeps the database and the server id", async () => {
+    const { host, idb, ls, setSession } = storageSetup();
+    await host.openStorage();
+    setSession(() => json({ signed_in: false }));
+    expect(await host.session.ensureFresh()).toBe(false);
+    expect(host.session.signOutReason).toBe("expired");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await names(idb)).toEqual(["potem-srv-w"]);
+    expect(ls.getItem("potem.server_id")).toBe("srv-w");
+  });
+
+  it("saves the session's deadlines to storage while the app watches it", async () => {
+    const { host } = storageSetup();
+    const opened = await host.openStorage();
+    const stop = host.session.watch();
+    const saved = JSON.parse((await opened.storage.meta("deadlines")) ?? "null") as { endsAt: number; idleEnd: number; idleMs: number };
+    expect(saved.idleMs).toBe(60 * 60_000);
+    expect(saved.idleEnd).toBeGreaterThan(Date.now());
+    stop();
+  });
+
+  it("an offline open starts from the saved deadlines, and activity moves the saved idle end", async () => {
+    const first = storageSetup();
+    const opened1 = await first.host.openStorage();
+    const idleMs = 60 * 60_000;
+    const lastActivity = Date.now() - 20 * 60_000;
+    await opened1.storage.setMeta("deadlines", JSON.stringify({ endsAt: Date.now() + 3600_000, idleEnd: lastActivity + idleMs, idleMs }));
+    const { host, fake } = setup({
+      localStorage: () => first.ls,
+      indexedDB: () => first.idb,
+      answer: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    const opened = await host.openStorage();
+    expect(opened.offline).toBe(true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stop = host.session.watch();
+    const read = async () => (JSON.parse((await opened.storage.meta("deadlines")) ?? "null") as { idleEnd: number }).idleEnd;
+    expect(await read()).toBeLessThan(Date.now() + idleMs - 15 * 60_000); // not yet moved by this page
+    for (const fn of fake.listeners.get("pointerdown") ?? []) fn(new Event("pointerdown"));
+    await eventually(async () => (await read()) >= Date.now() + idleMs - 1000);
+    stop();
+  });
+
+  it("a start whose saved deadlines passed but whose session answers signed in is not lapsed, and its outbox is re-keyed", async () => {
+    const first = storageSetup();
+    const opened1 = await first.host.openStorage();
+    const mutation = { id: "m1", at: "2026-11-29T09:00:00.000Z", op: "task.update", sid: "t1", fields: { title: "Kept" } } as never;
+    await opened1.storage.commit({ rows: [{ kind: "list", id: "l1", seq: 1, deleted: false, data: { name: "L" } } as never], cursor: "c1", complete: true, putMutations: [{ mutation, state: "unsent" }] });
+    const past = Date.now() - 1000;
+    await opened1.storage.setMeta("deadlines", JSON.stringify({ endsAt: past, idleEnd: past, idleMs: 60_000 }));
+
+    // The next page: the person signed in again, so the session carries a new data_key.
+    const NEW_KEY = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+    const { host } = setup({
+      localStorage: () => first.ls,
+      indexedDB: () => first.idb,
+      answer: (url) => {
+        const now = Math.floor(Date.now() / 1000);
+        if (url === "/bff/session") return json({ signed_in: true, expires_at: now + 3600, idle_minutes: 60, refresh_at: now + 1800, now, data_key: NEW_KEY });
+        if (url === "/bff/api/sync/info") return json({ server_id: "srv-w", timezone: "UTC", capabilities: {} });
+        return json({});
+      },
+    });
+    const opened = await host.openStorage();
+    expect(opened.offline).toBe(true);
+    const start = await readSavedStart(opened, Date.now());
+    expect(start.lapsed).toBe(false);
+    expect(start.saved).toBeUndefined();
+    expect(start.outbox?.map((m) => m.mutation.id)).toEqual(["m1"]);
+    expect(host.session.signOutReason).toBeNull();
+    expect(await opened.keyCheck).toEqual({ status: "rekeyed" });
+    // Readable under the new key, without the rows or the earlier sign-in's deadlines.
+    const stored = await opened.storage.load();
+    expect(stored.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
+    expect(stored.rows).toEqual([]);
+    expect(await opened.storage.meta("deadlines")).toBeNull();
+  });
+
+  it("expire() ends the session as expired without telling the other tabs", async () => {
+    const { host } = setup();
+    const heard: unknown[] = [];
+    const other = new BroadcastChannel("potem-session");
+    other.addEventListener("message", (e) => heard.push(e.data));
+    host.session.expire();
+    await new Promise((r) => setTimeout(r, 30));
+    other.close();
+    expect(host.session.signOutReason).toBe("expired");
+    expect(heard).toEqual([]);
+  });
+
+  it("rejects when /bff/session can't be reached and nothing is stored", async () => {
+    const { host } = storageSetup({
+      session: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await expect(host.openStorage()).rejects.toThrow();
+  });
+
+  it("rejects when IndexedDB is unavailable", async () => {
+    const { host } = setup({ localStorage: () => memoryStorage(), indexedDB: () => undefined as unknown as IDBFactory });
+    await expect(host.openStorage()).rejects.toThrow();
   });
 });

@@ -19,12 +19,17 @@
 //
 // Signing out happens once per page: the mirror is cleared and sealed (no
 // later page applies), the other tabs are
-// told on BroadcastChannel("potem-session"), and the listeners run. A tab that
+// told on BroadcastChannel("potem-session"), and the listeners run. The end
+// carries a reason: "signed_out" only for the person's own sign-out (logout(),
+// here or in another tab), "expired" for everything else, which keeps unsent
+// edits in storage. A tab that
 // hears it from another does the same without posting again. A page that
 // signed out stays signed out: signing in again is a navigation to
 // /auth/login, which loads a fresh page.
 
 import type { MirrorStore } from "../sync/store.ts";
+import { NetworkError, type SignOutReason, noAnswer } from "./host.ts";
+import type { Deadlines } from "./offline.ts";
 
 /** GET /bff/session. Times are epoch seconds on the BFF's clock; `now` is that clock when it answered. */
 export type SessionInfo =
@@ -48,10 +53,22 @@ export interface SessionClient {
    * only watchSession sends it, after user activity.
    */
   current(opts?: { activity?: boolean }): Promise<SessionInfo>;
+  /**
+   * The data_key from the last signed-in current(): the key the web app's
+   * storage is sealed under. null before one and once the session has ended.
+   */
+  dataKey(): string | null;
   /** The deadlines from the last signed-in current(), or null before one. */
   limits(): SessionLimits | null;
   /** Calls `cb` whenever limits() changes. Returns an unsubscribe. */
   onLimits(cb: () => void): () => void;
+  /**
+   * For a page that started offline: takes the deadlines the last page saved
+   * (offline.ts) as the session's limits and last activity, so the page
+   * enforces them and keeps them current without a BFF answer. Does nothing
+   * once a real answer set the limits, which replace the seed.
+   */
+  seedLimits(d: Deadlines): void;
   /**
    * current(), then a refresh when the access token is due. true when the
    * session is usable. Throws when the BFF can't be reached.
@@ -74,12 +91,26 @@ export interface SessionClient {
    * a network error) throws: the session may still be fine.
    */
   refreshOnce(opts?: { force?: boolean }): Promise<boolean>;
-  /** POST /auth/logout, then the signed-out flow. Throws, still signed in, when the server refuses. */
+  /**
+   * POST /auth/logout, then the signed-out flow with reason "signed_out". A
+   * POST that gets no answer still runs it, so this device keeps nothing, and
+   * sets signedOutLocally. Throws, still signed in, when the server answers
+   * with a refusal.
+   */
   logout(): Promise<void>;
-  /** Runs the signed-out flow; later calls do nothing. */
-  markSignedOut(): void;
+  /** true when the sign-out got no answer: this device's data is gone, the server's session may not be (web-host.ts keeps it pending). */
+  readonly signedOutLocally: boolean;
+  /**
+   * Runs the signed-out flow with `reason`; later calls do nothing, so the
+   * first reason wins. The other tabs are told unless `broadcast` is false,
+   * or the limits are the seed's (seedLimits): an end guessed from this
+   * device's clock isn't theirs to share.
+   */
+  markSignedOut(reason?: SignOutReason, opts?: { broadcast?: boolean }): void;
   readonly signedOut: boolean;
-  onSignedOut(cb: () => void): () => void;
+  /** null while signed in. */
+  readonly signOutReason: SignOutReason | null;
+  onSignedOut(cb: (reason: SignOutReason) => void): () => void;
 }
 
 export interface SessionOptions {
@@ -90,7 +121,7 @@ export interface SessionOptions {
   channel?: BroadcastChannel | null;
 }
 
-const SIGNED_OUT_MESSAGE = { type: "signed_out" } as const;
+const SIGNED_OUT = "signed_out";
 const ACTIVITY_MESSAGE = { type: "activity" } as const;
 /** Activity is told to the other tabs at most this often. */
 const ACTIVITY_BROADCAST_MS = 5_000;
@@ -111,30 +142,40 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
   const { store } = opts;
   const locks = opts.locks === undefined ? defaultLocks() : opts.locks;
   const channel = opts.channel === undefined ? defaultChannel() : opts.channel;
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(reason: SignOutReason) => void>();
   const inflight = new Map<boolean, Promise<boolean>>();
   const limitListeners = new Set<() => void>();
-  let signedOut = false;
+  let signOutReason: SignOutReason | null = null;
+  // A logout is in flight: any end of the session meanwhile is the person's
+  // own sign-out, whichever request noticed it first.
+  let loggingOut = false;
   let limits: SessionLimits | null = null;
+  // The limits come from the last page's saved deadlines, not a BFF answer: an end judged from them is this device's guess.
+  let seeded = false;
+  let dataKey: string | null = null;
   let lastActivity = Date.now();
   let lastBroadcast = 0;
   let lastContact = 0;
+  let signedOutLocally = false;
 
   const underLock = <T,>(cb: () => Promise<T>): Promise<T> => (locks ? locks.request(LOCK, cb) : cb());
 
-  function endSession(broadcast: boolean): void {
-    if (signedOut) return;
-    signedOut = true;
+  function endSession(broadcast: boolean, reason: SignOutReason): void {
+    if (signOutReason !== null) return;
+    if (loggingOut) reason = "signed_out";
+    signOutReason = reason;
+    dataKey = null;
     store.clear();
     store.seal();
-    if (broadcast) channel?.postMessage(SIGNED_OUT_MESSAGE);
-    for (const cb of [...listeners]) cb();
+    if (broadcast) channel?.postMessage({ type: SIGNED_OUT, reason });
+    for (const cb of [...listeners]) cb(reason);
   }
 
   channel?.addEventListener("message", (e: MessageEvent) => {
-    const data = e.data as { type?: unknown } | null;
+    const data = e.data as { type?: unknown; reason?: unknown } | null;
     if (typeof data !== "object" || data === null) return;
-    if (data.type === SIGNED_OUT_MESSAGE.type) endSession(false);
+    // A message without a valid reason is an expiry: it can't discard another tab's edits.
+    if (data.type === SIGNED_OUT) endSession(false, data.reason === "signed_out" ? "signed_out" : "expired");
     else if (data.type === ACTIVITY_MESSAGE.type) lastActivity = Date.now();
   });
 
@@ -147,19 +188,22 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
       refreshAt: info.refresh_at * 1000 - offsetMs,
       idleMs: info.idle_minutes * 60_000,
     };
+    seeded = false;
     for (const cb of [...limitListeners]) cb();
   }
 
   async function post(force: boolean): Promise<boolean> {
     const headers: Record<string, string> = force ? { ...CSRF_HEADER, "x-potem-force": "1" } : CSRF_HEADER;
-    const res = await fetchFn("/bff/session/refresh", { method: "POST", headers });
+    const res = await fetchFn("/bff/session/refresh", { method: "POST", headers }).catch((e: unknown) => {
+      throw noAnswer(e);
+    });
     if (res.status === 204) {
       lastContact = Date.now();
       return true;
     }
     const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
     if (res.status === 401 && body?.error === "signed_out") {
-      endSession(true);
+      endSession(true, "expired");
       return false;
     }
     throw new Error(`session refresh failed: ${res.status}${typeof body?.error === "string" ? ` ${body.error}` : ""}`);
@@ -167,24 +211,29 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
 
   async function current({ activity = false } = {}): Promise<SessionInfo> {
     const res = await underLock(() =>
-      activity ? fetchFn("/bff/session", { headers: ACTIVITY_HEADER }) : fetchFn("/bff/session"),
+      (activity ? fetchFn("/bff/session", { headers: ACTIVITY_HEADER }) : fetchFn("/bff/session")).catch((e: unknown) => {
+        throw noAnswer(e);
+      }),
     );
     if (!res.ok) throw new Error(`session check failed: ${res.status}`);
     const info = (await res.json()) as SessionInfo;
     if (info.signed_in !== true) {
-      endSession(true);
+      endSession(true, "expired");
       return { signed_in: false };
     }
     lastContact = Date.now();
+    // An answer that arrives after the session ended (another tab's sign-out
+    // meanwhile) doesn't bring the key back.
+    if (signOutReason === null) dataKey = info.data_key;
     setLimits(info, Date.now());
     return info;
   }
 
   function refreshOnce({ force = false } = {}): Promise<boolean> {
-    if (signedOut) return Promise.resolve(false);
+    if (signOutReason !== null) return Promise.resolve(false);
     let p = inflight.get(force);
     if (!p) {
-      p = underLock(() => (signedOut ? Promise.resolve(false) : post(force))).finally(() => inflight.delete(force));
+      p = underLock(() => (signOutReason !== null ? Promise.resolve(false) : post(force))).finally(() => inflight.delete(force));
       inflight.set(force, p);
     }
     return p;
@@ -196,9 +245,20 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
 
     limits: () => limits,
 
+    dataKey: () => dataKey,
+
     onLimits(cb) {
       limitListeners.add(cb);
       return () => limitListeners.delete(cb);
+    },
+
+    seedLimits(d) {
+      if (limits !== null || signOutReason !== null) return;
+      // No refresh is due: refreshAt is never, since refreshing needs the BFF.
+      limits = { endsAt: d.endsAt, refreshAt: Infinity, idleMs: d.idleMs };
+      seeded = true;
+      lastActivity = Math.min(Date.now(), d.idleEnd - d.idleMs);
+      for (const cb of [...limitListeners]) cb();
     },
 
     async ensureFresh() {
@@ -223,15 +283,39 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     },
 
     async logout() {
-      const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER });
-      if (!res.ok) throw new Error(`sign-out failed: ${res.status}`);
-      endSession(true);
+      loggingOut = true;
+      try {
+        const res = await fetchFn("/auth/logout", { method: "POST", headers: CSRF_HEADER }).catch((e: unknown) => {
+          throw noAnswer(e);
+        });
+        if (!res.ok) throw new Error(`sign-out failed: ${res.status}`);
+      } catch (e) {
+        // No answer (offline): the person asked to sign out, so this device
+        // keeps nothing; the server's session ends at its own deadline, or at
+        // the next sign-out that reaches it.
+        if (e instanceof NetworkError) {
+          signedOutLocally = signOutReason === null;
+          endSession(true, "signed_out");
+          return;
+        }
+        loggingOut = false;
+        throw e;
+      }
+      endSession(true, "signed_out");
     },
 
-    markSignedOut: () => endSession(true),
+    get signedOutLocally() {
+      return signedOutLocally;
+    },
+
+    markSignedOut: (reason = "expired", opts) => endSession(opts?.broadcast !== false && !seeded, reason),
 
     get signedOut() {
-      return signedOut;
+      return signOutReason !== null;
+    },
+
+    get signOutReason() {
+      return signOutReason;
     },
 
     onSignedOut(cb) {
@@ -293,12 +377,33 @@ export function watchSession(
     doc: EventTarget & { visibilityState: DocumentVisibilityState };
     /** Receives pageshow. */
     win: EventTarget;
+    /**
+     * Saves the deadlines for an offline start. Called when watching starts,
+     * on each limits change (at most once a minute) and with every activity
+     * report, before it goes out: activity offline still moves the idle end.
+     */
+    saveDeadlines?: (d: Deadlines) => void;
   },
 ): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let refreshing = false;
   let lastRefreshTry = -Infinity;
+
+  let lastSave = -Infinity;
+  let lastSavedEnd = Infinity;
+  const saveDeadlines = (throttled: boolean) => {
+    const limits = session.limits();
+    if (!env.saveDeadlines || !limits || stopped || session.signedOut) return;
+    const now = Date.now();
+    // An earlier absolute end is saved at once (more than the BFF-clock
+    // rounding): waiting could lose it to an offline start.
+    const earlier = limits.endsAt < lastSavedEnd - 1000;
+    if (throttled && !earlier && now - lastSave < ACTIVITY_INTERVAL_MS) return;
+    lastSave = now;
+    lastSavedEnd = limits.endsAt;
+    env.saveDeadlines({ endsAt: limits.endsAt, idleEnd: session.lastActivity + limits.idleMs, idleMs: limits.idleMs });
+  };
 
   // Trailing edge: activity inside the minute after a report waits for its
   // end rather than being dropped.
@@ -308,6 +413,7 @@ export function watchSession(
     reportTimer = undefined;
     if (stopped || session.signedOut) return;
     lastReport = Date.now();
+    saveDeadlines(false); // before the request: offline, it fails
     session.current({ activity: true }).catch((e: unknown) => console.warn("session check failed", e));
   };
   const checkServer = () => {
@@ -325,7 +431,7 @@ export function watchSession(
     if (!limits) return;
     const now = Date.now();
     if (now >= limits.endsAt || now - session.lastActivity >= limits.idleMs) {
-      session.markSignedOut();
+      session.markSignedOut("expired");
       return;
     }
     // Without activity since the last contact, no refresh: the next activity
@@ -377,7 +483,11 @@ export function watchSession(
   for (const type of ACTIVITY_EVENTS) env.target.addEventListener(type, onActivity, { passive: true });
   env.doc.addEventListener("visibilitychange", onVisible);
   env.win.addEventListener("pageshow", onPageShow);
-  const stopLimits = session.onLimits(check);
+  const stopLimits = session.onLimits(() => {
+    saveDeadlines(true);
+    check();
+  });
+  saveDeadlines(true);
   check();
   return () => {
     stopped = true;
