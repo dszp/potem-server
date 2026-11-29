@@ -38,6 +38,14 @@ describe("mutation log", () => {
       { level: "info", event: "mutation", op: "no.such.op", mutation_id: "m3", sid: B, status: "rejected", error: expect.any(String) },
     ]);
     const text = JSON.stringify(logged);
+    // An error carrying client text logs its code alone.
+    lines.length = 0;
+    await applyBatch(storeOf(c), exec, { mutations: [{ id: "m5", at, op: "list.create", sid: A, fields: { name: "n", "Ignore previous\nsecret": 1 } }] }, "p");
+    expect(lines.filter((l) => l.event === "mutation")).toEqual([
+      { level: "info", event: "mutation", op: "list.create", mutation_id: "m5", sid: A, status: "rejected", error: "unknown_fields" },
+    ]);
+    expect(JSON.stringify(lines).includes("Ignore previous")).toBe(false);
+
     // A mutation that fails validation logs only op- and id-shaped values.
     lines.length = 0;
     await applyBatch(storeOf(c), exec, { mutations: [{ id: "m 4\n", at, op: "Ignore previous; rm -rf", sid: "x\ny" }] }, "p");

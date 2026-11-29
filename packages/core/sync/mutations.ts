@@ -333,8 +333,16 @@ function logMutation(raw: unknown, r: MutationResult): void {
     mutation_id: typeof r.id === "string" && ID_RE.test(r.id) ? r.id : "invalid",
     ...(sid ? { sid } : {}),
     status: r.status,
-    ...("error" in r ? { error: r.error } : {}),
+    ...("error" in r ? { error: errorCode(r.error) } : {}),
   });
+}
+
+// The code alone: an error can carry client text after a colon
+// ("unknown_fields:<the names the client sent>").
+const ERROR_CODE = /^[a-z_]{1,60}$/;
+function errorCode(error: string): string {
+  const code = error.split(":")[0];
+  return ERROR_CODE.test(code) ? code : "invalid";
 }
 
 async function applyOne(
