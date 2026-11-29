@@ -58,7 +58,7 @@ describe("applyStandalone: steps", () => {
     expect(feedTask(core).steps[0]).toMatchObject({ checked: false, checked_at: null });
 
     await core.applyStandalone({ op: "step.order", step: "step-example-1", order: "2026-11-28T11:00:00Z" });
-    expect(feedTask(core).steps[0].order).toBe("2026-11-28T11:00:00Z");
+    expect(feedTask(core).steps[0].order).toBe("2026-11-28T11:00:00.0000000Z");
 
     const c1 = pull(core, null).cursor;
     expect(await core.applyStandalone({ op: "step.delete", step: "step-example-1" })).toEqual({ ok: true, key: "step-example-1" });
@@ -99,11 +99,11 @@ describe("applyStandalone: My Day", () => {
   it("myday writes only the keys given", async () => {
     const core = await index();
     await core.applyStandalone({ op: "myday", task: "task-example-1", committed_order: "2026-11-28T05:58:49Z" });
-    expect(feedTask(core).my_day).toEqual({ committed_day: null, committed_order: "2026-11-28T05:58:49Z", postponed_day: null });
+    expect(feedTask(core).my_day).toEqual({ committed_day: null, committed_order: "2026-11-28T05:58:49.0000000Z", postponed_day: null });
     await core.applyStandalone({ op: "myday", task: "task-example-1", committed_day: "2026-11-28" });
-    expect(feedTask(core).my_day).toEqual({ committed_day: "2026-11-28", committed_order: "2026-11-28T05:58:49Z", postponed_day: null });
+    expect(feedTask(core).my_day).toEqual({ committed_day: "2026-11-28", committed_order: "2026-11-28T05:58:49.0000000Z", postponed_day: null });
     await core.applyStandalone({ op: "myday", task: "task-example-1", committed_day: null, postponed_day: "2026-11-28" });
-    expect(feedTask(core).my_day).toEqual({ committed_day: null, committed_order: "2026-11-28T05:58:49Z", postponed_day: "2026-11-28" });
+    expect(feedTask(core).my_day).toEqual({ committed_day: null, committed_order: "2026-11-28T05:58:49.0000000Z", postponed_day: "2026-11-28" });
     expect(await core.applyStandalone({ op: "myday", task: "nope" })).toMatchObject({ ok: false, reason: "not_found" });
   });
 });

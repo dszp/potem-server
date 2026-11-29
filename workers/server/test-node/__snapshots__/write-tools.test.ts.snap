@@ -33,7 +33,7 @@ exports[`My Day and manual-order write tools > adds to and removes from My Day w
 exports[`My Day and manual-order write tools > adds to and removes from My Day with the cache write-through 2`] = `
 {
   "committed_day": "2026-11-24",
-  "committed_order": "2026-11-24T15:00:00.000Z",
+  "committed_order": "2026-11-24T15:00:00.0000000Z",
 }
 `;
 
@@ -226,7 +226,7 @@ exports[`My Day and manual-order write tools > reorder_my_day_task orders agains
 exports[`My Day and manual-order write tools > reorder_my_day_task orders against the cached day 2`] = `
 {
   "committed_day": "2026-11-24",
-  "committed_order": "2026-11-24T11:30:00Z",
+  "committed_order": "2026-11-24T11:30:00.0000000Z",
 }
 `;
 

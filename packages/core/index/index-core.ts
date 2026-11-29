@@ -6,6 +6,7 @@ import {
   type TodoTask,
   type TodoTaskList,
 } from "../graph/types";
+import { normalizeOrderOrNull } from "../util/order-format";
 import { coalescing } from "../sync/coalesce";
 import {
   loadTokens,
@@ -831,7 +832,10 @@ export class IndexCore implements TokenProvider {
     for (const k of keys) {
       if (Object.prototype.hasOwnProperty.call(patch, k)) {
         sets.push(`${k} = ?`);
-        bind.push(patch[k] ?? null);
+        const v = patch[k] ?? null;
+        // Order values in the one stored form (util/order-format.ts); the
+        // days are YYYY-MM-DD and stay as given.
+        bind.push(k === "committed_order" || k === "order_datetime" ? normalizeOrderOrNull(v) : v);
       }
     }
     if (sets.length === 0) return;
@@ -1027,7 +1031,8 @@ export class IndexCore implements TokenProvider {
 
   // A step's manual order after a reorder through this server (Substrate is
   // its only store), so the change is logged and pushed like the scan's.
-  setStepOrder(taskId: string, itemId: string, order: string | null): void {
+  setStepOrder(taskId: string, itemId: string, raw: string | null): void {
+    const order = normalizeOrderOrNull(raw);
     this.#sql.exec(
       "UPDATE checklist_items SET order_datetime = ? WHERE item_id = ? AND task_id = ? AND order_datetime IS NOT ?",
       order, itemId, taskId, order,
@@ -3626,7 +3631,7 @@ export class IndexCore implements TokenProvider {
         this.#sql.exec(
           `INSERT INTO list_groups (group_id, name, order_datetime) VALUES (?, ?, ?)
            ON CONFLICT(group_id) DO UPDATE SET name = excluded.name, order_datetime = excluded.order_datetime`,
-          g.Id, g.Name ?? null, g.OrderDateTime ?? null,
+          g.Id, g.Name ?? null, normalizeOrderOrNull(g.OrderDateTime ?? null),
         );
       }
       const stored = this.#sql.exec<{ group_id: string }>("SELECT group_id FROM list_groups").toArray();
@@ -3651,7 +3656,7 @@ export class IndexCore implements TokenProvider {
         this.#sql.exec(
           `UPDATE lists SET group_id = ?, order_datetime = ?, theme_color = ?, theme_background = ?,
              appearance_synced_at = ? WHERE list_id = ?`,
-          f.ParentFolderGroupId ?? null, f.OrderDateTime ?? null,
+          f.ParentFolderGroupId ?? null, normalizeOrderOrNull(f.OrderDateTime ?? null),
           rawAppearance(f.ThemeColor), rawAppearance(f.ThemeBackground), now, f.Id,
         );
       }
@@ -3700,7 +3705,7 @@ export class IndexCore implements TokenProvider {
     this.#sidebarWriteGen++;
     this.#sql.exec(
       `UPDATE lists SET group_id = ?, order_datetime = ?, theme_color = ?, theme_background = ? WHERE list_id = ?`,
-      folder.ParentFolderGroupId ?? null, folder.OrderDateTime ?? null,
+      folder.ParentFolderGroupId ?? null, normalizeOrderOrNull(folder.OrderDateTime ?? null),
       rawAppearance(folder.ThemeColor), rawAppearance(folder.ThemeBackground), folder.Id,
     );
   }
@@ -3713,7 +3718,7 @@ export class IndexCore implements TokenProvider {
     this.#sql.exec(
       `INSERT INTO list_groups (group_id, name, order_datetime) VALUES (?, ?, ?)
        ON CONFLICT(group_id) DO UPDATE SET name = excluded.name, order_datetime = excluded.order_datetime`,
-      group.Id, group.Name ?? null, group.OrderDateTime ?? null,
+      group.Id, group.Name ?? null, normalizeOrderOrNull(group.OrderDateTime ?? null),
     );
   }
 
@@ -3891,7 +3896,8 @@ export class IndexCore implements TokenProvider {
           // Last: it clears the "needs fetch" marker.
           this.replaceChecklistItems(task_id, list_id, t.checklistItems ?? []);
           if (order) {
-            for (const [id, at] of order) {
+            for (const [id, raw] of order) {
+              const at = normalizeOrderOrNull(raw);
               this.#sql.exec(
                 "UPDATE checklist_items SET order_datetime = ? WHERE item_id = ? AND task_id = ? AND order_datetime IS NOT ?",
                 at, id, task_id, at,

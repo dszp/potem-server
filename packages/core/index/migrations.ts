@@ -11,6 +11,7 @@
 // Order matters; do not edit historical entries.
 
 import type { SqlDb } from "../ports";
+import { normalizeOrder } from "../util/order-format";
 
 interface Migration {
   version: number;
@@ -710,6 +711,32 @@ const MIGRATIONS: Migration[] = [
       sql.exec(`CREATE TRIGGER IF NOT EXISTS app_settings_sync_au AFTER UPDATE ON app_settings
           WHEN old.value_json IS NOT new.value_json BEGIN ${logSettings} END`);
       sql.exec(`CREATE TRIGGER IF NOT EXISTS app_settings_sync_ad AFTER DELETE ON app_settings BEGIN ${logSettings} END`);
+    },
+  },
+  {
+    version: 14,
+    apply: (sql) => {
+      // One form for every stored order value (util/order-format.ts, SYNC-API
+      // 4.10). Rows written before it hold Substrate's seven digits, To Do's
+      // whole seconds or toISOString's three, which sort wrong as text. Only a
+      // value that changes is rewritten, and the change triggers log its row
+      // (a step's logs its task), so devices get the new form on a normal
+      // pull instead of a resync.
+      for (const [table, key, col] of [
+        ["tasks", "task_id", "order_datetime"],
+        ["tasks", "task_id", "committed_order"],
+        ["checklist_items", "item_id", "order_datetime"],
+        ["lists", "list_id", "order_datetime"],
+        ["list_groups", "group_id", "order_datetime"],
+      ] as const) {
+        const rows = sql
+          .exec<{ k: string; v: string }>(`SELECT ${key} AS k, ${col} AS v FROM ${table} WHERE ${col} IS NOT NULL`)
+          .toArray();
+        for (const { k, v } of rows) {
+          const n = normalizeOrder(v);
+          if (n !== v) sql.exec(`UPDATE ${table} SET ${col} = ? WHERE ${key} = ?`, n, k);
+        }
+      }
     },
   },
 ];

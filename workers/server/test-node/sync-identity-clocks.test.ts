@@ -9,6 +9,7 @@
 //     superseded (section 6), while the app's own write-through doesn't
 //     supersede its next queued edit;
 //   - a manual reorder is written to the mirror.
+import { normalizeOrder } from "@potem/core/util/order-format";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { openDatabase, sqlDb, transactor } from "../src/hosts/node/sqlite-db";
 import { stateStore } from "../src/hosts/node/state-store";
@@ -341,7 +342,7 @@ describe("a manual reorder", () => {
     );
     expect(r.ok).toBe(true);
     const row = sql.exec<{ order_datetime: string }>("SELECT order_datetime FROM tasks WHERE task_id = 'G1'").one();
-    expect(row.order_datetime).toBe(r.ok ? r.value.order_datetime : null);
+    expect(row.order_datetime).toBe(r.ok ? normalizeOrder(r.value.order_datetime) : null);
     expect(changesSince(c, base).changes.map((x) => x.id)).toEqual([c.syncTaskSids(["G1"]).G1]);
   });
 
@@ -362,6 +363,6 @@ describe("a manual reorder", () => {
     );
     expect(r.ok).toBe(true);
     const row = sql.exec<{ order_datetime: string }>("SELECT order_datetime FROM checklist_items WHERE item_id = 'S1'").one();
-    expect(row.order_datetime).toBe(r.ok ? r.value.order_datetime : null);
+    expect(row.order_datetime).toBe(r.ok ? normalizeOrder(r.value.order_datetime) : null);
   });
 });
