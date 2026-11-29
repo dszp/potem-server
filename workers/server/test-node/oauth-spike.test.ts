@@ -100,6 +100,25 @@ describe("OAuth provider on Node (spike)", () => {
     expect(((await refused.json()) as { error: string }).error).toBe("invalid_grant");
   });
 
+  it("stamps the token with its client and sign-in, kept across a refresh", async () => {
+    stubMicrosoft("test-owner@example.com");
+    const { env } = nodeEnv();
+    const provider = oauthFront<SpikeEnv>({
+      origin: ORIGIN,
+      toAppEnv: (e) => e,
+      mcpHandler: { async fetch(_req, _env, ctx) { return Response.json({ client: (ctx.props as Partial<Props> | undefined)?.client ?? null }); } },
+    });
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const { send, form, connect } = oauthClient((req) => provider.fetch(req, env as SpikeEnv, ctx));
+    const t1 = await connect();
+    const seen = async (t: string) => ((await (await send("/mcp", { headers: { authorization: `Bearer ${t}` } })).json()) as { client: Props["client"] | null }).client;
+    const first = await seen(t1.access_token);
+    expect(first).toMatchObject({ id: t1.clientId, name: "Spike", session: expect.stringMatching(/^[0-9a-f]{16}$/) });
+    const ref = await send("/token", form({ grant_type: "refresh_token", refresh_token: t1.refresh_token, client_id: t1.clientId }));
+    const t2 = (await ref.json()) as { access_token: string };
+    expect(await seen(t2.access_token)).toEqual(first);
+  });
+
   it("refuses a non-owner at the callback and stores no tokens", async () => {
     // Security property (b): the OWNER_EMAIL gate runs before anything persists.
     stubMicrosoft("someone-else@example.com");

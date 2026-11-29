@@ -6,6 +6,7 @@
 
 import { SMART_LISTS } from "../index/change-feed";
 import { log } from "../log";
+import type { ClientStamp } from "../types";
 
 export const MAX_BATCH = 25;
 // Mutations still waiting when this runs out come back `skipped`, so a batch
@@ -274,9 +275,10 @@ export async function applyBatch(
   exec: Executor,
   body: { mutations: unknown[] },
   principal: string,
-  opts: { now?: () => number; budgetMs?: number } = {},
+  opts: { now?: () => number; budgetMs?: number; client?: ClientStamp } = {},
 ): Promise<{ cursor: string; results: MutationResult[] }> {
   const now = opts.now ?? Date.now;
+  const logMutation = (raw: unknown, r: MutationResult) => logMutationLine(raw, r, opts.client);
   const deadline = now() + (opts.budgetMs ?? BATCH_TIME_BUDGET_MS);
   const results: MutationResult[] = [];
   // An entity whose earlier mutation in this batch didn't apply: later ones
@@ -320,11 +322,14 @@ export async function applyBatch(
 }
 
 // One line per mutation: its op, ids and outcome, never its fields (the
-// owner's titles and notes) or the caller's identity. Values from a mutation
+// owner's titles and notes) or who signed in; the app install and sign-in come
+// from the token's client stamp. client_id is the trustworthy label (the
+// library generates it); client_name is whatever the client registered, kept
+// to 60 printable ASCII characters, and can claim another app's name. Values from a mutation
 // that failed validation are logged only when they have the shape of an op or
 // an id, so a client can't write arbitrary text into the log.
 const LOGGABLE_OP = /^[a-z_]{1,20}(\.[a-z_]{1,20}){0,2}$/;
-function logMutation(raw: unknown, r: MutationResult): void {
+function logMutationLine(raw: unknown, r: MutationResult, client: ClientStamp | undefined): void {
   const m = (raw && typeof raw === "object" ? raw : {}) as { op?: unknown; sid?: unknown };
   const op = typeof m.op === "string" && LOGGABLE_OP.test(m.op) ? m.op : "invalid";
   const sid = typeof m.sid === "string" && SID_RE.test(m.sid) ? m.sid : undefined;
@@ -334,6 +339,9 @@ function logMutation(raw: unknown, r: MutationResult): void {
     ...(sid ? { sid } : {}),
     status: r.status,
     ...("error" in r ? { error: errorCode(r.error) } : {}),
+    // Which app install and sign-in sent it (types.ts Props.client); absent
+    // for a token issued before the stamp, until its next refresh.
+    ...(client ? { client_id: client.id, ...(client.name ? { client_name: client.name } : {}), session: client.session } : {}),
   });
 }
 
