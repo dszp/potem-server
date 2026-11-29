@@ -59,7 +59,7 @@ not `tsconfig.worker.json`. A boundary test, like the existing ones, holds these
 
 - `src/app` and `src/sync` import nothing from `src/hosts/tauri`.
 - `src/hosts/tauri` imports nothing from `src/bff` or `src/hosts/cloudflare`.
-- Only `src/hosts/tauri` imports `@tauri-apps/api`.
+- Only `src/hosts/tauri` imports `@tauri-apps/*`.
 
 Tauri's `build.frontendDist` points at `workers/web/dist-desktop`, built by a second Vite
 entry (`src/hosts/tauri/index.html`). The web build and its wrangler deploy don't change.
@@ -462,8 +462,9 @@ The rules this interface carries:
   too, so a restart shows the same app as the session before it.
 - **One database per account,** named after `server_id` from `GET /sync/info` (SYNC-API
   section 14.2). The host opens it and hands the app one `SyncStorage` as `Host.storage`;
-  the app never asks for a database by id. `server_id` is a UUID today (`IndexCore.syncInfo`); Rust still checks
-  the name against `[A-Za-z0-9-]{1,64}` before using it in a path.
+  the app never asks for a database by id. `server_id` is a UUID today
+  (`IndexCore.syncInfo`); Rust still checks the name against `[A-Za-z0-9-]{1,64}` before
+  using it in a path.
 - **Unsent mutations keep their ids across restarts.** The outbox writes a mutation with
   its id and `at` before it may be sent, and sends only mutations whose write has
   committed. A retry after a restart is then the same mutation, and the server answers
@@ -492,6 +493,7 @@ The rules this interface carries:
   TypeScript one by shared test cases (the pattern the web engine already uses for a
   body's plain text), and leaves alone the rows of tasks that have unsent edits; the page
   stores that set of task sids in `meta` whenever the outbox changes.
+
 The engine changes this needed are in: `pullAll` takes a storage and commits each page
 before `applyPage`. `createOutbox` writes each mutation's state (unsent, applied, drop)
 through one ordered chain and accepts an `initial` stored outbox. A failed mutation write
@@ -694,7 +696,7 @@ Changes in `workers/web`:
   `pullAll` and `createOutbox` take it.
 - `watchLive` takes the hidden-close delay as an option (`Host.hiddenSocketCloseMs`).
 - `src/hosts/tauri-boundary.test.ts`: nothing outside `src/hosts/tauri` imports it or
-  `@tauri-apps/api`, and nothing in it imports `src/bff` or `src/hosts/cloudflare`. It
+  `@tauri-apps/*`, and nothing in it imports `src/bff` or `src/hosts/cloudflare`. It
   passes with the folder absent.
 
 Changed in phase 0 from the sketches this document first held:

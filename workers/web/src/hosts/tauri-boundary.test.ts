@@ -57,7 +57,8 @@ function resolve(path: string, specifier: string): string | null {
   return withoutExtension(new URL(specifier, new URL(path, "file:///")).pathname.slice(1));
 }
 
-const isTauriApi = (s: string) => s === "@tauri-apps/api" || s.startsWith("@tauri-apps/api/");
+/** Any @tauri-apps package: api, plugin-*, cli. */
+const isTauriApi = (s: string) => s.startsWith("@tauri-apps/");
 
 /** Violations for one file under src. */
 export function violations(path: string, src: string): string[] {
@@ -92,6 +93,8 @@ describe("tauri boundary checker", () => {
     { label: "app imports @tauri-apps/api/core", path: `${SRC}/app/App.tsx`, src: `import { invoke } from "@tauri-apps/api/core";`, bad: true },
     { label: "bff imports @tauri-apps/api", path: `${SRC}/bff/x.ts`, src: `const m = await import("@tauri-apps/api/event");`, bad: true },
     { label: "another host imports @tauri-apps/api", path: `${SRC}/hosts/cloudflare/x.ts`, src: `import "@tauri-apps/api/core";`, bad: true },
+    { label: "app imports @tauri-apps/plugin-fs", path: `${SRC}/app/App.tsx`, src: `import { readFile } from "@tauri-apps/plugin-fs";`, bad: true },
+    { label: "tauri imports @tauri-apps/plugin-fs", path: `${TAURI_DIR}/host.ts`, src: `import { readFile } from "@tauri-apps/plugin-fs";`, bad: false },
     { label: "tauri imports @tauri-apps/api", path: `${TAURI_DIR}/host.ts`, src: `import { invoke } from "@tauri-apps/api/core";`, bad: false },
     { label: "tauri imports the app", path: `${TAURI_DIR}/host.ts`, src: `import type { Host } from "../../app/host.ts";`, bad: false },
     { label: "tauri imports a sibling", path: `${TAURI_DIR}/host.ts`, src: `import { x } from "./db.ts";`, bad: false },

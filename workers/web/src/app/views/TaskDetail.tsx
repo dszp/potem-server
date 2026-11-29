@@ -53,23 +53,20 @@ import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
 import { CompleteButton, StarButton } from "./TaskRow.tsx";
 
 /**
- * One task: title and steps, My Day, reminder, due date, repeat, links and
- * files, the note, and the list and creation date. With `edits` the title,
- * steps, My Day, reminder, due date, repeat, a text note and the list can be changed
- * and the task deleted; links stay read-only, as does an HTML note (a flagged email's formatting would be lost if it
- * were sent back as text). Without `edits` (a task that isn't in the store)
- * everything is read-only. The note and every title are untrusted and render
- * as text; only http:, https: and mailto: URLs become links. `task` shows a
- * task that isn't in the store (an old search hit, loaded from the server);
- * `placeholder` stands in for it while it loads or when it didn't. Each file
- * links to `attachmentUrl(id)`. A click on a file calls `onOpenAttachment`
- * instead of navigating, so the session can be checked before the download
- * starts; the link still works without script. A click on an image calls
- * `onPreviewAttachment` when given, and its row gets a Download button. `onDeleted` runs after the task is deleted here, to close the pane.
- * With `edits` and `stepOrder` the steps reorder by dragging. With `edits`
- * each file can be deleted; with `uploads` too, files can be added ("Add
- * file", or dropped on the pane) and the task's uploads are listed under its
- * files until they arrive or, failed, are dismissed.
+ * One task: title and steps, My Day, reminder, due date, repeat, links and files, the note, and the
+ * list and creation date. With `edits` the title, steps, My Day, reminder, due date, repeat, a text
+ * note and the list can be changed and the task deleted; links stay read-only, as does an HTML note (a
+ * flagged email's formatting would be lost if it were sent back as text). Without `edits` (a task that
+ * isn't in the store) everything is read-only. The note and every title are untrusted and render as
+ * text; only http:, https: and mailto: URLs become links. `task` shows a task that isn't in the store
+ * (an old search hit, loaded from the server); `placeholder` stands in for it while it loads or when
+ * it didn't. Each file links to `attachmentUrl(id)`. A click on a file calls `onOpenAttachment`
+ * instead of navigating, so the session can be checked before the download starts; the link still
+ * works without script. A click on an image calls `onPreviewAttachment` when given, and its row gets a
+ * Download button. `onDeleted` runs after the task is deleted here, to close the pane. With `edits`
+ * and `stepOrder` the steps reorder by dragging. With `edits` each file can be deleted; with `uploads`
+ * too, files can be added ("Add file", or dropped on the pane) and the task's uploads are listed under
+ * its files until they arrive or, failed, are dismissed.
  */
 export function TaskDetail({
   store,
