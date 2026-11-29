@@ -145,6 +145,7 @@ describe("idb-storage", () => {
       "meta/client_id",
       "meta/complete",
       "meta/cursor",
+      "meta/key_check",
       "outbox/m1",
       "rows/task:t1",
     ]);
@@ -262,9 +263,21 @@ describe("idb-storage", () => {
     expect(await rawRecords(idb)).toEqual([]);
   });
 
+  it("an erase through one storage instance makes every instance's writes reject", async () => {
+    const { db, k, storage } = await setUp();
+    const other = db.storage(k.key);
+    await storage.erase();
+    await expect(other.commit({ rows: [task("late", "L")] })).rejects.toThrow();
+    await expect(other.setMeta("client_id", "x")).rejects.toThrow();
+    await expect(db.setKey(k)).rejects.toThrow();
+    await expect(db.rekey(k.key, await importDataKey(crypto.subtle, KEY_B))).rejects.toThrow();
+    expect(await other.load()).toEqual({ cursor: null, complete: false, rows: [], outbox: [] });
+    expect(await db.storedKey()).toBeNull();
+  });
+
   it("refuses the meta names it keeps the cursor under", async () => {
     const { storage } = await setUp();
-    for (const name of ["cursor", "complete"]) {
+    for (const name of ["cursor", "complete", "key_check"]) {
       await expect(storage.setMeta(name, "x"), name).rejects.toThrow();
       await expect(storage.meta(name), name).rejects.toThrow();
     }
@@ -322,6 +335,17 @@ describe("idb-storage", () => {
       const wrong = await importDataKey(crypto.subtle, KEY_B);
       await expect(db.rekey(wrong.key, wrong)).rejects.toThrow();
       await expectUntouched(db, k, before);
+    });
+
+    it("when `from` is not the stored key and there is nothing to decrypt", async () => {
+      const { db, k } = await setUp();
+      const wrong = await importDataKey(crypto.subtle, KEY_B);
+      await expect(db.rekey(wrong.key, wrong)).rejects.toThrow();
+      expect((await db.storedKey())?.fingerprint).toBe(k.fingerprint);
+      // The old key still works, so the next start can try again.
+      const next = await importDataKey(crypto.subtle, KEY_B);
+      await db.rekey(k.key, next);
+      expect((await db.storedKey())?.fingerprint).toBe(next.fingerprint);
     });
 
     it("when encrypting under the new key fails", async () => {

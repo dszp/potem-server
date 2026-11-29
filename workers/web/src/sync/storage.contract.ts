@@ -167,6 +167,25 @@ export function describeStorageContract(name: string, make: () => SyncStorage): 
       expect((await s.load()).outbox.map((m) => m.mutation.id)).toEqual(["m2"]);
     });
 
+    it("writes apply in call order: a large commit not awaited, then a reset, ends with no rows", async () => {
+      const s = make();
+      const many = Array.from({ length: 300 }, (_, i) => row("task", `t${i}`));
+      const first = s.commit({ rows: many, cursor: "c1" });
+      // The lapse reset in editing.ts: nothing to encrypt, so it is ready to write first.
+      const second = s.commit({ reset: true, rows: [] });
+      await Promise.all([first, second]);
+      const a = await s.load();
+      expect(a.rows).toEqual([]);
+      expect(a.cursor).toBe("c1");
+    });
+
+    it("setMeta calls not awaited apply in call order: the last call wins", async () => {
+      const s = make();
+      const writes = ["a", "b", "c"].map((v) => s.setMeta("client_id", v.repeat(v === "a" ? 4000 : 1)));
+      await Promise.all(writes);
+      expect(await s.meta("client_id")).toBe("c");
+    });
+
     it("a commit with a row lacking a string id rejects and changes nothing", async () => {
       const s = make();
       await s.commit({ rows: [row("task", "a")], cursor: "c1", putMutations: [unsent("m1")] });
