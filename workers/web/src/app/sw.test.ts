@@ -76,7 +76,7 @@ function load(network: (req: Request) => Promise<Response>) {
   return { scope, caches, calls, state, dispatch, fetchEvent, listeners };
 }
 
-const LIST = { files: ["/index.html", "/assets/app-abc.js", "/assets/app-abc.css", "/theme.js", "/icon-192.png"] };
+const LIST = { files: ["/index.html", "/assets/app-abc.js", "/assets/app-abc.css", "/theme.js", "/icon-192.png", "/manifest.webmanifest"] };
 const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
 
 function builtNetwork(over: Record<string, () => Response | Promise<Response>> = {}) {
@@ -285,10 +285,8 @@ describe("sw.js shell files", () => {
     for (const f of ["/theme.js", "/icon-192.png", "/manifest.webmanifest"]) {
       const { responded } = await sw.fetchEvent(f);
       expect(responded, f).not.toBeNull();
+      expect(await (await responded!).text(), f).toBe(`body of ${f}`);
     }
-    // theme.js is in the fake list; the others are cached by the same install when listed.
-    const res = await (await sw.fetchEvent("/theme.js")).responded!;
-    expect(await res.text()).toBe("body of /theme.js");
   });
 
   it("prefers the network when it answers, passing the response through unchanged", async () => {
