@@ -24,7 +24,7 @@ describe("normalizeOrder", () => {
   }
 
   it("leaves a value it can't read unchanged", () => {
-    for (const v of ["", "soon", "2026-13-45T99:99:99Z", "9999-12-31T23:59:59-05:00"]) expect([v, normalizeOrder(v)]).toEqual([v, v]);
+    for (const v of ["", "soon", "0001", "1", "2026-11-28T23:10", "2026-13-45T99:99:99Z", "9999-12-31T23:59:59-05:00"]) expect([v, normalizeOrder(v)]).toEqual([v, v]);
   });
 
   it("is idempotent", () => {

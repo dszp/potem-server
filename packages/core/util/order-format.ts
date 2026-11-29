@@ -7,8 +7,8 @@
 //
 // Exact: the fraction is copied as digits, never through a Date (which keeps
 // milliseconds only). An offset is whole minutes, so it moves the seconds part
-// alone. Any other instant Date can read is converted at millisecond
-// precision; a value that isn't an instant is returned unchanged.
+// alone. A few other ISO shapes are converted at millisecond precision
+// (fromDate); anything else is returned unchanged.
 
 const ORDER_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})?$/;
 
@@ -37,9 +37,15 @@ export function normalizeOrder(value: string): string {
   return withFraction(utc, frac) ?? value;
 }
 
-// Any other instant Date can read ("…T23:10Z", "+0500", a bare date): its
-// milliseconds are all Date keeps, which is all such a value carries anyway.
+// Other ISO 8601 shapes: a bare date (UTC midnight, as Date reads it), or a
+// time without seconds or with a "+0500" offset, which must name its zone (a
+// zoneless one would be read in the host's zone). Only these: Date.parse also
+// guesses at strings like "1" or "0001". Its milliseconds are all Date keeps,
+// which is all such a value carries anyway.
+const LOOSE_ISO_RE = /^\d{4}-\d{2}-\d{2}(?:[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2}))?$/;
+
 function fromDate(value: string): string {
+  if (!LOOSE_ISO_RE.test(value)) return value;
   const ms = Date.parse(value);
   if (Number.isNaN(ms)) return value;
   return withFraction(ms - (ms % 1000 + 1000) % 1000, String(((ms % 1000) + 1000) % 1000).padStart(3, "0")) ?? value;
