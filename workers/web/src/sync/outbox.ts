@@ -136,9 +136,11 @@ function utf8Bytes(s: string): number {
 //   write goes to onStorageError and changes nothing else: the edit is still
 //   in memory and still goes. A signed-out stop writes nothing; the unsent
 //   edits stay stored until discard().
+//   An edit enqueued while the first batch waits for the writes joins it.
 // - `initial` restores a stored outbox without writing it again: the unsent
 //   mutations queue with their ids, the applied ones wait in pending() for a
 //   pull. A window is set for them, as for an edit.
+//   That window sends restored edits without any user action.
 export function createOutbox(deps: OutboxDeps): Outbox {
   const initial = deps.initial ?? [];
   let queue: readonly Mutation[] = initial.filter((s) => s.state === "unsent").map((s) => s.mutation);

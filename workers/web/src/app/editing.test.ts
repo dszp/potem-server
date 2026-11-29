@@ -140,13 +140,15 @@ describe("createEditing: send", () => {
 });
 
 describe("createEditing: sync storage", () => {
-  it("writes each edit to the sync storage, and warns and still sends when a write fails", async () => {
+  it("writes each edit to the sync storage as unsent", async () => {
     const kept = memorySyncStorage();
-    const first = setup({ syncStorage: kept });
-    first.editing.edits.rename("t1", "A");
+    const { editing } = setup({ syncStorage: kept });
+    editing.edits.rename("t1", "A");
     await new Promise<void>((r) => setTimeout(r, 0));
     expect((await kept.load()).outbox.map((m) => m.state)).toEqual(["unsent"]);
+  });
 
+  it("warns on a failed write and still sends the edit", async () => {
     const boom = new Error("disk full");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {

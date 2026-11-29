@@ -720,28 +720,78 @@ describe("outbox storage", () => {
     ]);
   });
 
+  // The commits that name mutation `id`, in order, once the writes still on the chain have run.
+  const commitsFor = async (commits: Commit[], id: string) => {
+    await settle();
+    return commits.filter((c) => c.putMutations?.some((p) => p.mutation.id === id) || c.dropMutations?.includes(id));
+  };
+  const storedThenDropped = (id: string) => [
+    { putMutations: [{ mutation: expect.objectContaining({ id }), state: "unsent" }] },
+    { dropMutations: [id] },
+  ];
+
   it("a rejected mutation is dropped from storage", async () => {
     const r = recording();
+    const h = harness((b) => ({ cursor: "c", results: b.map((m) => ({ id: m.id, status: "rejected" as const, error: "deleted" })) }), {
+      storage: r.storage,
+    });
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    expect(await commitsFor(r.commits, "m-1"), "rejected").toEqual(storedThenDropped("m-1"));
+  });
+
+  it("a mutation answered failed with retry: false is dropped from storage", async () => {
+    const r = recording();
     const h = harness(
-      (b) => ({
-        cursor: "c",
-        results: b.map((m) =>
-          m.sid === "t1"
-            ? { id: m.id, status: "rejected" as const, error: "deleted" }
-            : { id: m.id, status: "failed" as const, error: "bad_thing", retry: false },
-        ),
-      }),
+      (b) => ({ cursor: "c", results: b.map((m) => ({ id: m.id, status: "failed" as const, error: "bad_thing", retry: false })) }),
       { storage: r.storage },
     );
     h.outbox.enqueue(edit("t1"));
-    h.outbox.enqueue(edit("t2"));
-    h.outbox.enqueue({ op: "task.update", sid: "t3", fields: { title: "x".repeat(200 * 1024) } });
     await h.outbox.flush();
-    expect(h.sent).toEqual([["m-1", "m-2"]]);
-    expect(await stored(r.inner)).toEqual([]);
-    const drops = r.commits.flatMap((c) => c.dropMutations ?? []);
-    expect(drops.sort()).toEqual(["m-1", "m-2", "m-3"]);
-    expect(r.commits.some((c) => c.putMutations?.some((p) => p.state === "applied"))).toBe(false);
+    expect(await commitsFor(r.commits, "m-1"), "failed retry: false").toEqual(storedThenDropped("m-1"));
+  });
+
+  it("a too_large mutation is dropped from storage", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    h.outbox.enqueue({ op: "task.update", sid: "t1", fields: { title: "x".repeat(200 * 1024) } });
+    await h.outbox.flush();
+    expect(h.sent).toEqual([]);
+    expect(await commitsFor(r.commits, "m-1"), "too_large").toEqual(storedThenDropped("m-1"));
+  });
+
+  it("a refused mutation, bisected out of its batch, is dropped from storage", async () => {
+    const r = recording();
+    const h = harness((b) => (b.some((m) => m.sid === "t2") ? new Permanent("400") : answer(b, "applied")), { storage: r.storage });
+    h.outbox.enqueue(edit("t1"));
+    h.outbox.enqueue(edit("t2"));
+    await h.outbox.flush();
+    expect(h.sent).toEqual([["m-1", "m-2"], ["m-1"], ["m-2"]]);
+    expect(await commitsFor(r.commits, "m-2"), "refused").toEqual(storedThenDropped("m-2"));
+  });
+
+  it("a mutation given up after repeated failed answers is dropped from storage", async () => {
+    const r = recording();
+    const h = harness(
+      (b) => ({ cursor: "c", results: b.map((m) => ({ id: m.id, status: "failed" as const, error: "graph_unavailable", retry: true })) }),
+      { storage: r.storage },
+    );
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    for (let i = 0; i < 5; i++) await h.clock.tick(h.clock.waiting()[0]!);
+    expect(h.sent).toHaveLength(6);
+    expect(await commitsFor(r.commits, "m-1"), "given up").toEqual(storedThenDropped("m-1"));
+  });
+
+  it("a signed-out send stops with no storage write after it", async () => {
+    const r = recording();
+    const h = harness(() => new SignedOut(), { storage: r.storage });
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.flush();
+    await h.clock.tick(60_000);
+    await settle();
+    expect(r.commits).toEqual(storedThenDropped("m-1").slice(0, 1));
+    expect(await stored(r.inner)).toEqual([["m-1", "unsent"]]);
   });
 
   it("discard drops every queued and applied mutation from storage", async () => {
