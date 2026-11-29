@@ -234,7 +234,7 @@ describe("reorderMyDayTask with tasks due today", () => {
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "D2", position: { kind: "after", reference_id: "C1" } });
     expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T09:30:00Z` } });
     expect(patches).toEqual([{ CommittedOrder: `${today}T09:30:00Z` }]);
-    expect(h.core.getMyDayFields("D2")).toEqual({ committed_day: null, committed_order: `${today}T09:30:00Z` });
+    expect(h.core.getMyDayFields("D2")).toEqual({ committed_day: null, committed_order: `${today}T09:30:00.0000000Z` });
   });
 
   it("anchors on an uncommitted task due today", async () => {

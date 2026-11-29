@@ -53,7 +53,7 @@ describe("applyStandalone: tasks", () => {
       due: "2026-12-01",
       importance: "high",
       categories: ["Example"],
-      order: "2026-11-28T10:00:00Z",
+      order: "2026-11-28T10:00:00.0000000Z",
       created_at: new Date(NOW).toISOString(),
       modified_at: new Date(NOW).toISOString(),
       subresources_complete: true,
@@ -228,7 +228,7 @@ describe("applyStandalone: tasks", () => {
     const core = await index();
     await create(core);
     await core.applyStandalone({ op: "task.order", task: "task-example-1", order: "2026-11-28T12:00:00Z" });
-    expect(feedTask(core, "task-example-1").order).toBe("2026-11-28T12:00:00Z");
+    expect(feedTask(core, "task-example-1").order).toBe("2026-11-28T12:00:00.0000000Z");
   });
 
   it("task.delete logs deletion of the task and its steps", async () => {

@@ -395,7 +395,7 @@ Authorization: Bearer <access token>
         "reminder": { "on": true, "at": "2026-11-24T14:00:00Z" },
         "completed_at": null, "recurrence": { "…": "Graph patternedRecurrence, as stored" },
         "created_at": "2026-11-20T15:04:05Z", "modified_at": "2026-11-23T21:00:00Z",
-        "order": "2026-11-23T21:00:00.000Z",
+        "order": "2026-11-23T21:00:00.0000000Z",
         "my_day": { "committed_day": "2026-11-23", "committed_order": "…", "postponed_day": null },
         "subresources_complete": true,
         "steps": [ { "id": "0190…", "title": "…", "checked": false, "checked_at": null,
@@ -771,6 +771,13 @@ as `timezone` (section 14.1), whatever zone the device is in. The feed's bare da
 and `my_day.committed_day` are in that zone too (section 4.2). `order` is the task's
 `order` string from the feed (section 4.2), compared as text. "Open" means `status` is
 not `completed`.
+
+Every order value the server sends has one form: UTC, seven fractional digits, then
+`Z`, for example `2026-11-28T23:10:17.0000000Z`. That covers a task's `order` and
+`my_day.committed_order`, a step's `order`, and a list's or group's `sort_key`. In one
+form, comparing them as text puts them in time order. A stand-in value a client makes
+for a pending edit uses the same form. A mutation may carry any ISO 8601 instant; the
+server stores it in this form.
 
 These rules cover the smart lists and search. The order of tasks inside a regular list
 is up to each client and is not part of this section.
@@ -1591,15 +1598,12 @@ appearance stored too; the feed leaves them out as before (section 1.2).
 | Field | Meaning |
 |---|---|
 | list `group_id` | The group's `sid`, or `null`. |
-| list `sort_key`, group `sort_key` | `OrderDateTime` exactly as Substrate sends it. `null` for the default list. |
+| list `sort_key`, group `sort_key` | `OrderDateTime`, in the one order form (section 4.10). `null` for the default list. |
 | list `theme.color`, `theme.background` | `ThemeColor` and `ThemeBackground` exactly as Substrate sends them. A value that isn't a string is sent as its JSON. |
 
 Observed on a live account (2026-11-24): both theme values are preset names, for
 example `"color": "blue"` and `"background": "mountain"`. The app maps each name to its
-own color or image, and treats a name it doesn't know as "no theme". The order values
-are ISO 8601 instants but not all in one form: some carry milliseconds
-(`2026-11-23T23:45:45.623Z`) and some don't (`2026-11-23T23:45:47Z`). Parse them as
-instants before comparing; comparing the strings puts some in the wrong order.
+own color or image, and treats a name it doesn't know as "no theme".
 
 **Sidebar order.** A later `sort_key` is nearer the top, the same direction as tasks.
 Groups and top-level lists share one ordering, and lists inside a group are ordered the
@@ -1977,6 +1981,9 @@ These are cheap in migration v4 and expensive to retrofit, so they're built now:
 
 ## Revisions
 
+- 2026-11-28: section 4.10: every order value (`order`, `committed_order`, a step's `order`,
+  `sort_key`) has one form, seven fractional digits and `Z`, so text order is time order.
+  Section 10.4 no longer asks clients to parse `sort_key` as an instant.
 - 2026-11-28: local mode renamed standalone mode (`SYNC_SOURCE=standalone`, `capabilities.source: "standalone"`, `unavailable_in_standalone_mode`), so it isn't confused with the apps' local-only mode.
 - 2026-11-28: sections 5.2, 10, 10.1 to 10.3, 14.1 and 16: standalone mode is built.
   `SYNC_SOURCE` is stored once in the index; a mismatch fails `/health` with

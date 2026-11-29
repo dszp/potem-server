@@ -4,6 +4,7 @@
 // sync_log rows come from the existing triggers; this file only writes the
 // tables. Later tasks add task, step, link, My Day and attachment ops as more
 // branches of the same union and switch.
+import { normalizeOrder } from "../util/order-format";
 import type { SqlDb } from "../ports";
 import type { UpdateTaskInput } from "../ops/tasks";
 import { toGraphDate, toGraphDateTime, zonedWallTimeToUtc } from "../util/dates";
@@ -262,7 +263,18 @@ type StepRow = { task_id: string; is_checked: number; checked_at: number | null 
 const stepRow = (sql: SqlDb, step: string): StepRow | undefined =>
   sql.exec<StepRow>("SELECT task_id, is_checked, checked_at FROM checklist_items WHERE item_id = ?", step).toArray()[0];
 
-export function applyStandaloneChange(sql: SqlDb, change: StandaloneChange, deps: StandaloneDeps): StandaloneResult {
+// Every order value in the one stored form (util/order-format.ts), whichever
+// op carries it, before any of them is written or compared.
+function withNormalizedOrders(change: StandaloneChange): StandaloneChange {
+  if ("order" in change && typeof change.order === "string") change = { ...change, order: normalizeOrder(change.order) };
+  if (change.op === "myday" && typeof change.committed_order === "string") {
+    change = { ...change, committed_order: normalizeOrder(change.committed_order) };
+  }
+  return change;
+}
+
+export function applyStandaloneChange(sql: SqlDb, raw: StandaloneChange, deps: StandaloneDeps): StandaloneResult {
+  const change = withNormalizedOrders(raw);
   const nowMs = deps.nowMs ?? Date.now();
   switch (change.op) {
     case "list.create": {

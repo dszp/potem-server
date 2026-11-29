@@ -304,7 +304,7 @@ export async function runListAppearanceCycleChecks(
     return {
       "the first calm cycle reads folders and groups once": afterFirst === 2,
       "the read stores order, group and theme on the row":
-        firstRow?.theme_color === "green" && firstRow.theme_background === "beach" && firstRow.order_datetime === "2026-11-01T00:00:00Z",
+        firstRow?.theme_color === "green" && firstRow.theme_background === "beach" && firstRow.order_datetime === "2026-11-01T00:00:00.0000000Z",
       "a grouped list stores the group's Substrate id": c.getList("C2")?.group_id === "GG",
       "the folder read asks for only the fields it uses":
         m.folderQueries?.[0] === "$select=Id,OrderDateTime,ParentFolderGroupId,ThemeColor,ThemeBackground",

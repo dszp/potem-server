@@ -71,7 +71,7 @@ describe("applyStandalone: lists and groups", () => {
     expect(l.data).toMatchObject({
       name: "Renamed",
       group_id: "group-example-1",
-      sort_key: "2026-11-28T11:00:00Z",
+      sort_key: "2026-11-28T11:00:00.0000000Z",
       theme: { color: "teal" },
     });
     expect(await core.applyStandalone({ op: "list.rename", list: "nope", name: "x" })).toEqual({ ok: false, reason: "not_found" });
@@ -104,7 +104,7 @@ describe("applyStandalone: lists and groups", () => {
     const changes = pull(core, cursor).changes;
     const list = changes.find((c) => c.kind === "list") as unknown as { data: Record<string, unknown> };
     expect(list.data.group_id).toBeNull();
-    expect(list.data.sort_key).toBe("2026-11-28T11:00:00Z");
+    expect(list.data.sort_key).toBe("2026-11-28T11:00:00.0000000Z");
     expect(changes.find((c) => c.kind === "list_group")).toMatchObject({ id: "group-example-1", deleted: true });
   });
 
@@ -114,7 +114,7 @@ describe("applyStandalone: lists and groups", () => {
     const { cursor } = pull(core, null);
     await core.applyStandalone({ op: "list_group.update", group: "group-example-1", name: "Renamed", order: "2026-11-28T12:00:00Z" });
     const g = pull(core, cursor).changes.find((c) => c.kind === "list_group") as unknown as { data: Record<string, unknown> };
-    expect(g.data).toEqual({ name: "Renamed", sort_key: "2026-11-28T12:00:00Z" });
+    expect(g.data).toEqual({ name: "Renamed", sort_key: "2026-11-28T12:00:00.0000000Z" });
     expect(await core.applyStandalone({ op: "list_group.update", group: "nope", name: "x" })).toEqual({ ok: false, reason: "not_found" });
   });
 
