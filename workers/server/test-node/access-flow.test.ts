@@ -50,7 +50,7 @@ describe("Cloudflare Access (node host)", () => {
   });
 });
 
-// In local mode the index is the only copy of the owner's tasks, so the
+// In standalone mode the index is the only copy of the owner's tasks, so the
 // identity-change wipe a Graph-mode sign-in runs would lose them for good.
 describe("identity change on sign-in (node host)", () => {
   const VARS = {
@@ -69,10 +69,10 @@ describe("identity change on sign-in (node host)", () => {
     first_seen: 1, last_seen: 1,
   };
 
-  it("local mode refuses a different Microsoft identity and wipes nothing", async () => {
-    const { env, core } = await prepareNodeEnv(openDatabase(":memory:"), { ...VARS, SYNC_SOURCE: "local" });
-    await core.applyLocal({ op: "list.create", sid: L, name: "Errands" });
-    await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Buy stamps" }, order: new Date().toISOString(), now_ms: Date.now() });
+  it("standalone mode refuses a different Microsoft identity and wipes nothing", async () => {
+    const { env, core } = await prepareNodeEnv(openDatabase(":memory:"), { ...VARS, SYNC_SOURCE: "standalone" });
+    await core.applyStandalone({ op: "list.create", sid: L, name: "Errands" });
+    await core.applyStandalone({ op: "task.create", sid: T, list: L, fields: { title: "Buy stamps" }, order: new Date().toISOString(), now_ms: Date.now() });
     await storeIdentity(env, previousOwner);
     const epoch = (await core.authState()).epoch;
     stubMicrosoft(VARS.OWNER_EMAIL, meAs("me-new"));
@@ -92,8 +92,8 @@ describe("identity change on sign-in (node host)", () => {
 
   // The identity is kept for the owner_mismatch check; a refresh token nobody
   // uses would only be a credential at rest.
-  it("local mode stores the identity on sign-in but no Microsoft tokens", async () => {
-    const { env } = await prepareNodeEnv(openDatabase(":memory:"), { ...VARS, SYNC_SOURCE: "local" });
+  it("standalone mode stores the identity on sign-in but no Microsoft tokens", async () => {
+    const { env } = await prepareNodeEnv(openDatabase(":memory:"), { ...VARS, SYNC_SOURCE: "standalone" });
     stubMicrosoft(VARS.OWNER_EMAIL, meAs("me-first"));
     const handler = createHandler(env, { publicOrigin: ORIGIN });
 

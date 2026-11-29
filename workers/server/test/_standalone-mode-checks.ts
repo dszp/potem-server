@@ -1,6 +1,6 @@
-// Local mode through the sync API (applyBatch + syncExecutor + the ops), run on
+// Standalone mode through the sync API (applyBatch + syncExecutor + the ops), run on
 // both hosts' SQLite through IndexCore with fetch replaced by one that throws:
-// a local index must never call Microsoft. `make` builds an IndexCore over the
+// a standalone index must never call Microsoft. `make` builds an IndexCore over the
 // storage named by `key` with the given vars; the same key re-creates the core
 // over the same storage, a new key starts empty. Returns named facts.
 import { IndexCore } from "@potem/core/index/index-core";
@@ -29,7 +29,7 @@ function noNetwork(): { calls: string[]; restore: () => void } {
   const real = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) => {
     calls.push(String(input instanceof Request ? input.url : input));
-    throw new Error("local mode must not call fetch");
+    throw new Error("standalone mode must not call fetch");
   }) as typeof fetch;
   return { calls, restore: () => void (globalThis.fetch = real) };
 }
@@ -37,13 +37,13 @@ function noNetwork(): { calls: string[]; restore: () => void } {
 async function ctxFor(core: IndexCore, env: AppEnv) {
   const index = core as unknown as IndexBackend;
   const refuse = async (): Promise<string> => {
-    throw new Error("no Microsoft tokens in local mode");
+    throw new Error("no Microsoft tokens in standalone mode");
   };
   return opsContext({
     env,
     graph: new GraphClient({ getAccessToken: refuse, forceRefresh: refuse }),
     index,
-    substrate: () => Promise.reject(new Error("no Substrate in local mode")),
+    substrate: () => Promise.reject(new Error("no Substrate in standalone mode")),
     accessToken: refuse,
     source: (await core.syncSource()).stored,
   });
@@ -68,13 +68,13 @@ const sidsOf = (core: IndexCore, kind: FeedChange["kind"]) =>
 const notApplied = (results: MutationResult[]) =>
   results.filter((r) => r.status !== "applied").map((r) => `${r.id}:${r.status}:${"error" in r ? r.error : ""}`);
 
-export async function runLocalModeChecks(make: Make): Promise<Record<string, boolean | string>> {
+export async function runStandaloneModeChecks(make: Make): Promise<Record<string, boolean | string>> {
   const out: Record<string, boolean | string> = {};
   const at = () => new Date(Date.now() - 1_000).toISOString();
 
   // ---- every op in OPS ------------------------------------------------------
   {
-    const { core, env } = await make("every-op", { SYNC_SOURCE: "local" });
+    const { core, env } = await make("every-op", { SYNC_SOURCE: "standalone" });
     const net = noNetwork();
     try {
       const ctx = await ctxFor(core, env);
@@ -86,9 +86,9 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       const A0 = sid(10);
       const IMG = sid(11);
       const L3 = sid(12);
-      await core.applyLocal({ op: "list.create", sid: seedList, name: "Seed" });
-      await core.applyLocal({ op: "task.create", sid: T0, list: seedList, fields: { title: "Seed task" }, order: new Date().toISOString(), now_ms: Date.now() });
-      await core.applyLocal({ op: "attachment.create", sid: A0, task: T0, name: "notes.txt", size: 3, content_type: "text/plain" });
+      await core.applyStandalone({ op: "list.create", sid: seedList, name: "Seed" });
+      await core.applyStandalone({ op: "task.create", sid: T0, list: seedList, fields: { title: "Seed task" }, order: new Date().toISOString(), now_ms: Date.now() });
+      await core.applyStandalone({ op: "attachment.create", sid: A0, task: T0, name: "notes.txt", size: 3, content_type: "text/plain" });
       core.putThemeImage({ image_id: IMG, content_type: "image/png", size: 10, width: 1, height: 1, brightness: null });
 
       // The one app_settings entity has a sid of its own, in the feed.
@@ -188,7 +188,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
 
   // ---- sid_in_use -------------------------------------------------------------
   {
-    const { core, env } = await make("sid-in-use", { SYNC_SOURCE: "local" });
+    const { core, env } = await make("sid-in-use", { SYNC_SOURCE: "standalone" });
     const net = noNetwork();
     try {
       const ctx = await ctxFor(core, env);
@@ -199,7 +199,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
           { id: "s-2", at: at(), op: "task.create", sid: T, fields: { list_id: L, title: "Original" } },
         ],
       }, "p");
-      // The executor itself, for a create naming a taken sid: the local op
+      // The executor itself, for a create naming a taken sid: the standalone op
       // refuses it and writes nothing.
       const direct = await syncExecutor(ctx)({
         op: "task.create", sid: T, graphId: null, fields: { list_id: L, title: "Intruder" }, ids: { [L]: L },
@@ -215,7 +215,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
         !direct.ok && direct.error === "sid_in_use" && direct.rejected === true &&
         again.results[0].status !== "failed" &&
         titles.length === 1 && titles[0] === "Original" && net.calls.length === 0;
-      out["sid_in_use in local mode"] = ok || `direct: ${JSON.stringify(direct)} again: ${JSON.stringify(again.results)} titles: ${titles}`;
+      out["sid_in_use in standalone mode"] = ok || `direct: ${JSON.stringify(direct)} again: ${JSON.stringify(again.results)} titles: ${titles}`;
     } finally {
       net.restore();
     }
@@ -231,7 +231,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       { id: "AQMkExampleGraphTask1", title: "Renew passport", status: "notStarted", lastModifiedDateTime: "2026-11-20T10:00:00Z" } as never,
       "AQMkExampleGraphList1",
     );
-    await IndexCore.__setSyncSourceForTest(core, "local");
+    await IndexCore.__setSyncSourceForTest(core, "standalone");
     const net = noNetwork();
     try {
       const ctx = await ctxFor(core, env);
@@ -249,11 +249,11 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       }, "p");
       const t = live<FeedTask>(core, "task", taskSid);
       const ok =
-        (await core.syncSource()).stored === "local" &&
+        (await core.syncSource()).stored === "standalone" &&
         notApplied(r.results).length === 0 && net.calls.length === 0 &&
         t?.title === "Renew passport online" && t.list_id === archive &&
         t.steps.length === 1 && t.steps[0].id === S && t.my_day.committed_day !== null;
-      out["local ops act on Graph-keyed rows"] = ok || `results: ${JSON.stringify(r.results)} fetch: ${net.calls.length} task: ${JSON.stringify(t)}`;
+      out["standalone ops act on Graph-keyed rows"] = ok || `results: ${JSON.stringify(r.results)} fetch: ${net.calls.length} task: ${JSON.stringify(t)}`;
     } finally {
       net.restore();
     }
@@ -261,7 +261,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
 
   // ---- attachments in the blob store ------------------------------------------
   {
-    const { core, env } = await make("attachments", { SYNC_SOURCE: "local" });
+    const { core, env } = await make("attachments", { SYNC_SOURCE: "standalone" });
     const blobs = memoryBlobs();
     env.BLOBS = blobs.store;
     const app = { ...env, ownerIndex: () => core as unknown as IndexBackend } as AppEnv;
@@ -269,9 +269,9 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
     try {
       const [L, T] = [40, 41].map(sid);
       const A = "3f2b8c1e-9d4a-4e7b-8a61-0c5d2e9f7a13";
-      await core.applyLocal({ op: "list.create", sid: L, name: "Files" });
-      await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Hold files" }, order: new Date().toISOString(), now_ms: Date.now() });
-      const bytes = new TextEncoder().encode("local attachment bytes \u00e9");
+      await core.applyStandalone({ op: "list.create", sid: L, name: "Files" });
+      await core.applyStandalone({ op: "task.create", sid: T, list: L, fields: { title: "Hold files" }, order: new Date().toISOString(), now_ms: Date.now() });
+      const bytes = new TextEncoder().encode("standalone attachment bytes \u00e9");
       const up = (s: string, body: Uint8Array = bytes, task = T) =>
         uploadAttachment(
           new Request(`https://example.com/api/v1/attachments?task_id=${task}&sid=${s}&name=notes.txt`, {
@@ -318,7 +318,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       const orphan = `attachments/${sid(77)}`;
       await blobs.store.put(orphan, new Uint8Array([9]));
       const swept = await sweepBlobs(blobs.store, core as unknown as IndexBackend);
-      out["the blob sweep keeps a local attachment's bytes"] =
+      out["the blob sweep keeps a standalone attachment's bytes"] =
         (swept === 1 && blobs.objects.has(`attachments/${A}`) && !blobs.objects.has(orphan)) ||
         `swept ${swept} kept ${blobs.objects.has(`attachments/${A}`)} orphan kept ${blobs.objects.has(orphan)}`;
 
@@ -334,15 +334,15 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
   }
 
   {
-    const { core, env } = await make("no-blobs", { SYNC_SOURCE: "local" });
+    const { core, env } = await make("no-blobs", { SYNC_SOURCE: "standalone" });
     env.BLOBS = undefined;
     const app = { ...env, ownerIndex: () => core as unknown as IndexBackend } as AppEnv;
     const net = noNetwork();
     try {
       const [L, T, A] = [50, 51, 52].map(sid);
-      await core.applyLocal({ op: "list.create", sid: L, name: "Files" });
-      await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "No store" }, order: new Date().toISOString(), now_ms: Date.now() });
-      await core.applyLocal({ op: "attachment.create", sid: A, task: T, name: "n.txt", size: 1, content_type: "text/plain" });
+      await core.applyStandalone({ op: "list.create", sid: L, name: "Files" });
+      await core.applyStandalone({ op: "task.create", sid: T, list: L, fields: { title: "No store" }, order: new Date().toISOString(), now_ms: Date.now() });
+      await core.applyStandalone({ op: "attachment.create", sid: A, task: T, name: "n.txt", size: 1, content_type: "text/plain" });
       const bytes = new Uint8Array([1, 2, 3]);
       const up = await uploadAttachment(
         new Request(`https://example.com/api/v1/attachments?task_id=${T}&sid=${sid(53)}&name=a.txt`, {
@@ -367,16 +367,16 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
 
   // ---- the default list -------------------------------------------------------
   {
-    const { core, env } = await make("default-list", { SYNC_SOURCE: "local" });
+    const { core, env } = await make("default-list", { SYNC_SOURCE: "standalone" });
     await core.syncSource();
     // A second core over the same storage decides nothing new.
-    const again = await make("default-list", { SYNC_SOURCE: "local" });
+    const again = await make("default-list", { SYNC_SOURCE: "standalone" });
     await again.core.syncSource();
     const lists = feed(core).filter((c) => c.kind === "list" && !c.deleted) as Array<{ id: string; data: FeedList }>;
     const defaults = lists.filter((l) => l.data.wellknown === "defaultList");
     const D = defaults[0]?.id;
     const row = D ? await core.getList(D) : null;
-    out["a fresh local index has exactly one default list"] =
+    out["a fresh standalone index has exactly one default list"] =
       (lists.length === 1 && defaults.length === 1 && defaults[0].data.name === "Tasks" && defaults[0].data.sort_key === null) ||
       JSON.stringify(lists);
     out["the default list is keyed by its sid"] = (row?.list_id === D && D !== undefined) || `${D} ${JSON.stringify(row)}`;
@@ -412,17 +412,17 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
 
   // ---- capabilities -----------------------------------------------------------
   {
-    const { core } = await make("capabilities", { SYNC_SOURCE: "local" });
+    const { core } = await make("capabilities", { SYNC_SOURCE: "standalone" });
     const c = (await core.syncInfo()).capabilities;
-    out["capabilities in local mode"] =
-      (c.source === "local" && c.my_day && c.my_day_due_today && c.step_order && c.sub_resources &&
+    out["capabilities in standalone mode"] =
+      (c.source === "standalone" && c.my_day && c.my_day_due_today && c.step_order && c.sub_resources &&
         c.list_appearance && c.list_appearance_write &&
         c.attachment_upload && c.attachment_download && c.attachment_cache && c.theme_images) || JSON.stringify(c);
   }
 
   // ---- the Microsoft machinery is off ------------------------------------------
   {
-    const { core, env } = await make("machinery-off", { SYNC_SOURCE: "local" });
+    const { core, env } = await make("machinery-off", { SYNC_SOURCE: "standalone" });
     await core.syncSource();
     // Tokens in the store give a Graph-mode alarm every reason to sync.
     await storeTokens(env, { access_token: "a", refresh_token: "r", expires_at: Date.now() + 3_600_000, scope: SCOPES, obtained_at: Date.now() });
@@ -433,7 +433,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
       await core.resync();
       const n = await core.onChangeNotification([{ subscriptionId: "SUB1", clientState: "x" }]);
       const l = await core.onLifecycleEvent([{ subscriptionId: "SUB1", clientState: "x", lifecycleEvent: "missed" }]);
-      out["alarm makes no network call in local mode"] =
+      out["alarm makes no network call in standalone mode"] =
         (net.calls.length === 0 && n.accepted === 0 && l.missed === 0) || `fetch: ${net.calls.join(",")} ${JSON.stringify([n, l])}`;
     } finally {
       net.restore();
@@ -450,14 +450,14 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
         await call();
         refused.push(`${name} returned`);
       } catch (e) {
-        if (!(e instanceof ReauthRequiredError) || e.reason !== "unavailable_in_local_mode") refused.push(`${name}: ${String(e)}`);
+        if (!(e instanceof ReauthRequiredError) || e.reason !== "unavailable_in_standalone_mode") refused.push(`${name}: ${String(e)}`);
       }
     }
-    out["token methods throw unavailable_in_local_mode"] = refused.length === 0 || refused.join("; ");
+    out["token methods throw unavailable_in_standalone_mode"] = refused.length === 0 || refused.join("; ");
 
-    // resetIdentity wipes the index; in local mode that is the only copy.
+    // resetIdentity wipes the index; in standalone mode that is the only copy.
     const L = sid(70);
-    await core.applyLocal({ op: "list.create", sid: L, name: "Keep" });
+    await core.applyStandalone({ op: "list.create", sid: L, name: "Keep" });
     let reset: string;
     try {
       await core.resetIdentity();
@@ -465,7 +465,7 @@ export async function runLocalModeChecks(make: Make): Promise<Record<string, boo
     } catch (e) {
       reset = String(e);
     }
-    out["resetIdentity refuses in local mode and keeps the data"] =
+    out["resetIdentity refuses in standalone mode and keeps the data"] =
       (reset.includes("identity_reset_refused") && live<FeedList>(core, "list", L)?.name === "Keep") || reset;
   }
 

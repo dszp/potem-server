@@ -25,7 +25,7 @@ export interface AttachmentRef {
 // is stored, since the copy is keyed by its sid and the sweep deletes copies
 // with no sid. null: Graph has no bytes for it.
 //
-// fromGraph null is local mode: there is no Graph copy, so the store's is the
+// fromGraph null is standalone mode: there is no Graph copy, so the store's is the
 // only one and a missing one is a loss to report (null), not a miss to refill.
 export async function readAttachment(
   env: CacheEnv,

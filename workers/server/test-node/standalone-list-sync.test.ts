@@ -1,4 +1,4 @@
-// test-node/local-list-sync.test.ts
+// test-node/standalone-list-sync.test.ts
 import { describe, it, expect } from "vitest";
 import { openDatabase } from "../src/hosts/node/sqlite-db";
 import { prepareNodeEnv } from "../src/hosts/node/env";
@@ -8,18 +8,18 @@ import { createMcpServer } from "@potem/core/mcp/server";
 import { registerTools } from "@potem/core/mcp/register-tools";
 import type { ListsConfigChange } from "@potem/core/config/sync-policy";
 
-// In local mode the index is the only copy of a list's tasks. Excluding a list
+// In standalone mode the index is the only copy of a list's tasks. Excluding a list
 // hides it and its tasks from the apps; it never deletes them, and switching
 // the list back on brings them back under the same ids.
-describe("local mode: excluding a list", () => {
+describe("standalone mode: excluding a list", () => {
   const setup = async () => {
     const { core, env } = await prepareNodeEnv(openDatabase(":memory:"), {
       TIMEZONE: "UTC", MS_TENANT_ID: "t", MS_CLIENT_ID: "c", MS_CLIENT_SECRET: "test-secret",
-      OWNER_EMAIL: "test-owner@example.com", SYNC_SOURCE: "local",
+      OWNER_EMAIL: "test-owner@example.com", SYNC_SOURCE: "standalone",
     });
     const [L, T] = ["1", "2"].map((n) => n.padStart(32, "0"));
-    await core.applyLocal({ op: "list.create", sid: L, name: "Archive" });
-    await core.applyLocal({ op: "task.create", sid: T, list: L, fields: { title: "Keep me" }, order: new Date().toISOString(), now_ms: Date.now() });
+    await core.applyStandalone({ op: "list.create", sid: L, name: "Archive" });
+    await core.applyStandalone({ op: "task.create", sid: T, list: L, fields: { title: "Keep me" }, order: new Date().toISOString(), now_ms: Date.now() });
     const page0 = (r: ReturnType<typeof core.syncChanges>) => {
       if (!r.ok) throw new Error(r.error);
       return r.page;

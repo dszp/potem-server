@@ -1,17 +1,17 @@
-// Durable Object twin of test-node/local-mode.test.ts: the same checks on DO SQLite.
+// Durable Object twin of test-node/standalone-mode.test.ts: the same checks on DO SQLite.
 import { describe, it, expect } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
 import { IndexCore } from "@potem/core/index/index-core";
 import type { AppEnv } from "@potem/core/ports";
-import { runLocalModeChecks } from "./_local-mode-checks";
+import { runStandaloneModeChecks } from "./_standalone-mode-checks";
 
-describe("local mode (Durable Object)", () => {
+describe("standalone mode (Durable Object)", () => {
   it("the sync API runs on the index alone", async () => {
     // A core can't be used outside the object that owns its storage, so every
     // check runs inside one object; a new key starts from empty storage.
-    await runInDurableObject(env.TODO_INDEX_DO.getByName("local-mode"), async (_i, state) => {
+    await runInDurableObject(env.TODO_INDEX_DO.getByName("standalone-mode"), async (_i, state) => {
       let current = "";
-      const r = await runLocalModeChecks(async (key, vars) => {
+      const r = await runStandaloneModeChecks(async (key, vars) => {
         if (key !== current) {
           await state.storage.deleteAll();
           current = key;

@@ -14,22 +14,22 @@ export async function runSyncSourceChecks(make: Make): Promise<Record<string, bo
   const dflt = await (await make("default", {})).syncSource();
   out["default is graph"] = dflt.stored === "graph" && dflt.mismatch === false;
 
-  const local = await make("empty-local", { SYNC_SOURCE: "local" });
-  const info = await local.syncInfo();
-  out["empty index takes local"] =
-    (await local.syncSource()).stored === "local" && info.capabilities.source === "local";
+  const standalone = await make("empty-standalone", { SYNC_SOURCE: "standalone" });
+  const info = await standalone.syncInfo();
+  out["empty index takes standalone"] =
+    (await standalone.syncSource()).stored === "standalone" && info.capabilities.source === "standalone";
 
   const first = await make("populated", {});
   await first.syncSource();
   first.upsertList({ id: "L1", displayName: "Example" } as never);
-  const populated = await make("populated", { SYNC_SOURCE: "local" });
+  const populated = await make("populated", { SYNC_SOURCE: "standalone" });
   const p = await populated.syncSource();
-  out["local env on a populated index stays graph and reports a mismatch"] =
-    p.stored === "graph" && p.configured === "local" && p.mismatch === true;
+  out["standalone env on a populated index stays graph and reports a mismatch"] =
+    p.stored === "graph" && p.configured === "standalone" && p.mismatch === true;
 
-  await (await make("flip", { SYNC_SOURCE: "local" })).syncSource();
+  await (await make("flip", { SYNC_SOURCE: "standalone" })).syncSource();
   const flip = await (await make("flip", {})).syncSource();
-  out["stored local never flips back"] = flip.stored === "local" && flip.configured === "graph" && flip.mismatch === true;
+  out["stored standalone never flips back"] = flip.stored === "standalone" && flip.configured === "graph" && flip.mismatch === true;
 
   // In the mismatched state the alarm must not reach Microsoft, even with tokens.
   const fetched: string[] = [];

@@ -1,4 +1,4 @@
-// Reads in local mode: a task and its steps, links and attachments built from
+// Reads in standalone mode: a task and its steps, links and attachments built from
 // the index in the shapes Graph returns them, so the MCP read tools format both
 // modes alike. Nothing here calls Microsoft.
 import { compareOrderDateTimeDesc } from "../../graph/substrate-client";
@@ -41,7 +41,7 @@ function rowToAttachment(r: AttachmentRow): Attachment {
 
 // The task row when it is in that list, else null: the Graph reads address a
 // task through its list, and a task in another list is not found there.
-export async function localTaskIn(index: IndexBackend, list_id: string, task_id: string): Promise<TaskRow | null> {
+export async function standaloneTaskIn(index: IndexBackend, list_id: string, task_id: string): Promise<TaskRow | null> {
   const row = await index.getTaskRow(task_id);
   return row && row.list_id === list_id ? row : null;
 }
@@ -59,26 +59,26 @@ async function stepsByCreation(index: IndexBackend, task_id: string): Promise<Ar
 // A task's steps in manual order: the order is kept in the index, so this list
 // is always ordered. Steps nobody has moved (null order) follow in creation
 // order, as To Do shows them.
-export async function localSteps(index: IndexBackend, task_id: string): Promise<Array<ChecklistItem & { orderDateTime: string | null }>> {
+export async function standaloneSteps(index: IndexBackend, task_id: string): Promise<Array<ChecklistItem & { orderDateTime: string | null }>> {
   return (await stepsByCreation(index, task_id)).sort((a, b) => compareOrderDateTimeDesc(a.orderDateTime, b.orderDateTime));
 }
 
-export async function localLinks(index: IndexBackend, task_id: string): Promise<LinkedResource[]> {
+export async function standaloneLinks(index: IndexBackend, task_id: string): Promise<LinkedResource[]> {
   return (await index.getLinkedResources(task_id)).map(rowToLink);
 }
 
-export async function localAttachments(index: IndexBackend, task_id: string): Promise<Attachment[]> {
+export async function standaloneAttachments(index: IndexBackend, task_id: string): Promise<Attachment[]> {
   return (await index.getAttachments(task_id)).map(rowToAttachment);
 }
 
 // The task with its steps, links and attachments inline, as get_task's $expand
 // returns it: steps in creation order, or with withOrder in manual order with
 // each step's orderDateTime (include_checklist_order).
-export async function localTaskDetail(index: IndexBackend, row: TaskRow, withOrder: boolean): Promise<TodoTask> {
+export async function standaloneTaskDetail(index: IndexBackend, row: TaskRow, withOrder: boolean): Promise<TodoTask> {
   const [steps, linkedResources, attachments] = await Promise.all([
-    withOrder ? localSteps(index, row.task_id) : stepsByCreation(index, row.task_id),
-    localLinks(index, row.task_id),
-    localAttachments(index, row.task_id),
+    withOrder ? standaloneSteps(index, row.task_id) : stepsByCreation(index, row.task_id),
+    standaloneLinks(index, row.task_id),
+    standaloneAttachments(index, row.task_id),
   ]);
   return {
     ...rowToTask(row),

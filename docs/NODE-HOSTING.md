@@ -62,8 +62,8 @@ These variables are optional:
 | --- | --- | --- |
 | `TIMEZONE` | `UTC` | The IANA time zone for dates given without a zone, such as `America/New_York`. |
 | `MSTODO_DB` | `/data/mstodo.sqlite` | Path of the SQLite database file. |
-| `SYNC_SOURCE` | `graph` | Where tasks live: `graph` (Microsoft To Do, the database is a cache) or `local` (the database is the only copy). See [Local mode](#local-mode). |
-| `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In local mode these files are the only copy of an attachment, so back it up with the database. Graph mode now caches attachments here too. The directory is tightened to `0700` at startup. A daily sweep removes files no attachment or theme image refers to. |
+| `SYNC_SOURCE` | `graph` | Where tasks live: `graph` (Microsoft To Do, the database is a cache) or `standalone` (the database is the only copy). See [Standalone mode](#standalone-mode). |
+| `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In standalone mode these files are the only copy of an attachment, so back it up with the database. Graph mode now caches attachments here too. The directory is tightened to `0700` at startup. A daily sweep removes files no attachment or theme image refers to. |
 | `PORT` | `8787` | The HTTP port the server listens on. |
 | `HOST` | `127.0.0.1` | The address the server binds. The container image sets `0.0.0.0` so the published port reaches it; Compose still publishes the port on `127.0.0.1` only. |
 
@@ -78,9 +78,9 @@ text. The server creates it, and its `-wal` and `-shm` files, readable by its ow
 (mode `0600`). The token encryption key derives from `MS_CLIENT_SECRET`, so if you rotate the
 secret, sign in to Microsoft again.
 
-## Local mode
+## Standalone mode
 
-With `SYNC_SOURCE=local`, the server keeps tasks in its own database instead of
+With `SYNC_SOURCE=standalone`, the server keeps tasks in its own database instead of
 syncing Microsoft To Do. The sync API and the MCP tools work without calling Microsoft.
 Sign-in still uses the Microsoft account in `OWNER_EMAIL`, so the Entra registration is
 still required.
@@ -89,7 +89,7 @@ The server decides the mode at its first startup on a database and stores it the
 
 - An empty database takes the mode from `SYNC_SOURCE`.
 - A database that already holds lists, tasks or Microsoft tokens is stored as Graph
-  mode, even with `SYNC_SOURCE=local`.
+  mode, even with `SYNC_SOURCE=standalone`.
 
 Later startups use the stored mode. When `SYNC_SOURCE` disagrees with it, the server
 runs no sync and `/health` answers `503` with `"ok": false`, `"service"`, `"version"`,
@@ -98,11 +98,11 @@ values. Set `SYNC_SOURCE` back to the stored value to recover. A healthy `/healt
 reports the mode as `"source"`. If the database can't be read, `/health` answers `503`
 with `"error": "index_unavailable"`.
 
-In local mode:
+In standalone mode:
 
 - Delta sync, Graph change notifications and the Microsoft token refresh are off.
   The `resync`, `subscription_status` and `recreate_subscriptions` tools answer
-  `unavailable_in_local_mode`. The other MCP tools work from the database alone.
+  `unavailable_in_standalone_mode`. The other MCP tools work from the database alone.
 - A new database starts with one list, the default list "Tasks", which can't be
   deleted.
 - Attachments are stored only in `BLOB_DIR`.
@@ -113,8 +113,8 @@ In local mode:
 
 The server doesn't back up your data. The database and `BLOB_DIR` are the only copy of
 your tasks and files, so back up both; see [Back up the database](#back-up-the-database).
-The apps' export and import is a second copy you control. At each start, a local server
-logs `local_mode_no_backup` as a reminder.
+The apps' export and import is a second copy you control. At each start, a standalone server
+logs `standalone_mode_no_backup` as a reminder.
 
 ## Run with Docker Compose
 
@@ -251,7 +251,7 @@ incomplete backup. Use one of these methods:
   Then copy `/data/mstodo-backup.sqlite` out of the volume. Without Docker, run the same
   `node` command with your `MSTODO_DB` path.
 
-In local mode, also copy the `BLOB_DIR` directory, which holds the only copy of each
+In standalone mode, also copy the `BLOB_DIR` directory, which holds the only copy of each
 attachment. Back up the database first, then the directory: a file the database doesn't
 refer to is harmless, but a missing file is a lost attachment.
 

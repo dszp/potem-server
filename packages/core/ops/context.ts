@@ -28,7 +28,7 @@ export interface OpsContext {
   // holding the lease across several ops passes WriteLease.hold()'s queue.
   writes: WriteQueue;
   // Where the op writes (index/sync-source.ts): "graph" through Microsoft,
-  // "local" to the index alone (ops/local/). The index's stored source, read
+  // "standalone" to the index alone (ops/standalone/). The index's stored source, read
   // once per caller; each exported op dispatches on it in its first line.
   source: SyncSource;
 }

@@ -1,4 +1,4 @@
-// The next instance of a repeating task (local mode, SYNC-API section 10.1).
+// The next instance of a repeating task (standalone mode, SYNC-API section 10.1).
 // All arithmetic is on YYYY-MM-DD strings read as UTC days: a bare date has no
 // zone, and local-time Date math would shift it across DST.
 import type { PatternedRecurrence } from "../graph/types";

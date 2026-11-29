@@ -19,7 +19,7 @@ import {
   sha256Hex,
 } from "../upload/graph-upload";
 import { sanitizeName } from "../upload/handler";
-import { addAttachment } from "../ops/local/attachments";
+import { addAttachment } from "../ops/standalone/attachments";
 import { resolveContentType, sniffMime } from "../upload/sniff";
 import { graphFailure } from "./attachments";
 import { readBytes, TOO_LARGE } from "./mutations";
@@ -41,9 +41,9 @@ export async function uploadAttachment(req: Request, env: AppEnv, props: Partial
   const name = sanitizeName(rawName);
 
   const index = ownerIndex(env);
-  // Local mode: the blob store holds the only copy of the file.
-  const local = (await index.syncSource()).stored === "local";
-  if (local && !env.BLOBS) return json({ error: "attachments_unavailable" }, 501);
+  // Standalone mode: the blob store holds the only copy of the file.
+  const standalone = (await index.syncSource()).stored === "standalone";
+  if (standalone && !env.BLOBS) return json({ error: "attachments_unavailable" }, 501);
 
   const bytes = await readBytes(req, PER_FILE_MAX_BYTES);
   if (bytes === TOO_LARGE) return json({ error: "too_large", max: PER_FILE_MAX_BYTES }, 413);
@@ -78,7 +78,7 @@ export async function uploadAttachment(req: Request, env: AppEnv, props: Partial
     return json({ error: "sid_in_use" }, 409);
   }
 
-  if (local) {
+  if (standalone) {
     // No Graph attachFile: the bytes are stored, then the row is keyed by the
     // app's sid. The sid check, the put and the row share the write lease, so
     // another writer can't take the sid between them.

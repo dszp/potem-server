@@ -1,4 +1,4 @@
-// Local forms of ops/my-day.ts: the same names and signatures, writing the
+// Standalone forms of ops/my-day.ts: the same names and signatures, writing the
 // index alone. A reorder resolves its slot and value with the Graph form's
 // logic (myDaySlot, planMyDayMove), so CommittedOrder keeps whole seconds and
 // a later switch back to Microsoft finds values To Do would have written.
@@ -9,7 +9,7 @@ import { findMyDayRowById, isIncompleteRow, myDaySlot, planMyDayMove, secondsToC
 import type { ReorderPosition } from "../position";
 import { orderToMs } from "../reorder";
 import { err, ok, type ToolResult } from "../result";
-import { applyLocal, rowToSubstrateTask } from "./common";
+import { applyStandalone, rowToSubstrateTask } from "./common";
 
 async function inList(ctx: OpsContext, list_id: string, task_id: string): Promise<boolean> {
   return (await ctx.index.getTaskRow(task_id))?.list_id === list_id;
@@ -17,7 +17,7 @@ async function inList(ctx: OpsContext, list_id: string, task_id: string): Promis
 
 async function storedTask(ctx: OpsContext, task_id: string): Promise<SubstrateTask> {
   const row = await ctx.index.getTaskRow(task_id);
-  if (!row) throw new Error(`local task ${task_id} missing after its write`);
+  if (!row) throw new Error(`standalone task ${task_id} missing after its write`);
   return rowToSubstrateTask(row);
 }
 
@@ -32,7 +32,7 @@ export function addToMyDay(
     const day = myDayDate(ctx, input.date);
     if (!day.ok) return day;
     if (!(await inList(ctx, list_id, task_id))) return err("task_not_found", { list_id, task_id });
-    const r = await applyLocal(ctx, {
+    const r = await applyStandalone(ctx, {
       op: "myday",
       task: task_id,
       committed_day: day.value,
@@ -54,7 +54,7 @@ export function removeFromMyDay(
   const { list_id, task_id, postponed_day } = input;
   return ctx.writes.run(async () => {
     if (!(await inList(ctx, list_id, task_id))) return err("task_not_found", { list_id, task_id });
-    const r = await applyLocal(ctx, {
+    const r = await applyStandalone(ctx, {
       op: "myday",
       task: task_id,
       committed_day: null,
@@ -77,7 +77,7 @@ export function reorderMyDayTask(
     const day = myDayDate(ctx, input.date);
     if (!day.ok) return day;
     const write = async (task: string, order: string) => {
-      const r = await applyLocal(ctx, { op: "myday", task, committed_order: order });
+      const r = await applyStandalone(ctx, { op: "myday", task, committed_order: order });
       return r.ok;
     };
     if (position.kind === "set") {

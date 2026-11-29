@@ -8,20 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Local mode** (`SYNC_SOURCE=local`): the server's own SQLite index is the source of truth
+- **Standalone mode** (`SYNC_SOURCE=standalone`): the server's own SQLite index is the source of truth
   instead of Microsoft To Do. The sync API and the MCP tools write the index directly, one
   transaction per op, with no Microsoft call; repeating tasks create their next instance on
   completion. Attachments live in the blob store (R2, or a new filesystem store at `BLOB_DIR` on
   the Node host). The mode is stored once, on an empty index; a populated index stays in Graph
   mode, and a `SYNC_SOURCE` that disagrees with the stored mode stops sync and fails `/health`
-  with `sync_source_mismatch`. `capabilities.source` reports `"local"`, and the Graph-only tools
-  answer `unavailable_in_local_mode`; every other MCP tool, reads included, works from the
-  index. A fresh local index starts with a default list, "Tasks". Excluding a list in local mode hides it and
-  its tasks from the apps and keeps them; switching it back on brings them back. In local mode a sign-in
+  with `sync_source_mismatch`. `capabilities.source` reports `"standalone"`, and the Graph-only tools
+  answer `unavailable_in_standalone_mode`; every other MCP tool, reads included, works from the
+  index. A fresh standalone index starts with a default list, "Tasks". Excluding a list in standalone mode hides it and
+  its tasks from the apps and keeps them; switching it back on brings them back. In standalone mode a sign-in
   stores the owner's identity but no Microsoft tokens, and a sign-in by a different Microsoft
   account is refused with `owner_mismatch` instead of wiping the index. The server doesn't back
-  up a local deployment's data: back up the Node host's database and `BLOB_DIR` (a local Node
-  server logs `local_mode_no_backup` at startup), and use the apps' export and import.
+  up a standalone deployment's data: back up the Node host's database and `BLOB_DIR` (a standalone Node
+  server logs `standalone_mode_no_backup` at startup), and use the apps' export and import.
   Deployments that don't set `SYNC_SOURCE` are unchanged.
 - **`/health` answers `503` with `index_unavailable`** when the index can't answer (on
   Cloudflare, a Durable Object error), instead of failing the request.

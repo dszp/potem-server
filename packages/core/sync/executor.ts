@@ -59,7 +59,7 @@ const STATUS = ["notStarted", "inProgress", "completed", "waitingOnOthers", "def
 const BARE_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const SMART_COLOR = /^[a-z0-9_]{1,32}$/;
 
-// Ops that need Substrate, which is reachable only with My Day on. In local
+// Ops that need Substrate, which is reachable only with My Day on. In standalone
 // mode the index holds all of it, so neither this gate nor the appearance
 // gates below apply.
 const NEEDS_MY_DAY = new Set(["task.reorder", "myday.add", "myday.remove", "myday.reorder", "step.reorder"]);
@@ -145,7 +145,7 @@ function graphOutcome(error: string, status: number): ExecOutcome {
 async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> {
   const { op, fields } = input;
   // Substrate (My Day, step order, the sidebar) is off: graph mode without My Day.
-  const substrateOff = ctx.source !== "local" && !myDayEnabled(ctx.env);
+  const substrateOff = ctx.source !== "standalone" && !myDayEnabled(ctx.env);
   if (NEEDS_MY_DAY.has(op) || (op === "task.move" && input.position)) {
     if (substrateOff) return rejected("my_day_disabled");
   }
@@ -288,9 +288,9 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
       if (!list_id) return rejected("unknown_task");
       const t = completion(taskFields(fields), today(ctx));
       let r = await updateTask(ctx, { list_id, task_id: graphId, ...t });
-      if (ctx.source !== "local" && !r.ok && r.reason === "recurring_completion_unsupported") {
+      if (ctx.source !== "standalone" && !r.ok && r.reason === "recurring_completion_unsupported") {
         // A repeating task can't keep a completion date in To Do: completing
-        // it moves it to the next occurrence. Complete it without one. (Local
+        // it moves it to the next occurrence. Complete it without one. (Standalone
         // mode completes it on the date and inserts the next instance.)
         const { completed_date: _dropped, ...rest } = t;
         r = await updateTask(ctx, { list_id, task_id: graphId, ...rest, status: rest.status ?? "completed" });
@@ -452,10 +452,10 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
     case "attachment.delete": {
       const att = await ctx.index.syncAttachment(input.sid);
       if (!att) return rejected("unknown_attachment");
-      if (ctx.source === "local") {
+      if (ctx.source === "standalone") {
         // A row already gone did what the app asked.
-        const r = await ctx.index.applyLocal({ op: "attachment.delete", attachment: graphId });
-        if (!r.ok && r.reason !== "not_found") return r.reason === "not_local" ? retryable("internal_error") : rejected(r.reason);
+        const r = await ctx.index.applyStandalone({ op: "attachment.delete", attachment: graphId });
+        if (!r.ok && r.reason !== "not_found") return r.reason === "not_standalone" ? retryable("internal_error") : rejected(r.reason);
         await bestEffort("blob_delete_failed", { attachment: input.sid }, async () => {
           await ctx.env.BLOBS?.delete(attachmentBlobKey(input.sid));
         });
