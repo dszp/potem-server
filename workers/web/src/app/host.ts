@@ -105,19 +105,31 @@ export interface Session {
   signIn(returnTo: string): void;
   /**
    * Ends the session with reason "signed_out" and deletes what this device
-   * saved. With no answer from the server it still does both, and sets
-   * signedOutLocally; it throws, still signed in, only when the server answers
-   * with a refusal.
+   * saved. With no answer from the server it still does both, and the
+   * sign-out stays pending (signOutPending) until the server hears it; it
+   * throws, still signed in, only when the server answers with a refusal.
    */
   signOut(): Promise<void>;
-  /** true when the sign-out got no answer: nothing is left on this device, but the server's session may still be live. */
-  readonly signedOutLocally: boolean;
   /**
    * After the session expired: deletes what this device saved for it, the
-   * unsent edits included, and asks the server to end it (best-effort: no
-   * answer, or a refusal, still deletes). Rejects while signed in.
+   * unsent edits included, and asks the server to end it. No answer still
+   * deletes, and leaves the sign-out pending. Rejects while signed in.
    */
   discardSaved(): Promise<void>;
+  /**
+   * A sign-out the server hasn't heard yet: this device holds no data, but the
+   * session could still sign the browser back in. Kept across page loads; a
+   * page that finds it set calls finishSignOut() before anything else.
+   */
+  readonly signOutPending: boolean;
+  /** Calls `cb` when signOutPending may have changed. Returns an unsubscribe. */
+  onSignOutPending(cb: () => void): () => void;
+  /**
+   * Sends the pending sign-out to the server. true once nothing is pending
+   * (any answer counts, and true at once when nothing was); false when it got
+   * no answer. Never rejects. The host also sends it when the network returns.
+   */
+  finishSignOut(): Promise<boolean>;
 }
 
 /** Small per-install settings (theme, client_id). Not secrets. */

@@ -17,6 +17,9 @@ export interface WebHostEnv {
   store: MirrorStore;
 }
 
+/** The prefs key set while a sign-out the server hasn't heard is pending. */
+export const PENDING_LOGOUT_PREF = "potem.pending_logout";
+
 /** A hidden page closes its push socket after this long. */
 const HIDDEN_SOCKET_CLOSE_MS = 5 * 60_000;
 
@@ -53,10 +56,63 @@ export function createWebHost(env: WebHostEnv): Host {
     });
   };
 
+  // A sign-out the server hasn't heard (it got no answer): the sealed session
+  // cookie is still in the browser, and a reload once online would be signed
+  // in again. The pref keeps it across page loads (memory only when prefs are
+  // blocked); every start sends it first (start.ts beginStart), and so does
+  // the next online event.
+  let pendingInMemory = false;
+  const pendingListeners = new Set<() => void>();
+  const signOutPending = (): boolean => {
+    try {
+      if (prefs) return prefs.getItem(PENDING_LOGOUT_PREF) === "1";
+    } catch {
+      /* unreadable: this page's own memory */
+    }
+    return pendingInMemory;
+  };
+  const setPending = (on: boolean) => {
+    pendingInMemory = on;
+    try {
+      if (on) prefs?.setItem(PENDING_LOGOUT_PREF, "1");
+      else prefs?.removeItem(PENDING_LOGOUT_PREF);
+    } catch (e) {
+      console.warn("could not remember the pending sign-out", e);
+    }
+    for (const fn of [...pendingListeners]) fn();
+  };
+  /** POST /auth/logout: true for any answer (a 401 means the session had already ended), false for none. */
+  const postLogout = (): Promise<boolean> =>
+    fetchFn("/auth/logout", { method: "POST", headers: { "x-potem": "1" } }).then(
+      () => true,
+      (e: unknown) => {
+        console.warn("sign-out request got no answer", e);
+        return false;
+      },
+    );
+  let finishing: Promise<boolean> | null = null;
+  const finishSignOut = (): Promise<boolean> => {
+    if (!signOutPending()) return Promise.resolve(true);
+    finishing ??= postLogout()
+      .then((heard) => {
+        if (heard) setPending(false);
+        return heard;
+      })
+      .finally(() => {
+        finishing = null;
+      });
+    return finishing;
+  };
+  win.addEventListener("online", () => {
+    if (signOutPending()) void finishSignOut();
+  });
+
   // A sign-out in flight; close() waits for it, so a takeover can't keep a database the sign-out must delete.
   let loggingOut: Promise<void> | null = null;
   const signOut = (): Promise<void> => {
-    const p = client.logout();
+    const p = client.logout().then(() => {
+      if (client.signedOutLocally) setPending(true);
+    });
     loggingOut = p.catch(() => undefined);
     return p;
   };
@@ -188,16 +244,19 @@ export function createWebHost(env: WebHostEnv): Host {
       expire: () => client.markSignedOut("expired", { broadcast: false }),
       signIn: (returnTo) => win.location.assign(`/auth/login?${new URLSearchParams({ return_to: returnTo })}`),
       signOut,
-      get signedOutLocally() {
-        return client.signedOutLocally;
-      },
       async discardSaved() {
         if (!client.signedOut) throw new Error("discardSaved: the session hasn't ended");
-        await fetchFn("/auth/logout", { method: "POST", headers: { "x-potem": "1" } }).catch((e: unknown) =>
-          console.warn("sign-out request failed", e),
-        );
+        if (!(await postLogout())) setPending(true);
         await destroyLocal();
       },
+      get signOutPending() {
+        return signOutPending();
+      },
+      onSignOutPending(cb) {
+        pendingListeners.add(cb);
+        return () => void pendingListeners.delete(cb);
+      },
+      finishSignOut,
     },
     openSocket: () => new win.WebSocket(new URL("/bff/socket", win.location.href).href.replace(/^http/, "ws")),
     hiddenSocketCloseMs: HIDDEN_SOCKET_CLOSE_MS,

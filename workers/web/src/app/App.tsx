@@ -18,6 +18,7 @@ import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus, type UpdateWatch } from "./views/Notice.tsx";
 import { ImagePreview } from "./views/ImagePreview.tsx";
+import { SignInControls } from "./views/SignIn.tsx";
 import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx";
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
@@ -196,7 +197,6 @@ export function SignedOut() {
     lapsedEdits: editing.lapsedEdits(),
     droppedUploads: editing.droppedUploads(),
     discarded: editing.discarded(),
-    signedOutLocally: session.signedOutLocally,
     discardedSaved: discard === "done",
   });
   return (
@@ -205,9 +205,7 @@ export function SignedOut() {
       {lines.map((line) => (
         <p key={line}>{line}</p>
       ))}
-      <button type="button" className="text-button link" onClick={() => session.signIn(returnTo)}>
-        Sign in
-      </button>
+      <SignInControls session={session} returnTo={returnTo} />
       {expired && discard !== "done" && (
         <>
           {" "}

@@ -2,7 +2,7 @@ import { IDBFactory } from "fake-indexeddb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
 import { UPLOAD_TIMEOUT_MS, REQUEST_TIMEOUT_MS } from "./api.ts";
-import { readSavedStart } from "./start.ts";
+import { beginStart, readSavedStart } from "./start.ts";
 import { createWebHost } from "./web-host.ts";
 
 const json = (body: unknown, status = 200) =>
@@ -392,9 +392,81 @@ describe("createWebHost: openStorage", () => {
     await host.openStorage();
     await host.session.signOut();
     expect(host.session.signOutReason).toBe("signed_out");
-    expect(host.session.signedOutLocally).toBe(true);
+    // The cookie is still in the browser: the sign-out stays pending until the server hears it.
+    expect(host.session.signOutPending).toBe(true);
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
     await eventually(async () => (await names(idb)).length === 0);
     expect(ls.getItem("potem.server_id")).toBeNull();
+  });
+
+  it("an answered sign-out leaves nothing pending", async () => {
+    const { host, ls } = storageSetup();
+    await host.openStorage();
+    await host.session.signOut();
+    expect(host.session.signOutPending).toBe(false);
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
+  });
+
+  /** A page whose prefs say a sign-out is pending; `logout` answers its POSTs. */
+  function pendingSetup(logout: () => Response) {
+    const s = storageSetup({ logout });
+    s.ls.setItem("potem.pending_logout", "1");
+    const calls = () => s.fake.fetch.mock.calls.map((c) => `${(c[1] as RequestInit | undefined)?.method ?? "GET"} ${String(c[0])}`);
+    return { ...s, calls };
+  }
+  const offline = () => {
+    throw new TypeError("Failed to fetch");
+  };
+
+  it("a pending flag makes the next start POST logout before any session read", async () => {
+    const { host, ls, calls, idb } = pendingSetup(() => json({ error: "signed_out" }, 401));
+    expect(await beginStart(host)).toEqual({ signedOut: "finished" });
+    expect(calls()).toEqual(["POST /auth/logout"]);
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
+    expect(host.session.signOutPending).toBe(false);
+    expect(await names(idb)).toEqual([]);
+  });
+
+  it("a start with the flag and no network neither reads the session nor opens storage", async () => {
+    const { host, ls, calls, idb } = pendingSetup(offline);
+    expect(await beginStart(host)).toEqual({ signedOut: "pending" });
+    expect(calls()).toEqual(["POST /auth/logout"]);
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
+    expect(await names(idb)).toEqual([]);
+  });
+
+  it("a start without the flag opens storage", async () => {
+    const { host } = storageSetup();
+    const begun = await beginStart(host);
+    expect("opened" in begun && begun.opened?.offline).toBe(false);
+  });
+
+  it("the flag clears after an answered logout, and stays after one that got no answer", async () => {
+    let answer: () => Response = offline;
+    const { host, ls } = pendingSetup(() => answer());
+    expect(await host.session.finishSignOut()).toBe(false);
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
+    answer = () => new Response(null, { status: 204 });
+    expect(await host.session.finishSignOut()).toBe(true);
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
+    // Nothing pending: nothing to send.
+    expect(await host.session.finishSignOut()).toBe(true);
+  });
+
+  it("the online event retries a pending sign-out, and tells the page", async () => {
+    let answer: () => Response = offline;
+    const { host, ls, fake, calls } = pendingSetup(() => answer());
+    const heard = vi.fn();
+    host.session.onSignOutPending(heard);
+    answer = () => new Response(null, { status: 204 });
+    for (const fn of fake.listeners.get("online") ?? []) fn(new Event("online"));
+    await eventually(async () => ls.getItem("potem.pending_logout") === null);
+    expect(calls()).toEqual(["POST /auth/logout"]);
+    expect(heard).toHaveBeenCalled();
+    // Nothing pending: a later online event sends nothing.
+    for (const fn of fake.listeners.get("online") ?? []) fn(new Event("online"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(calls()).toEqual(["POST /auth/logout"]);
   });
 
   it("an explicit sign-out also deletes the other potem- databases, and nothing else", async () => {
@@ -439,6 +511,8 @@ describe("createWebHost: openStorage", () => {
     await host.session.discardSaved();
     expect(await names(idb)).toEqual([]);
     expect(ls.getItem("potem.server_id")).toBeNull();
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
+    expect(host.session.signOutPending).toBe(true);
   });
 
   it("close() waits for a sign-out in flight, which then deletes the database", async () => {

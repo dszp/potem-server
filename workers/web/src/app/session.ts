@@ -98,7 +98,7 @@ export interface SessionClient {
    * with a refusal.
    */
   logout(): Promise<void>;
-  /** true when the sign-out got no answer: this device's data is gone, the server's session may not be. */
+  /** true when the sign-out got no answer: this device's data is gone, the server's session may not be (web-host.ts keeps it pending). */
   readonly signedOutLocally: boolean;
   /**
    * Runs the signed-out flow with `reason`; later calls do nothing, so the

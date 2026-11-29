@@ -380,18 +380,13 @@ export function signedOutLines(s: {
   droppedUploads: number;
   /** Edits and uploads an explicit sign-out discarded; null when there was none. */
   discarded: number | null;
-  /** The explicit sign-out got no answer from the server. */
-  signedOutLocally: boolean;
   /** After an expiry, the person pressed Sign out and the kept edits were deleted. */
   discardedSaved: boolean;
 }): string[] {
   const lines =
     s.reason === "expired"
       ? [s.discardedSaved ? unsavedEditsText(s.lapsedEdits) : lapsedEditsText(s.lapsedEdits), droppedUploadsText(s.droppedUploads)]
-      : [
-          unsavedEditsText(s.discarded),
-          s.signedOutLocally ? "Signed out on this device. Sign in again when you're online to end the session everywhere." : null,
-        ];
+      : [unsavedEditsText(s.discarded)];
   return lines.filter((l): l is string => l !== null);
 }
 

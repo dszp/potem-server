@@ -4,10 +4,19 @@ import { describe, expect, it, vi } from "vitest";
 import { AppContext, type AppDeps, SignedOut } from "./App.tsx";
 import type { SignOutReason } from "./host.ts";
 
-function render(reason: SignOutReason, over: { lapsedEdits?: number; signedOutLocally?: boolean; discarded?: number } = {}) {
+function render(reason: SignOutReason, over: { lapsedEdits?: number; pending?: boolean; discarded?: number } = {}) {
   vi.stubGlobal("window", { location: { pathname: "/", search: "" } });
   const deps = {
-    host: { session: { signOutReason: reason, signedOutLocally: over.signedOutLocally ?? false, signIn: () => {}, discardSaved: async () => {} } },
+    host: {
+      session: {
+        signOutReason: reason,
+        signOutPending: over.pending ?? false,
+        onSignOutPending: () => () => {},
+        finishSignOut: async () => true,
+        signIn: () => {},
+        discardSaved: async () => {},
+      },
+    },
     editing: {
       lapsedEdits: () => over.lapsedEdits ?? 0,
       droppedUploads: () => 0,
@@ -35,9 +44,10 @@ describe("SignedOut", () => {
     expect(html).not.toContain("Sign out");
   });
 
-  it("after a sign-out the server didn't hear, says the session may still be live", () => {
-    expect(render("signed_out", { signedOutLocally: true })).toContain(
-      "Signed out on this device. Sign in again when you&#x27;re online to end the session everywhere.",
-    );
+  it("while a sign-out the server didn't hear is pending, says the data is gone and the sign-out needs the internet", () => {
+    const line = "Your data is removed from this device. Connect to the internet to finish signing out.";
+    expect(render("signed_out", { pending: true })).toContain(line);
+    expect(render("expired", { pending: true })).toContain(line);
+    expect(render("signed_out")).not.toContain(line);
   });
 });

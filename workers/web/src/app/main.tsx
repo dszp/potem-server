@@ -8,10 +8,10 @@ import { App, AppContext, type AppDeps, LoadingPage } from "./App.tsx";
 import { blockStrayFileDrops } from "./drag.ts";
 import { dirtyEditors } from "./edit-session.ts";
 import { createEditing, flushWithin, mayReloadSilently, warnOnLeave, watchOnline } from "./editing.ts";
-import type { Host, OpenedStorage } from "./host.ts";
 import { createLoader } from "./loader.ts";
 import { createConnectivity } from "./offline.ts";
 import {
+  beginStart,
   createStorageGate,
   leaveOldServer,
   readSavedStart,
@@ -24,6 +24,7 @@ import { NO_UPDATES, createUpdates } from "./sw-register.ts";
 import { createWebHost } from "./web-host.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
 import { OpenElsewhere } from "./views/OpenElsewhere.tsx";
+import { SignedOutPage } from "./views/SignIn.tsx";
 
 // One tab at a time is the active one (active-tab.ts). This tab claims it
 // before anything else: a tab that loses opens no database, creates no host
@@ -60,17 +61,6 @@ function showElsewhere(): void {
   );
 }
 
-async function openSaved(host: Host): Promise<OpenedStorage | null> {
-  try {
-    return await host.openStorage();
-  } catch (e) {
-    // Nothing to open (signed out, or offline with no saved key): the app
-    // shows its sign-in or load-failure screen, as it does without storage.
-    console.warn("could not open local storage", e);
-    return null;
-  }
-}
-
 async function start(): Promise<void> {
   if (!(await activeTab.claim())) {
     showElsewhere();
@@ -81,7 +71,13 @@ async function start(): Promise<void> {
   root.render(<LoadingPage />);
   const store = new MirrorStore();
   const host = createWebHost({ win: window, store });
-  const opened = await openSaved(host);
+  // A sign-out the server hasn't heard goes first; until it has, nothing reads the session or opens storage.
+  const begun = await beginStart(host);
+  if ("signedOut" in begun) {
+    root.render(<SignedOutPage session={host.session} returnTo={window.location.pathname + window.location.search} />);
+    return;
+  }
+  const { opened } = begun;
   const syncStorage = opened?.storage ?? memoryStorage();
   // An offline open past the saved session deadlines hydrates no rows, and is
   // lapsed unless the session answers (readSavedStart).

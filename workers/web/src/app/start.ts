@@ -10,7 +10,7 @@
 import type { Outbox } from "../sync/outbox.ts";
 import type { StoredMutation } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import { type KeyCheck, NetworkError, type OpenedStorage, type Prefs, type Session, SignedOutError } from "./host.ts";
+import { type Host, type KeyCheck, NetworkError, type OpenedStorage, type Prefs, type Session, SignedOutError } from "./host.ts";
 import { INFO_META, type Loader, type SavedSync, watchVisiblePoll } from "./loader.ts";
 import { droppedUploadsText, unsavedEditsText } from "./model.ts";
 import { DEADLINES_META, lapsedAt, parseDeadlines } from "./offline.ts";
@@ -111,6 +111,27 @@ export function createStorageGate(deps: StorageGateDeps): StorageGate {
     cause: () => cause,
     ready: () => verdict.then((v) => (v === "ok" ? undefined : never)),
   };
+}
+
+/**
+ * The first step of every start. A sign-out the server hasn't heard is sent
+ * first: until it is, the session cookie could sign this browser back in, so
+ * the page neither reads the session nor opens storage, and shows the
+ * signed-out screen whatever the answer ("finished": the server heard it;
+ * "pending": no answer). Otherwise it opens storage: null when there is
+ * nothing to open (signed out, or offline with no saved key), and the app then
+ * shows its sign-in or load-failure screen, as it does without storage.
+ */
+export async function beginStart(
+  host: Pick<Host, "session" | "openStorage">,
+): Promise<{ signedOut: "finished" | "pending" } | { opened: OpenedStorage | null }> {
+  if (host.session.signOutPending) return { signedOut: (await host.session.finishSignOut()) ? "finished" : "pending" };
+  try {
+    return { opened: await host.openStorage() };
+  } catch (e) {
+    console.warn("could not open local storage", e);
+    return { opened: null };
+  }
 }
 
 /**

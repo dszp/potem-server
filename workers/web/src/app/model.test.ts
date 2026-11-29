@@ -590,7 +590,7 @@ describe("editStatusText without storage", () => {
 });
 
 describe("signedOutLines", () => {
-  const base = { lapsedEdits: 0, droppedUploads: 0, discarded: null, signedOutLocally: false, discardedSaved: false };
+  const base = { lapsedEdits: 0, droppedUploads: 0, discarded: null, discardedSaved: false };
 
   it("an expired session says how many edits wait for the next sign-in, and the files that were lost", () => {
     expect(signedOutLines({ ...base, reason: "expired", lapsedEdits: 2, droppedUploads: 1, discarded: 3 })).toEqual([
@@ -606,13 +606,6 @@ describe("signedOutLines", () => {
   it("an explicit sign-out counts what it discarded", () => {
     expect(signedOutLines({ ...base, reason: "signed_out", discarded: 1 })).toEqual(["1 change wasn't saved."]);
     expect(signedOutLines({ ...base, reason: "signed_out", discarded: 0 })).toEqual([]);
-  });
-
-  it("a sign-out the server didn't hear says so", () => {
-    expect(signedOutLines({ ...base, reason: "signed_out", discarded: 1, signedOutLocally: true })).toEqual([
-      "1 change wasn't saved.",
-      "Signed out on this device. Sign in again when you're online to end the session everywhere.",
-    ]);
   });
 });
 
