@@ -141,6 +141,27 @@ describe("createSessionClient", () => {
     expect(client.signedOut).toBe(true);
   });
 
+  it("ensureFresh() rejects on a network error, reading or refreshing, and the session stays signed in", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(LOCAL_START);
+    const now = LOCAL_START / 1000;
+    let failRead = true;
+    const { fn } = stubFetch((c) => {
+      if (c.url === "/bff/session") {
+        if (failRead) throw new TypeError("Failed to fetch");
+        return json(signedInInfo({ now, refresh_at: now - 1 }));
+      }
+      throw new TypeError("Failed to fetch");
+    });
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await expect(client.ensureFresh()).rejects.toBeInstanceOf(TypeError);
+    expect(client.signedOut).toBe(false);
+    failRead = false;
+    await expect(client.ensureFresh()).rejects.toBeInstanceOf(TypeError);
+    expect(client.signedOut).toBe(false);
+    expect(client.signOutReason).toBeNull();
+  });
+
   it("touch() records activity and tells the other tabs, which record it too", async () => {
     const { fn } = stubFetch(() => json({}));
     const other = createSessionClient(fn, { store: filledStore(), locks: null, channel: channel() });
