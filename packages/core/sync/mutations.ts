@@ -322,8 +322,10 @@ export async function applyBatch(
 }
 
 // One line per mutation: its op, ids and outcome, never its fields (the
-// owner's titles and notes) or the caller's identity; the app install and
-// sign-in come from the token's client stamp. Values from a mutation
+// owner's titles and notes) or who signed in; the app install and sign-in come
+// from the token's client stamp. client_id is the trustworthy label (the
+// library generates it); client_name is whatever the client registered, kept
+// to 60 printable ASCII characters, and can claim another app's name. Values from a mutation
 // that failed validation are logged only when they have the shape of an op or
 // an id, so a client can't write arbitrary text into the log.
 const LOGGABLE_OP = /^[a-z_]{1,20}(\.[a-z_]{1,20}){0,2}$/;

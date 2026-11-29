@@ -81,7 +81,12 @@ export function authorizationServerOptions<E>(opts: {
   // Props with the client stamp (types.ts Props.client) for this token, or
   // null when the grant already carries the same stamp.
   const stamped = async (env: E, clientId: string, grantId: string, props: Record<string, unknown>) => {
-    const name = await lookupClientName?.(env, clientId).catch(() => null);
+    const prior = props.client as Props["client"];
+    // A failed lookup keeps the name already stamped for this client, rather
+    // than rewriting the grant without it until the next refresh.
+    const name = lookupClientName
+      ? await lookupClientName(env, clientId).catch(() => (prior?.id === clientId ? prior.name : null))
+      : null;
     const client = await clientStamp(clientId, grantId, name);
     return sameStamp(props.client as Props["client"], client) ? null : { ...props, client };
   };

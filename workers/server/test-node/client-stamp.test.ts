@@ -47,4 +47,29 @@ describe("the token callback stamps the client", () => {
     expect(props.client).toMatchObject({ id: "client-1" });
     expect(Object.keys(props).some((k) => k.includes("handoff"))).toBe(false);
   });
+
+  // The refresh path runs the grant check first: an env whose index reports epoch "e".
+  const refreshEnv = { ownerIndex: () => ({ authState: async () => ({ epoch: "e", reauth: false }) }) };
+  const refresh = (lookup: (env: unknown, id: string) => Promise<string | null>, props: Record<string, unknown>) =>
+    authorizationServerOptions<Record<string, unknown>>({ origin: "https://todo.example.com", toAppEnv: (e) => e as never, lookupClientName: lookup })
+      .tokenExchangeCallback!({
+        grantType: "refresh_token", clientId: "client-1", subjectClientId: "client-1", userId: "owner",
+        grantId: "grant-1", scope: [], requestedScope: [], resource: "https://todo.example.com/api/v1", props, env: refreshEnv,
+      } as never);
+  const grant = () => ({ user: "u", epoch: "e", authorized_at: Date.now() });
+
+  it("stamps a grant from before the stamp at its next refresh, then leaves it alone", async () => {
+    const r = (await refresh(async () => "Potem Web", grant())) as { newProps: Record<string, unknown> };
+    expect(r.newProps.client).toMatchObject({ id: "client-1", name: "Potem Web" });
+    expect(await refresh(async () => "Potem Web", r.newProps)).toBeUndefined();
+  });
+
+  it("keeps the stamped name when the lookup fails", async () => {
+    const stamped = ((await refresh(async () => "Potem Web", grant())) as { newProps: Record<string, unknown> }).newProps;
+    expect(await refresh(async () => { throw new Error("kv down"); }, stamped)).toBeUndefined();
+  });
+
+  it("never stamps a revoked grant", async () => {
+    await expect(refresh(async () => "Potem Web", { ...grant(), epoch: "old" })).rejects.toThrow();
+  });
 });
