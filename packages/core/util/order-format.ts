@@ -7,7 +7,8 @@
 //
 // Exact: the fraction is copied as digits, never through a Date (which keeps
 // milliseconds only). An offset is whole minutes, so it moves the seconds part
-// alone. A value that isn't a full date-time is returned unchanged.
+// alone. Any other instant Date can read is converted at millisecond
+// precision; a value that isn't an instant is returned unchanged.
 
 const ORDER_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})?$/;
 
@@ -15,24 +16,41 @@ export const ORDER_FRACTION_DIGITS = 7;
 
 export function normalizeOrder(value: string): string {
   const m = ORDER_RE.exec(value);
-  if (!m) return value;
+  if (!m) return fromDate(value);
   const [, y, mo, d, h, mi, s, frac = "", zone = "Z"] = m;
-  const ms = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s);
-  const check = new Date(ms);
-  // Reject what Date.UTC would roll over (month 13, second 99, Feb 30).
+  // setUTCFullYear, not Date.UTC, which reads years 0-99 as 1900-1999.
+  const at = new Date(0);
+  at.setUTCFullYear(+y, +mo - 1, +d);
+  at.setUTCHours(+h, +mi, +s, 0);
+  // Reject what Date would roll over (month 13, second 99, Feb 30).
   if (
-    check.getUTCFullYear() !== +y || check.getUTCMonth() !== +mo - 1 || check.getUTCDate() !== +d ||
-    check.getUTCHours() !== +h || check.getUTCMinutes() !== +mi || check.getUTCSeconds() !== +s
+    at.getUTCFullYear() !== +y || at.getUTCMonth() !== +mo - 1 || at.getUTCDate() !== +d ||
+    at.getUTCHours() !== +h || at.getUTCMinutes() !== +mi || at.getUTCSeconds() !== +s
   ) {
     return value;
   }
-  let utc = ms;
+  let utc = at.getTime();
   if (zone !== "Z" && zone !== "z") {
     const sign = zone[0] === "-" ? -1 : 1;
     utc -= sign * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4, 6))) * 60_000;
   }
-  const whole = new Date(utc).toISOString().slice(0, 19);
-  return `${whole}.${frac.padEnd(ORDER_FRACTION_DIGITS, "0").slice(0, ORDER_FRACTION_DIGITS)}Z`;
+  return withFraction(utc, frac) ?? value;
+}
+
+// Any other instant Date can read ("…T23:10Z", "+0500", a bare date): its
+// milliseconds are all Date keeps, which is all such a value carries anyway.
+function fromDate(value: string): string {
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return value;
+  return withFraction(ms - (ms % 1000 + 1000) % 1000, String(((ms % 1000) + 1000) % 1000).padStart(3, "0")) ?? value;
+}
+
+// "YYYY-MM-DDTHH:MM:SS" of a whole-second instant plus the fraction's digits;
+// null outside years 0000-9999, which have no four-digit form.
+function withFraction(wholeMs: number, frac: string): string | null {
+  const iso = new Date(wholeMs).toISOString();
+  if (!/^\d{4}-/.test(iso)) return null;
+  return `${iso.slice(0, 19)}.${frac.padEnd(ORDER_FRACTION_DIGITS, "0").slice(0, ORDER_FRACTION_DIGITS)}Z`;
 }
 
 // For nullable columns: null and undefined pass through.

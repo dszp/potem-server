@@ -108,12 +108,14 @@ describe("migration: one order form", () => {
     sql.exec("INSERT INTO tasks (task_id, list_id, title, status, committed_order, order_datetime) VALUES ('T', 'L', 't', 'notStarted', '2026-11-28T23:10:17Z', '2026-11-28T23:10:36.8014458Z')");
     sql.exec("INSERT INTO tasks (task_id, list_id, title, status, order_datetime) VALUES ('U', 'L', 'u', 'notStarted', '2026-11-28T23:10:36.0000000Z')");
     sql.exec("INSERT INTO checklist_items (item_id, task_id, list_id, display_name, is_checked, order_datetime) VALUES ('S', 'U', 'L', 's', 0, '2026-11-28T23:10:19Z')");
+    sql.exec("INSERT INTO tasks (task_id, list_id, title, status, order_datetime) VALUES ('V', 'L', 'v', 'notStarted', '2026-11-28T23:10:40Z')");
+    sql.exec("INSERT INTO tasks (task_id, list_id, title, status, order_datetime) VALUES ('W', 'L', 'w', 'notStarted', '2026-11-28T23:10:41.0000000Z')");
     const seqOf = (kind: string, id: string) =>
       sql.exec<{ seq: number }>(
         "SELECT l.seq FROM sync_log l JOIN entity_map m ON m.kind = l.kind AND m.sid = l.sid WHERE l.kind = ? AND m.graph_id = ?",
         kind, id,
       ).one().seq;
-    const before = { L: seqOf("list", "L"), G: seqOf("list_group", "G"), T: seqOf("task", "T"), U: seqOf("task", "U") };
+    const before = { L: seqOf("list", "L"), G: seqOf("list_group", "G"), T: seqOf("task", "T"), U: seqOf("task", "U"), V: seqOf("task", "V"), W: seqOf("task", "W") };
     applyMigrations(sql);
     expectOneForm(sql);
     expect(storedOrders(sql)).toMatchObject({
@@ -121,11 +123,13 @@ describe("migration: one order form", () => {
       "tasks.committed_order:T": "2026-11-28T23:10:17.0000000Z",
       "tasks.order_datetime:T": "2026-11-28T23:10:36.8014458Z",
     });
-    // Rows whose value changed are logged again (a step's change logs its task);
-    // a row already in the one form isn't touched.
+    // Rows whose value changed are logged again (a step's change logs its task:
+    // U's own order is already in the one form); W, with nothing to rewrite, isn't.
     expect(seqOf("list", "L")).toBeGreaterThan(before.L);
     expect(seqOf("list_group", "G")).toBeGreaterThan(before.G);
     expect(seqOf("task", "T")).toBeGreaterThan(before.T);
     expect(seqOf("task", "U")).toBeGreaterThan(before.U);
+    expect(seqOf("task", "V")).toBeGreaterThan(before.V); // order_datetime its only change
+    expect(seqOf("task", "W")).toBe(before.W); // already in the one form
   });
 });
