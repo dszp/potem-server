@@ -119,12 +119,35 @@ export function createWebHost(env: WebHostEnv): Host {
     if (signOutPending()) void finishSignOut();
   });
 
+  const discardSaved = async (): Promise<void> => {
+    if (!client.signedOut) throw new Error("discardSaved: the session hasn't ended");
+    // Pending until the server confirms, and the data goes at once: a slow
+    // logout request mustn't leave it on disk, nor a tab closed meanwhile
+    // forget that the server's session may still be open.
+    setPending(true);
+    const [confirmed] = await Promise.all([postLogout(), destroyLocal()]);
+    if (confirmed) setPending(false);
+  };
+
   // A sign-out in flight; close() waits for it, so a takeover can't keep a database the sign-out must delete.
   let loggingOut: Promise<void> | null = null;
   const signOut = (): Promise<void> => {
-    const p = client.logout().then(() => {
-      if (client.signedOutLocally) setPending(true);
-    });
+    // After an expiry the session has already ended, so logout() would do
+    // nothing: Sign out then means discarding what the expiry kept.
+    if (client.signedOut) return discardSaved();
+    // Pending from the start: a tab closed while the request is out must not
+    // leave a live cookie that the next start trusts. A confirmed answer
+    // clears it, and so does a refusal, which leaves the page signed in.
+    setPending(true);
+    const p = client.logout().then(
+      () => {
+        if (!client.signedOutLocally) setPending(false);
+      },
+      (e: unknown) => {
+        setPending(false);
+        throw e;
+      },
+    );
     loggingOut = p.catch(() => undefined);
     return p;
   };
@@ -256,15 +279,7 @@ export function createWebHost(env: WebHostEnv): Host {
       expire: () => client.markSignedOut("expired", { broadcast: false }),
       signIn: (returnTo) => win.location.assign(`/auth/login?${new URLSearchParams({ return_to: returnTo })}`),
       signOut,
-      async discardSaved() {
-        if (!client.signedOut) throw new Error("discardSaved: the session hasn't ended");
-        // Pending until the server confirms, and the data goes at once: a slow
-        // logout request mustn't leave it on disk, nor a tab closed meanwhile
-        // forget that the server's session may still be open.
-        setPending(true);
-        const [confirmed] = await Promise.all([postLogout(), destroyLocal()]);
-        if (confirmed) setPending(false);
-      },
+      discardSaved,
       get signOutPending() {
         return signOutPending();
       },

@@ -400,6 +400,33 @@ describe("createWebHost: openStorage", () => {
     expect(ls.getItem("potem.server_id")).toBeNull();
   });
 
+  it("a sign-out is pending from the moment it starts, so a tab closed mid-request still finishes it", async () => {
+    const { host, ls } = storageSetup({ logout: () => new Promise<Response>(() => {}) });
+    await host.openStorage();
+    void host.session.signOut();
+    expect(ls.getItem("potem.pending_logout")).toBe("1");
+  });
+
+  it("a sign-out the server refuses clears the pending mark and stays signed in", async () => {
+    const { host, ls } = storageSetup({ logout: () => new Response(null, { status: 403 }) });
+    await host.openStorage();
+    await expect(host.session.signOut()).rejects.toThrow();
+    expect(host.session.signedOut).toBe(false);
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
+  });
+
+  it("Sign out after the session expired deletes the kept data, as discardSaved does", async () => {
+    const { host, idb, ls, setSession } = storageSetup();
+    await host.openStorage();
+    setSession(() => json({ signed_in: false }));
+    await host.session.ensureFresh();
+    expect(host.session.signOutReason).toBe("expired");
+    await host.session.signOut();
+    expect(await names(idb)).toEqual([]);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
+  });
+
   it("an answered sign-out leaves nothing pending", async () => {
     const { host, ls } = storageSetup();
     await host.openStorage();
@@ -522,6 +549,7 @@ describe("createWebHost: openStorage", () => {
     await host.session.discardSaved();
     expect(await names(idb)).toEqual([]);
     expect(ls.getItem("potem.server_id")).toBeNull();
+    expect(ls.getItem("potem.pending_logout")).toBeNull();
     expect(fake.fetch.mock.calls.map((c) => `${(c[1] as RequestInit | undefined)?.method ?? "GET"} ${String(c[0])}`)).toContain("POST /auth/logout");
   });
 
@@ -563,7 +591,7 @@ describe("createWebHost: openStorage", () => {
     const closing = opened.close().then(() => (closed = true));
     await new Promise((r) => setTimeout(r, 20));
     expect(closed).toBe(false);
-    answerLogout(json({}));
+    answerLogout(new Response(null, { status: 204 }));
     await signingOut;
     await closing;
     // Deleted by the sign-out before close() resolved, not left for the next tab to open.
