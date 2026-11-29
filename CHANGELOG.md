@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Web client: the app reaches the BFF, the session and the page's platform APIs only through a
+  `Host` (`src/app/host.ts`), and the sync engine writes its state through a `SyncStorage`
+  (`src/sync/storage.ts`, in memory for now), so a desktop host can reuse the app. No change
+  in web behaviour.
+
 ## [0.21.1] – 2026-11-28
 
 ### Fixed
