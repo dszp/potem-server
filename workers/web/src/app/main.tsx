@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import "./styles.css";
+import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { App, AppContext, type AppDeps } from "./App.tsx";
 import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
@@ -19,7 +20,8 @@ const fetchFn: typeof fetch = withTimeout((input, init) => fetch(input, init));
 const store = new MirrorStore();
 const session = createSessionClient(fetchFn, { store });
 const bff = createBffFetch(fetchFn, session);
-const loader = createLoader(bff, store, session);
+const syncStorage = memoryStorage();
+const loader = createLoader(bff, store, session, syncStorage);
 // Reading localStorage throws when the browser blocks site data; edits then
 // use a client_id for this page only.
 let storage: Storage | null = null;

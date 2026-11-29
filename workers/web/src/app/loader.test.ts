@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FeedChange, FeedPage } from "../sync/feed.ts";
+import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError, createBffFetch } from "./api.ts";
 import { createSessionClient } from "./session.ts";
@@ -106,7 +107,7 @@ describe("a sign-out while a feed page is being read", () => {
     }) as typeof fetch;
     const store = new MirrorStore();
     const session = createSessionClient(fetchFn, { store, locks: null, channel: null });
-    const loader = createLoader(createBffFetch(fetchFn, session), store, session);
+    const loader = createLoader(createBffFetch(fetchFn, session), store, session, memoryStorage());
     const loading = loader.load();
     await reading;
     session.markSignedOut();
@@ -134,7 +135,7 @@ describe("createLoader", () => {
   it("reads /sync/info first, then pulls every page into the store", async () => {
     const { fn, paths } = server();
     const store = new MirrorStore();
-    const loader = createLoader(fn, store, LIVE);
+    const loader = createLoader(fn, store, LIVE, memoryStorage());
     await loader.load();
     expect(paths).toEqual([
       "sync/info",
@@ -146,7 +147,7 @@ describe("createLoader", () => {
   });
 
   it("computes today in the server's zone", async () => {
-    const loader = createLoader(server().fn, new MirrorStore(), LIVE);
+    const loader = createLoader(server().fn, new MirrorStore(), LIVE, memoryStorage());
     await loader.load();
     expect(loader.today(new Date("2026-11-27T04:30:00Z"))).toBe("2026-11-26");
   });
@@ -156,7 +157,7 @@ describe("createLoader", () => {
     const { fn } = stub((path) =>
       path === "sync/info" ? json({ server_id: "s", capabilities: {} }) : json(page([], "1")),
     );
-    const loader = createLoader(fn, new MirrorStore(), LIVE);
+    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage());
     await loader.load();
     await loader.load();
     expect(loader.info()?.timezone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
@@ -168,7 +169,7 @@ describe("createLoader", () => {
     const { fn } = stub((path) =>
       path === "sync/info" ? json({ server_id: "s", timezone: "Not/AZone", capabilities: {} }) : json(page([], "1")),
     );
-    const loader = createLoader(fn, new MirrorStore(), LIVE);
+    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage());
     await loader.load();
     await loader.load();
     expect(loader.info()?.timezone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
@@ -177,14 +178,14 @@ describe("createLoader", () => {
   });
 
   it("throws when /sync/info fails", async () => {
-    const loader = createLoader(stub(() => json({ error: "x" }, 502)).fn, new MirrorStore(), LIVE);
+    const loader = createLoader(stub(() => json({ error: "x" }, 502)).fn, new MirrorStore(), LIVE, memoryStorage());
     await expect(loader.load()).rejects.toThrow();
   });
 
   it("reload() pulls incrementally from the kept cursor", async () => {
     const { fn, paths } = server();
     const store = new MirrorStore();
-    const loader = createLoader(fn, store, LIVE);
+    const loader = createLoader(fn, store, LIVE, memoryStorage());
     await loader.load();
     paths.length = 0;
     await loader.reload();
@@ -194,7 +195,7 @@ describe("createLoader", () => {
 
   it("reload() before a load does nothing", async () => {
     const { fn, paths } = server();
-    await createLoader(fn, new MirrorStore(), LIVE).reload();
+    await createLoader(fn, new MirrorStore(), LIVE, memoryStorage()).reload();
     expect(paths).toEqual([]);
   });
 
@@ -204,7 +205,7 @@ describe("createLoader", () => {
       if (path === "sync/info") return json({ server_id: "s", timezone: "America/New_York", capabilities: {} });
       return fail ? json({ error: "x" }, 502) : json(page([], "1"));
     });
-    const loader = createLoader(fn, new MirrorStore(), LIVE);
+    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage());
     const seen: string[] = [];
     const stop = loader.onPulled(() => seen.push("pulled"));
     await loader.load();
@@ -222,7 +223,7 @@ describe("createLoader", () => {
 
   it("concurrent reloads share one pull", async () => {
     const { fn, paths } = server();
-    const loader = createLoader(fn, new MirrorStore(), LIVE);
+    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage());
     await loader.load();
     paths.length = 0;
     await Promise.all([loader.reload(), loader.reload()]);
@@ -278,7 +279,7 @@ describe("pullAfter", () => {
 
   it("waits for a pull already in flight, then runs a fresh one", async () => {
     const { fn, paths, gates } = gatedServer();
-    const loader = createLoader(fn, new MirrorStore(), LIVE);
+    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage());
     await loader.load();
     paths.length = 0;
     const early = loader.reload();
@@ -310,7 +311,7 @@ describe("pullAfter", () => {
       }
       return json(page([], "1"));
     };
-    const loader = createLoader(fn, new MirrorStore(), LIVE);
+    const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage());
     await loader.load();
     paths.length = 0;
     const failing = loader.reload();

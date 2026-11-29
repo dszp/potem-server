@@ -3,6 +3,7 @@
 // through the engine's pullAll. The cursor is kept for incremental pulls.
 
 import { type FetchPage, pullAll } from "../sync/pull.ts";
+import type { SyncStorage } from "../sync/storage.ts";
 import type { FeedPage } from "../sync/feed.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type BffFetch, SignedOutError } from "./api.ts";
@@ -102,7 +103,7 @@ function isZone(timeZone: string): boolean {
   }
 }
 
-export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pick<SessionClient, "signedOut">): Loader {
+export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pick<SessionClient, "signedOut">, storage: SyncStorage): Loader {
   const fetchPage = changesFetchPage(bffFetch, session);
   let info: ServerInfo | null = null;
   let cursor: string | null = null;
@@ -137,7 +138,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
 
   function reload(): Promise<void> {
     if (cursor === null) return Promise.resolve();
-    reloading ??= pullAll(fetchPage, store, cursor)
+    reloading ??= pullAll(fetchPage, store, storage, cursor)
       .then((r) => {
         cursor = r.cursor;
         pulled();
@@ -151,7 +152,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
   return {
     async load() {
       info = await readInfo();
-      cursor = (await pullAll(fetchPage, store, null)).cursor;
+      cursor = (await pullAll(fetchPage, store, storage, null)).cursor;
       pulled();
     },
 

@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { MirrorStore } from "../src/sync/store";
+import { memoryStorage } from "../src/sync/storage";
 import { pullAll, type FetchPage } from "../src/sync/pull";
 import type { FeedPage } from "../src/sync/feed";
 import { App, publishStats, type Stats } from "./App";
@@ -44,7 +45,7 @@ async function main(): Promise<void> {
     store.applyPage([{ kind: "task", id, seq: 0, deleted: false, data: { ...data, title: `${t.title} *` }, field_clock: {} }]);
   };
 
-  const pulled = await pullAll(fetchPage, store, null);
+  const pulled = await pullAll(fetchPage, store, memoryStorage(), null);
   const pullEnd = performance.now();
   const base = { total, open, scope, pages: pulled.pages, changes: pulled.changes, fetchMs, applyMs };
   let done = false;
