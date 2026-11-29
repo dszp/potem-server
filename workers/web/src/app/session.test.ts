@@ -436,6 +436,24 @@ describe("watchSession", () => {
     expect(client.signedOut).toBe(true);
   });
 
+  it("arms no timer past 2^31-1 ms, which a browser runs at once, and still signs out at a deadline weeks away", async () => {
+    const now = LOCAL_START / 1000;
+    const day = 86_400;
+    const { client, target } = await setup(
+      signedInInfo({ expires_at: now + 60 * day, refresh_at: now + 60 * day, idle_minutes: 30 * 24 * 60 }),
+    );
+    const spy = vi.spyOn(globalThis, "setTimeout");
+    target.dispatchEvent(new Event("keydown")); // re-arms the deadline check
+    const delays = spy.mock.calls.map((c) => c[1] ?? 0);
+    expect(delays.length).toBeGreaterThan(0);
+    for (const d of delays) expect(d).toBeLessThanOrEqual(2 ** 31 - 1);
+    spy.mockRestore();
+    await vi.advanceTimersByTimeAsync(seconds(30 * day - 60));
+    expect(client.signedOut).toBe(false);
+    await vi.advanceTimersByTimeAsync(seconds(61));
+    expect(client.signedOut).toBe(true);
+  });
+
   it("counts another tab's activity, heard on potem-session", async () => {
     // A synchronous stand-in for the channel; fake timers don't drive a real one.
     const ch = Object.assign(new EventTarget(), { postMessage: () => {} }) as unknown as BroadcastChannel;
