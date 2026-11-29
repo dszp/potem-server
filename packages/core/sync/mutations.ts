@@ -5,6 +5,7 @@
 // (packages/core/ops/), the same code the MCP tools use.
 
 import { SMART_LISTS } from "../index/change-feed";
+import { log } from "../log";
 
 export const MAX_BATCH = 25;
 // Mutations still waiting when this runs out come back `skipped`, so a batch
@@ -290,7 +291,9 @@ export async function applyBatch(
   for (const raw of body.mutations) {
     const v = validate(raw);
     if ("error" in v) {
-      results.push({ id: v.id, status: "rejected", error: v.error });
+      const r: MutationResult = { id: v.id, status: "rejected", error: v.error };
+      results.push(r);
+      logMutation(raw, r);
       continue;
     }
     const m = v;
@@ -300,7 +303,9 @@ export async function applyBatch(
     if (blocked.has(key(self)) || waits || now() > deadline) {
       blocked.add(key(self));
       if (isCreate(m.op)) uncreated.add(key(self));
-      results.push({ id: m.id, status: "skipped" });
+      const r: MutationResult = { id: m.id, status: "skipped" };
+      results.push(r);
+      logMutation(m, r);
       continue;
     }
     const r = await applyOne(store, exec, m, principal, now());
@@ -309,8 +314,27 @@ export async function applyBatch(
       if (isCreate(m.op)) uncreated.add(key(self));
     }
     results.push(r);
+    logMutation(m, r);
   }
   return { cursor: await store.syncCursor(), results };
+}
+
+// One line per mutation: its op, ids and outcome, never its fields (the
+// owner's titles and notes) or the caller's identity. Values from a mutation
+// that failed validation are logged only when they have the shape of an op or
+// an id, so a client can't write arbitrary text into the log.
+const LOGGABLE_OP = /^[a-z_]{1,20}(\.[a-z_]{1,20}){0,2}$/;
+function logMutation(raw: unknown, r: MutationResult): void {
+  const m = (raw && typeof raw === "object" ? raw : {}) as { op?: unknown; sid?: unknown };
+  const op = typeof m.op === "string" && LOGGABLE_OP.test(m.op) ? m.op : "invalid";
+  const sid = typeof m.sid === "string" && SID_RE.test(m.sid) ? m.sid : undefined;
+  log.info("mutation", {
+    op,
+    mutation_id: typeof r.id === "string" && ID_RE.test(r.id) ? r.id : "invalid",
+    ...(sid ? { sid } : {}),
+    status: r.status,
+    ...("error" in r ? { error: r.error } : {}),
+  });
 }
 
 async function applyOne(

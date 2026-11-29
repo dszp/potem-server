@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The server logs each sync mutation.** `POST /api/v1/sync/mutations` writes one `mutation`
+  log line per mutation with its `op`, `mutation_id`, `sid`, `status` and `error`, so what a
+  client sent can be read back from the Workers logs. It logs no field values and not the
+  caller's identity, and a mutation that fails validation logs only values shaped like an op
+  or an id.
+
 ### Changed
 - Web client: the app reaches the BFF, the session and the page's platform APIs only through a
   `Host` (`src/app/host.ts`), and the sync engine writes its state through a `SyncStorage`
