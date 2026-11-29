@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -22,6 +23,7 @@ import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 import type { Host } from "./host.ts";
+import type { Connectivity } from "./offline.ts";
 import { type StartState, type StorageGate, createStart } from "./start.ts";
 
 export interface AppDeps {
@@ -32,6 +34,8 @@ export interface AppDeps {
   appearance: Appearance;
   /** The check that the saved data is this server's; the first pull waits for it. */
   gate: StorageGate;
+  /** Whether the page can reach the server: the one source for the offline line and the file limits. */
+  connectivity: Connectivity;
   /** The line about edits a switch to another server discarded on the last page; null when none. */
   droppedEdits: string | null;
 }
@@ -47,7 +51,7 @@ function useApp(): AppDeps {
 type State = StartState | { status: "signed_out" };
 
 export function App() {
-  const { host, loader, gate } = useApp();
+  const { host, loader, gate, connectivity } = useApp();
   const { session } = host;
   // Saved rows show at once; start.ts reaches the network after the first render.
   const [state, setState] = useState<State>(() =>
@@ -65,17 +69,29 @@ export function App() {
     start();
   }, [start]);
 
-  // Showing saved data offline: try again when the browser says the network
-  // is back, or when the window gains focus.
+  // A start that couldn't reach the server is offline for the indicator too,
+  // whatever the browser reports; the pull that succeeds says otherwise.
   useEffect(() => {
-    if (!offline) return;
+    if (offline) connectivity.reportPull(false);
+  }, [offline, connectivity]);
+
+  // Showing saved data offline: try again when the browser says the network
+  // is back, when the window gains focus, or (below) when the push socket
+  // says hello, which covers a server that was down while the browser was online.
+  const offlineRef = useRef(offline);
+  // A page that lost the server after a good start (a pull failed) retries the same way.
+  const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
+  const unreachable = offline || !online;
+  offlineRef.current = unreachable;
+  useEffect(() => {
+    if (!unreachable) return;
     window.addEventListener("online", start);
     window.addEventListener("focus", start);
     return () => {
       window.removeEventListener("online", start);
       window.removeEventListener("focus", start);
     };
-  }, [offline, start]);
+  }, [unreachable, start]);
 
   useEffect(() => {
     if (status !== "ready") return;
@@ -94,13 +110,16 @@ export function App() {
       },
       random: Math.random,
       log: (e) => console.warn("push", e),
+      onHello: () => {
+        if (offlineRef.current) start();
+      },
     });
     return () => {
       stopActivity();
       stopFocus();
       stopLive();
     };
-  }, [status, host, session, loader]);
+  }, [status, host, session, loader, start]);
 
   switch (status) {
     case "loading":
@@ -116,7 +135,7 @@ export function App() {
         />
       );
     case "ready":
-      return <Ready offline={offline} />;
+      return <Ready />;
   }
 }
 
@@ -179,11 +198,11 @@ function useRoute(): Route {
 /**
  * The three panes: sidebar, task list, task detail. Below 900 px one shows at
  * a time (styles.css): the detail when a task is open, else the sidebar or the
- * list, with a back control on each. `offline`: the page shows saved data
- * because the server didn't answer its start.
+ * list, with a back control on each.
  */
-function Ready({ offline }: { offline: boolean }) {
-  const { host, store, loader, editing, appearance, droppedEdits } = useApp();
+function Ready() {
+  const { host, store, loader, editing, appearance, droppedEdits, connectivity } = useApp();
+  const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
   const { session, transport } = host;
   const route = useRoute();
   const today = useToday(loader);
@@ -310,6 +329,7 @@ function Ready({ offline }: { offline: boolean }) {
             myDay={myDay}
             stepOrder={canReorderSteps(loader.info())}
             uploads={uploads}
+            online={online}
           />
         ) : (
           <TaskDetail
@@ -325,6 +345,7 @@ function Ready({ offline }: { offline: boolean }) {
             myDay={myDay}
             stepOrder={canReorderSteps(loader.info())}
             uploads={uploads}
+            online={online}
             onDeleted={closeTask}
           />
         ))}
@@ -337,7 +358,7 @@ function Ready({ offline }: { offline: boolean }) {
           onClose={() => setPreview(null)}
         />
       )}
-      <EditStatus outbox={editing.outbox} notices={editing.notices} savedOffline={offline} message={droppedEdits} />
+      <EditStatus outbox={editing.outbox} notices={editing.notices} connectivity={connectivity} message={droppedEdits} />
     </div>
   );
 }

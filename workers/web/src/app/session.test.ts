@@ -467,7 +467,8 @@ describe("watchSession", () => {
     const target = new EventTarget();
     const doc = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
     const win = new EventTarget();
-    const stop = watchSession(client, { target, doc, win });
+    const saved: { endsAt: number; idleEnd: number }[] = [];
+    const stop = watchSession(client, { target, doc, win, saveDeadlines: (d) => saved.push(d) });
     const sessionChecks = () => calls.filter((c) => c.url === "/bff/session").length - 1;
     return {
       client,
@@ -476,6 +477,7 @@ describe("watchSession", () => {
       win,
       stop,
       calls,
+      saved,
       sessionChecks,
       refreshes: () => refreshes,
       answer: (a: Answer) => (session = a),
@@ -727,5 +729,45 @@ describe("watchSession", () => {
     expect(sessionChecks()).toBe(0);
     await vi.advanceTimersByTimeAsync(seconds(20 * 60));
     expect(client.signedOut).toBe(false);
+  });
+
+  describe("saving the deadlines", () => {
+    it("saves both deadlines on this device's clock when it starts", async () => {
+      const { saved } = await setup(signedInInfo({ idle_minutes: 60 }));
+      expect(saved).toEqual([{ endsAt: LOCAL_START + 12 * 3600_000, idleEnd: LOCAL_START + 60 * 60_000 }]);
+    });
+
+    it("activity saves the idle end at most once a minute", async () => {
+      const { target, saved } = await setup();
+      const first = saved.length;
+      target.dispatchEvent(new Event("pointerdown"));
+      expect(saved).toHaveLength(first + 1);
+      expect(saved.at(-1)?.idleEnd).toBe(Date.now() + 60 * 60_000);
+      vi.advanceTimersByTime(30_000);
+      target.dispatchEvent(new Event("pointerdown"));
+      target.dispatchEvent(new Event("keydown"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(saved).toHaveLength(first + 1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(saved).toHaveLength(first + 2); // the activity at 30 s, saved when the minute ends
+      expect(saved.at(-1)?.idleEnd).toBe(LOCAL_START + 30_000 + 60 * 60_000);
+    });
+
+    it("saves activity before its report goes out, so activity offline is kept", async () => {
+      const { target, saved } = await setup();
+      const first = saved.length;
+      vi.advanceTimersByTime(61_000);
+      target.dispatchEvent(new Event("pointerdown"));
+      expect(saved).toHaveLength(first + 1);
+    });
+
+    it("saves nothing after the session ended", async () => {
+      const { client, target, saved } = await setup();
+      client.markSignedOut("expired");
+      const n = saved.length;
+      vi.advanceTimersByTime(61_000);
+      target.dispatchEvent(new Event("pointerdown"));
+      expect(saved).toHaveLength(n);
+    });
   });
 });

@@ -3,7 +3,10 @@ import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
 import { type ApiFetch, type KeyCheck, SignedOutError } from "./host.ts";
+import type { Mutation } from "../sync/mutation.ts";
+import { createEditing } from "./editing.ts";
 import { createLoader } from "./loader.ts";
+import { createSessionClient } from "./session.ts";
 import {
   DROPPED_EDITS_PREF,
   type StartState,
@@ -11,6 +14,7 @@ import {
   createStart,
   createStorageGate,
   leaveOldServer,
+  readSavedStart,
   takeDroppedEditsText,
 } from "./start.ts";
 
@@ -376,5 +380,73 @@ describe("takeDroppedEditsText", () => {
     const odd = prefsStub({ [DROPPED_EDITS_PREF]: "lots" });
     expect(takeDroppedEditsText(odd)).toBeNull();
     expect(odd.data.has(DROPPED_EDITS_PREF)).toBe(false);
+  });
+});
+
+describe("an offline start and its saved deadlines", () => {
+  const list = (id: string): FeedChange => ({ kind: "list", id, seq: 1, deleted: false, data: { name: id } as never });
+  const mutation: Mutation = { id: "m1", at: "2026-11-26T09:00:00.000Z", op: "task.update", sid: "t1", fields: { title: "Saved" } };
+  const NOW = Date.parse("2026-11-29T12:00:00Z");
+
+  async function opened(over: { offline: boolean; deadlines?: unknown }) {
+    const storage = memoryStorage();
+    if (over.deadlines !== undefined) await storage.setMeta("deadlines", JSON.stringify(over.deadlines));
+    await storage.setMeta("info", JSON.stringify({ serverId: "s", timezone: "UTC", capabilities: {} }));
+    return {
+      storage,
+      offline: over.offline,
+      saved: { cursor: "7", complete: true, rows: [list("saved")], outbox: [{ mutation, state: "unsent" as const }] },
+    };
+  }
+
+  it("an offline start inside its deadlines hydrates", async () => {
+    const o = await opened({ offline: true, deadlines: { endsAt: NOW + 1000, idleEnd: NOW + 1000 } });
+    const r = await readSavedStart(o, NOW);
+    expect(r.lapsed).toBe(false);
+    expect(r.saved?.rows).toHaveLength(1);
+    expect(r.saved?.info).not.toBeNull();
+    expect(r.outbox).toHaveLength(1);
+  });
+
+  it("an offline start with no saved deadlines hydrates (nothing says it lapsed)", async () => {
+    const r = await readSavedStart(await opened({ offline: true }), NOW);
+    expect(r.lapsed).toBe(false);
+    expect(r.saved?.rows).toHaveLength(1);
+  });
+
+  it("an online start ignores the deadlines: the BFF has just answered", async () => {
+    const r = await readSavedStart(await opened({ offline: false, deadlines: { endsAt: NOW - 1, idleEnd: NOW - 1 } }), NOW);
+    expect(r.lapsed).toBe(false);
+    expect(r.saved?.rows).toHaveLength(1);
+  });
+
+  it("an offline start past its deadline shows the lapsed screen and no rows", async () => {
+    const o = await opened({ offline: true, deadlines: { endsAt: NOW + 1000, idleEnd: NOW } });
+    const r = await readSavedStart(o, NOW);
+    expect(r.lapsed).toBe(true);
+
+    const store = new MirrorStore();
+    const session = createSessionClient(async () => new Response(null, { status: 500 }), { store, locks: null, channel: null });
+    const loader = createLoader(async () => new Response(null, { status: 500 }), store, session, o.storage, r.saved);
+    const editing = createEditing({
+      api: async () => new Response(null, { status: 500 }),
+      store,
+      loader,
+      session,
+      prefs: null,
+      syncStorage: o.storage,
+      upload: async () => new Response(null, { status: 500 }),
+      initial: r.outbox,
+      ready: () => new Promise<void>(() => {}),
+    });
+    // main.tsx ends the session after editing is listening, so the count is kept.
+    session.markSignedOut("expired");
+
+    expect(loader.hydrated()).toBe(false);
+    expect(store.lists()).toEqual([]);
+    expect(session.signOutReason).toBe("expired");
+    expect(editing.lapsedEdits()).toBe(1);
+    expect(r.saved).toBeUndefined();
+    expect(r.outbox).toHaveLength(1); // kept for the next sign-in
   });
 });

@@ -29,6 +29,7 @@
 
 import type { MirrorStore } from "../sync/store.ts";
 import type { SignOutReason } from "./host.ts";
+import type { Deadlines } from "./offline.ts";
 
 /** GET /bff/session. Times are epoch seconds on the BFF's clock; `now` is that clock when it answered. */
 export type SessionInfo =
@@ -326,12 +327,28 @@ export function watchSession(
     doc: EventTarget & { visibilityState: DocumentVisibilityState };
     /** Receives pageshow. */
     win: EventTarget;
+    /**
+     * Saves the deadlines for an offline start. Called when watching starts,
+     * on each limits change (at most once a minute) and with every activity
+     * report, before it goes out: activity offline still moves the idle end.
+     */
+    saveDeadlines?: (d: Deadlines) => void;
   },
 ): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let refreshing = false;
   let lastRefreshTry = -Infinity;
+
+  let lastSave = -Infinity;
+  const saveDeadlines = (throttled: boolean) => {
+    const limits = session.limits();
+    if (!env.saveDeadlines || !limits || stopped || session.signedOut) return;
+    const now = Date.now();
+    if (throttled && now - lastSave < ACTIVITY_INTERVAL_MS) return;
+    lastSave = now;
+    env.saveDeadlines({ endsAt: limits.endsAt, idleEnd: session.lastActivity + limits.idleMs });
+  };
 
   // Trailing edge: activity inside the minute after a report waits for its
   // end rather than being dropped.
@@ -341,6 +358,7 @@ export function watchSession(
     reportTimer = undefined;
     if (stopped || session.signedOut) return;
     lastReport = Date.now();
+    saveDeadlines(false); // before the request: offline, it fails
     session.current({ activity: true }).catch((e: unknown) => console.warn("session check failed", e));
   };
   const checkServer = () => {
@@ -410,7 +428,11 @@ export function watchSession(
   for (const type of ACTIVITY_EVENTS) env.target.addEventListener(type, onActivity, { passive: true });
   env.doc.addEventListener("visibilitychange", onVisible);
   env.win.addEventListener("pageshow", onPageShow);
-  const stopLimits = session.onLimits(check);
+  const stopLimits = session.onLimits(() => {
+    saveDeadlines(true);
+    check();
+  });
+  saveDeadlines(true);
   check();
   return () => {
     stopped = true;

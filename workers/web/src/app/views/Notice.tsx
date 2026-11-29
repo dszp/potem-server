@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { Notice, Notices } from "../editing.ts";
-import { editStatusText, noticeText } from "../model.ts";
+import { editStatusText, noticeText, waitingText } from "../model.ts";
+import type { Connectivity } from "../offline.ts";
 import type { Outbox } from "../../sync/outbox.ts";
 import { visibleTimeout } from "../visible-timer.ts";
 import { XIcon } from "./icons.tsx";
@@ -8,38 +9,28 @@ import { XIcon } from "./icons.tsx";
 /** How long a notice stays, counted while the page is visible, before it goes away on its own. */
 const NOTICE_MS = 6_000;
 
-const subscribeOnline = (fn: () => void) => {
-  window.addEventListener("online", fn);
-  window.addEventListener("offline", fn);
-  return () => {
-    window.removeEventListener("online", fn);
-    window.removeEventListener("offline", fn);
-  };
-};
-
 /**
  * The corner of the page that reports on edits: "Saving…" while the outbox
- * holds unsent ones (or that they wait for the connection while offline),
- * and a notice for each edit the server refused or partly skipped. Screen
- * readers hear the notices (role="status"), not "Saving…".
+ * holds unsent ones, that edits are saved while offline (with how many wait),
+ * and a notice for each edit the server refused or partly skipped. Online
+ * comes from the page's one connectivity source. Screen readers hear the
+ * notices (role="status"), not the status line.
  */
 export function EditStatus({
   outbox,
   notices,
-  savedOffline = false,
+  connectivity,
   message = null,
 }: {
   outbox: Pick<Outbox, "unsent" | "subscribe">;
   notices: Notices;
-  /** The page shows saved data because the server didn't answer its start (start.ts). */
-  savedOffline?: boolean;
+  connectivity: Pick<Connectivity, "online" | "subscribe">;
   /** A line the page shows once, until dismissed (edits a server switch discarded). */
   message?: string | null;
 }) {
-  const unsent = useSyncExternalStore(outbox.subscribe, () => outbox.unsent().length > 0);
-  const online = useSyncExternalStore(subscribeOnline, () => navigator.onLine);
+  const unsent = useSyncExternalStore(outbox.subscribe, () => outbox.unsent().length);
+  const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
   const items = useSyncExternalStore(notices.subscribe, notices.list);
-  const status = editStatusText(unsent, online, savedOffline);
   const [shownMessage, setShownMessage] = useState(message);
   return (
     <div className="edit-status">
@@ -57,8 +48,26 @@ export function EditStatus({
         ))}
       </div>
       {/* Outside the live region: a screen reader shouldn't announce every save. */}
-      {status && <p className="saving">{status}</p>}
+      <StatusLine online={online} unsent={unsent} />
     </div>
+  );
+}
+
+/** The status line: nothing, "Saving…", or the offline sentence with the count of edits waiting beside it. */
+export function StatusLine({ online, unsent }: { online: boolean; unsent: number }) {
+  const text = editStatusText(unsent > 0, online);
+  if (text === null) return null;
+  const waiting = online ? null : waitingText(unsent);
+  return (
+    <p className="saving">
+      {text}
+      {waiting !== null && (
+        <>
+          {" "}
+          <span className="waiting">{waiting}</span>
+        </>
+      )}
+    </p>
   );
 }
 

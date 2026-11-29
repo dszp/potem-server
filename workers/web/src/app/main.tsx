@@ -7,8 +7,9 @@ import { blockStrayFileDrops } from "./drag.ts";
 import { dirtyEditors } from "./edit-session.ts";
 import { createEditing, warnOnLeave, watchOnline } from "./editing.ts";
 import type { OpenedStorage } from "./host.ts";
-import { INFO_META, createLoader } from "./loader.ts";
-import { createStorageGate, leaveOldServer, takeDroppedEditsText } from "./start.ts";
+import { createLoader } from "./loader.ts";
+import { DEADLINES_META, createConnectivity } from "./offline.ts";
+import { createStorageGate, leaveOldServer, readSavedStart, takeDroppedEditsText } from "./start.ts";
 import { getTheme, setTheme } from "./theme.ts";
 import { createWebHost } from "./web-host.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
@@ -34,16 +35,10 @@ async function openSaved(): Promise<OpenedStorage | null> {
 async function start(): Promise<void> {
   const opened = await openSaved();
   const syncStorage = opened?.storage ?? memoryStorage();
-  const saved = opened?.saved;
-  // The last /sync/info, so an offline page has the owner's zone and the capabilities.
-  const savedInfo = opened ? await opened.storage.meta(INFO_META).catch(() => null) : null;
-  const loader = createLoader(
-    host.transport.api,
-    store,
-    host.session,
-    syncStorage,
-    saved && { cursor: saved.cursor, complete: saved.complete, rows: saved.rows, info: savedInfo },
-  );
+  // An offline open past the saved session deadlines hydrates no rows (readSavedStart).
+  const { saved, outbox: savedOutbox, lapsed } = await readSavedStart(opened, Date.now());
+  const connectivity = createConnectivity({ win: window });
+  const loader = createLoader(host.transport.api, store, host.session, syncStorage, saved, (ok) => connectivity.reportPull(ok));
   // Set before a reload the page starts itself, so the leave-page warning doesn't block it.
   let leavingOnPurpose = false;
   // The gate's handlers run only once keyCheck has settled, a microtask after
@@ -73,7 +68,7 @@ async function start(): Promise<void> {
     prefs: host.prefs,
     syncStorage,
     upload: (req) => host.transport.uploadAttachment(req),
-    initial: saved?.outbox,
+    initial: savedOutbox,
     ready: () => gate.ready(),
   });
   window.addEventListener("beforeunload", (e) => {
@@ -89,6 +84,16 @@ async function start(): Promise<void> {
     e.preventDefault();
     e.returnValue = "";
   });
+  // The session's deadlines go to storage, for the next offline start to check.
+  if (opened) {
+    host.session.setDeadlineSaver?.((d) => {
+      opened.storage.setMeta(DEADLINES_META, JSON.stringify(d)).catch((e: unknown) => {
+        if (!host.session.signedOut) console.warn("could not save the session deadlines", e);
+      });
+    });
+  }
+  // After editing listens, so its count of kept edits is set: the lapsed screen says how many wait.
+  if (lapsed) host.session.expire();
   watchOnline(editing.outbox, window);
   blockStrayFileDrops(window);
   // The browser's own theme store; a desktop host supplies its own Appearance.
@@ -96,7 +101,7 @@ async function start(): Promise<void> {
     get: () => getTheme({ storage: host.prefs }),
     set: (theme: Parameters<typeof setTheme>[0]) => setTheme(theme, { storage: host.prefs, root: document.documentElement }),
   };
-  const deps: AppDeps = { host, store, loader, editing, appearance, gate, droppedEdits: takeDroppedEditsText(host.prefs) };
+  const deps: AppDeps = { host, store, loader, editing, appearance, gate, connectivity, droppedEdits: takeDroppedEditsText(host.prefs) };
 
   createRoot(document.getElementById("root")!).render(
     <ErrorBoundary onSignOut={() => host.session.signOut()} onReload={() => window.location.reload()}>

@@ -317,15 +317,18 @@ export function noticeText(op: Op, error: string, fields: readonly string[] = []
 }
 
 /**
- * The line beside the notices while edits are unsent: Saving…, or, with the
- * browser offline, that they wait for the connection. Null when nothing waits.
- * `savedOffline`: the page shows saved data because the server didn't answer
- * its start; edits made meanwhile are stored, so it says that, edits or not.
+ * The line beside the notices: Saving… while edits are unsent and the
+ * connection is up (null when none are), and, offline, that edits are saved
+ * and will go when it returns, whether or not any are waiting.
  */
-export function editStatusText(unsent: boolean, online: boolean, savedOffline = false): string | null {
-  if (savedOffline) return "Offline. Edits are saved and will be sent when you reconnect.";
-  if (!unsent) return null;
-  return online ? "Saving…" : "Offline — changes will be sent when you reconnect.";
+export function editStatusText(unsent: boolean, online: boolean): string | null {
+  if (!online) return "Offline. Edits are saved and will be sent when you reconnect.";
+  return unsent ? "Saving…" : null;
+}
+
+/** "3 waiting": how many edits the offline line counts beside it; null for none. */
+export function waitingText(count: number): string | null {
+  return count > 0 ? `${count} waiting` : null;
 }
 
 // SYNC-API 5.6's refusals the owner can act on. The rest (sid_in_use, a
@@ -338,6 +341,8 @@ const UPLOAD_FAILURES: Record<string, string> = {
   unknown_task: "The task was deleted.",
   // Refused in the page; the server answers an empty body 400.
   empty: "The file is empty.",
+  // A file dropped on the pane while offline.
+  offline: "Connect to add files.",
 };
 
 /** Why an upload failed, for "Couldn't upload: …". */

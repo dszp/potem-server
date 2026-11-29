@@ -7,6 +7,7 @@ import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./ap
 import { openAttachment, saveWithAnchor } from "./download.ts";
 import type { Host, OpenedStorage, Prefs } from "./host.ts";
 import { serverIdOf } from "./loader.ts";
+import type { Deadlines } from "./offline.ts";
 import { openWebStorage } from "./open-storage.ts";
 import { createSessionClient, watchSession } from "./session.ts";
 
@@ -43,6 +44,8 @@ export function createWebHost(env: WebHostEnv): Host {
     /* no storage */
   }
   const save = saveWithAnchor(win.document);
+  // watchSession runs before storage opens; main.tsx sets this once it has.
+  let saveDeadlines: ((d: Deadlines) => void) | null = null;
 
   // One database per page: a second call gets the first one's answer.
   let opening: Promise<OpenedStorage> | null = null;
@@ -106,7 +109,12 @@ export function createWebHost(env: WebHostEnv): Host {
       },
       onSignedOut: (cb) => client.onSignedOut(cb),
       ensureFresh: () => client.ensureFresh(),
-      watch: () => watchSession(client, { target: win, doc: win.document, win }),
+      watch: () =>
+        watchSession(client, { target: win, doc: win.document, win, saveDeadlines: (d) => saveDeadlines?.(d) }),
+      setDeadlineSaver(save) {
+        saveDeadlines = save;
+      },
+      expire: () => client.markSignedOut("expired"),
       signIn: (returnTo) => win.location.assign(`/auth/login?${new URLSearchParams({ return_to: returnTo })}`),
       signOut: () => client.logout(),
     },

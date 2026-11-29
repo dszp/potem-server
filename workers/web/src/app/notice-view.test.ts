@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { NoticeItem, copyText } from "./views/Notice.tsx";
+import { NoticeItem, StatusLine, copyText } from "./views/Notice.tsx";
 
 describe("NoticeItem", () => {
   it("offers Copy my text for a refused note", () => {
@@ -53,5 +53,29 @@ describe("copyText", () => {
     await expect(copyText("x", { writeText: () => Promise.reject(new Error("denied")) })).resolves.toBe(false);
     await expect(copyText("x", { writeText: () => { throw new Error("sync"); } })).resolves.toBe(false);
     await expect(copyText("x", { writeText: async () => {} })).resolves.toBe(true);
+  });
+});
+
+describe("StatusLine", () => {
+  const render = (props: { online: boolean; unsent: number }) => renderToStaticMarkup(createElement(StatusLine, props));
+
+  it("is empty while online with nothing unsent", () => {
+    expect(render({ online: true, unsent: 0 })).toBe("");
+  });
+
+  it("says Saving while online with edits unsent", () => {
+    expect(render({ online: true, unsent: 2 })).toContain("Saving…");
+  });
+
+  it("says edits are saved offline, with the count beside the sentence", () => {
+    const html = render({ online: false, unsent: 3 });
+    expect(html).toContain("Offline. Edits are saved and will be sent when you reconnect.");
+    expect(html).toContain('<span class="waiting">3 waiting</span>');
+  });
+
+  it("says it offline with no count when nothing waits", () => {
+    const html = render({ online: false, unsent: 0 });
+    expect(html).toContain("Offline. Edits are saved and will be sent when you reconnect.");
+    expect(html).not.toContain("waiting</span>");
   });
 });

@@ -8,10 +8,12 @@
 // outbox's and uploader's sends wait for ready().
 
 import type { Outbox } from "../sync/outbox.ts";
+import type { StoredMutation } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type KeyCheck, type OpenedStorage, type Prefs, type Session, SignedOutError } from "./host.ts";
-import type { Loader } from "./loader.ts";
+import { INFO_META, type Loader, type SavedSync } from "./loader.ts";
 import { unsavedEditsText } from "./model.ts";
+import { DEADLINES_META, lapsedAt, parseDeadlines } from "./offline.ts";
 import type { Uploader } from "./uploads.ts";
 
 /**
@@ -86,6 +88,32 @@ export function createStorageGate(deps: StorageGateDeps): StorageGate {
     },
     ready: () => verdict.then((v) => (v === "ok" ? undefined : never)),
   };
+}
+
+/**
+ * What the loader and the outbox start from. An offline open past a saved
+ * session deadline (offline.ts) has no live session to ask, so it is lapsed:
+ * the rows are left out (`saved` is undefined), so none reach the mirror,
+ * while the outbox is still returned, to be counted and kept for the next
+ * sign-in. The caller then ends the session as "expired", once editing is
+ * listening for it.
+ */
+export async function readSavedStart(
+  opened: Pick<OpenedStorage, "storage" | "saved" | "offline"> | null,
+  now: number,
+): Promise<{ saved: SavedSync | undefined; outbox: readonly StoredMutation[] | undefined; lapsed: boolean }> {
+  if (!opened) return { saved: undefined, outbox: undefined, lapsed: false };
+  const { outbox } = opened.saved;
+  let lapsed = false;
+  if (opened.offline) {
+    const deadlines = parseDeadlines(await opened.storage.meta(DEADLINES_META).catch(() => null));
+    lapsed = deadlines !== null && lapsedAt(deadlines, now);
+  }
+  if (lapsed) return { saved: undefined, outbox, lapsed };
+  // The last /sync/info, so an offline page has the owner's zone and the capabilities.
+  const info = await opened.storage.meta(INFO_META).catch(() => null);
+  const { cursor, complete, rows } = opened.saved;
+  return { saved: { cursor, complete, rows, info }, outbox, lapsed };
 }
 
 /** What the page shows while it starts. The signed-out state comes from the session's own listener. */

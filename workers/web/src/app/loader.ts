@@ -157,6 +157,8 @@ export function parseSavedInfo(text: string | null): ServerInfo | null {
 /**
  * `saved` is what storage held at start: a complete sync's rows are applied
  * to `store` here, and its info stands in for /sync/info until a load.
+ * `report` hears whether each read of the server worked: true after a pull,
+ * false after a failed /sync/info or pull, nothing for one the sign-out ended.
  */
 export function createLoader(
   api: ApiFetch,
@@ -164,6 +166,7 @@ export function createLoader(
   session: Pick<Session, "signedOut">,
   storage: SyncStorage,
   saved?: SavedSync,
+  report?: (ok: boolean) => void,
 ): Loader {
   const fetchPage = changesFetchPage(api, session);
   let info: ServerInfo | null = parseSavedInfo(saved?.info ?? null);
@@ -208,9 +211,17 @@ export function createLoader(
   // erases the storage, and every later commit rejects. Its callers ignore a
   // SignedOutError, so the pull ends quietly instead of logging that error.
   const pull = (from: string | null) =>
-    pullAll(fetchPage, store, storage, from).catch((e: unknown) => {
-      throw session.signedOut ? new SignedOutError() : e;
-    });
+    pullAll(fetchPage, store, storage, from).then(
+      (r) => {
+        report?.(true);
+        return r;
+      },
+      (e: unknown) => {
+        if (session.signedOut) throw new SignedOutError();
+        if (!(e instanceof SignedOutError)) report?.(false);
+        throw e;
+      },
+    );
 
   function reload(): Promise<void> {
     if (cursor === null) return Promise.resolve();
@@ -228,7 +239,10 @@ export function createLoader(
   return {
     load() {
       const run = (async () => {
-        info = await readInfo();
+        info = await readInfo().catch((e: unknown) => {
+          if (!session.signedOut && !(e instanceof SignedOutError)) report?.(false);
+          throw e;
+        });
         // Kept for an offline start's zone and capabilities; a failure only costs that.
         storage.setMeta(INFO_META, JSON.stringify(info)).catch((e: unknown) => {
           if (!session.signedOut) console.warn("could not save the server info", e);

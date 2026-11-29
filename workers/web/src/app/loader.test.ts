@@ -632,3 +632,44 @@ describe("watchVisiblePoll", () => {
     stop();
   });
 });
+
+describe("createLoader: reporting whether the server answered", () => {
+  function setup(route: (path: string) => Response, session: { signedOut: boolean } = { signedOut: false }) {
+    const { fn } = stub(route);
+    const reports: boolean[] = [];
+    const loader = createLoader(fn, new MirrorStore(), session, memoryStorage(), undefined, (ok) => reports.push(ok));
+    return { loader, reports };
+  }
+  const ok = (path: string) =>
+    path === "sync/info" ? json({ server_id: "s", timezone: "UTC", capabilities: {} }) : json(page([list("l1", "One")], "1"));
+
+  it("reports true after a load and after a reload", async () => {
+    const { loader, reports } = setup(ok);
+    await loader.load();
+    await loader.reload();
+    expect(reports).toEqual([true, true]);
+  });
+
+  it("reports false when /sync/info fails, and when a pull fails", async () => {
+    const a = setup(() => json({}, 503));
+    await expect(a.loader.load()).rejects.toThrow();
+    expect(a.reports).toEqual([false]);
+
+    let failing = false;
+    const b = setup((path) => (failing && path !== "sync/info" ? json({}, 503) : ok(path)));
+    await b.loader.load();
+    failing = true;
+    await expect(b.loader.reload()).rejects.toThrow();
+    expect(b.reports).toEqual([true, false]);
+  });
+
+  it("doesn't report a pull that failed because the session ended", async () => {
+    const session = { signedOut: false };
+    const { loader, reports } = setup((path) => {
+      if (path !== "sync/info") session.signedOut = true;
+      return path === "sync/info" ? ok(path) : json({}, 503);
+    }, session);
+    await expect(loader.load()).rejects.toBeInstanceOf(SignedOutError);
+    expect(reports).toEqual([]);
+  });
+});

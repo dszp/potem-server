@@ -19,6 +19,7 @@ import {
   noticeText,
   uploadFailureText,
   editStatusText,
+  waitingText,
   reminderFromInput,
   reminderInputValue,
   noteText,
@@ -560,18 +561,23 @@ describe("reminder input", () => {
 });
 
 describe("editStatusText", () => {
-  it("says Saving while edits are unsent, and Offline when the browser is offline", () => {
+  it("says Saving while edits are unsent and the connection is up", () => {
     expect(editStatusText(false, true)).toBeNull();
-    expect(editStatusText(false, false)).toBeNull();
     expect(editStatusText(true, true)).toBe("Saving…");
-    expect(editStatusText(true, false)).toBe("Offline — changes will be sent when you reconnect.");
   });
 
-  it("says edits are saved while the page shows saved data the server hasn't answered for", () => {
+  it("says edits are saved while offline, with or without unsent edits", () => {
     const text = "Offline. Edits are saved and will be sent when you reconnect.";
-    expect(editStatusText(false, true, true)).toBe(text);
-    expect(editStatusText(true, true, true)).toBe(text);
-    expect(editStatusText(true, false, true)).toBe(text);
+    expect(editStatusText(false, false)).toBe(text);
+    expect(editStatusText(true, false)).toBe(text);
+  });
+});
+
+describe("waitingText", () => {
+  it("counts the edits waiting, and says nothing for none", () => {
+    expect(waitingText(0)).toBeNull();
+    expect(waitingText(1)).toBe("1 waiting");
+    expect(waitingText(12)).toBe("12 waiting");
   });
 });
 

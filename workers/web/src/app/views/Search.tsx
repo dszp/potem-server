@@ -187,6 +187,7 @@ export function SearchDetail({
   myDay,
   stepOrder,
   uploads,
+  online = true,
 }: {
   store: MirrorStore;
   api: ApiFetch;
@@ -203,11 +204,13 @@ export function SearchDetail({
   stepOrder: boolean;
   /** The uploader, when the server takes uploads; a mirrored task gets it. */
   uploads?: Uploader;
+  /** false while offline: files can't be added, downloaded or previewed. */
+  online?: boolean;
 }) {
   useStoreKey(store, { task: id });
   const source = searchDetailSource(store, id);
   const [remote, retry] = useRemote(api, source === "server" ? `tasks/${encodeURIComponent(id)}` : null, parseTaskResponse);
-  const props = { store, id, today, timeZone, onBack, attachmentUrl, onOpenAttachment, onPreviewAttachment, myDay };
+  const props = { store, id, today, timeZone, onBack, attachmentUrl, onOpenAttachment, onPreviewAttachment, myDay, online };
   if (source === "store") return <TaskDetail {...props} edits={edits} stepOrder={stepOrder} uploads={uploads} onDeleted={onBack} />;
   if (source === "gone") return <TaskDetail {...props} placeholder={<p className="empty">This task no longer exists.</p>} />;
   switch (remote.status) {

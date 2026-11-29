@@ -170,3 +170,65 @@ describe("outsideRect", () => {
     expect(outsideRect(r, x, y)).toBe(want);
   });
 });
+
+describe("FilesCard offline", () => {
+  const props = (over: Partial<FilesCardProps> = {}): FilesCardProps => ({
+    attachmentUrl,
+    links: [],
+    attachments: [
+      { id: "a1", name: "photo.jpg", size: 1000, content_type: "image/jpeg" },
+      { id: "a2", name: "notes.txt", size: 10, content_type: "text/plain" },
+    ],
+    uploads: [],
+    refused: [],
+    onOpen: vi.fn(),
+    onPreview: vi.fn(),
+    onAdd: vi.fn(),
+    onDismissUpload: noop,
+    onDismissRefused: noop,
+    ...over,
+  });
+  const click = (el: ReactElement<Record<string, unknown>>) =>
+    (el.props["onClick"] as (e: { preventDefault(): void }) => void)({ preventDefault: noop });
+
+  it("disables Add file and says to connect", () => {
+    const { html, tree } = renderFilesCard(props({ online: false }));
+    expect(html).toContain("Connect to add files.");
+    const add = findAll(tree, (el) => el.type === "button" && el.props["disabled"] === true);
+    expect(add).toHaveLength(1);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*title="Connect to add files\."/);
+  });
+
+  it("leaves Add file enabled and says nothing while online", () => {
+    const { html } = renderFilesCard(props({ online: true }));
+    expect(html).not.toContain("Connect to add files.");
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
+
+  it("says downloads and previews need a connection, and sends neither", () => {
+    const p = props({ online: false });
+    const { html, tree } = renderFilesCard(p);
+    expect(html).toContain("Opening a file needs a connection.");
+    const photo = findAll(tree, (el) => el.type === "a" && el.props["download"] === "photo.jpg")[0]!;
+    const notes = findAll(tree, (el) => el.type === "a" && el.props["download"] === "notes.txt")[0]!;
+    const download = findAll(tree, (el) => el.type === "button" && el.props["aria-label"] === "Download photo.jpg")[0]!;
+    click(photo);
+    click(notes);
+    click(download);
+    expect(p.onPreview).not.toHaveBeenCalled();
+    expect(p.onOpen).not.toHaveBeenCalled();
+  });
+
+  it("doesn't say so while online, and the files open as before", () => {
+    const p = props({ online: true });
+    const { html, tree } = renderFilesCard(p);
+    expect(html).not.toContain("needs a connection");
+    click(findAll(tree, (el) => el.type === "a" && el.props["download"] === "notes.txt")[0]!);
+    expect(p.onOpen).toHaveBeenCalledWith("a2", "notes.txt");
+  });
+
+  it("says nothing about opening when there are no files", () => {
+    const { html } = renderFilesCard(props({ online: false, attachments: [] }));
+    expect(html).not.toContain("needs a connection");
+  });
+});
