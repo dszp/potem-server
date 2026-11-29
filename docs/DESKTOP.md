@@ -1,6 +1,6 @@
 # Potem for Windows, then Android: design
 
-Status: design approved by David on 2026-11-29; nothing is built. Written 2026-11-28.
+Status: design approved by David on 2026-11-29; phase 0 (the seams in `workers/web`) is built, nothing else is. Written 2026-11-28.
 
 Potem for Windows is a Tauri 2 app: a Rust shell around the system WebView2, running the
 web client's React app (`workers/web/src/app`) and its TypeScript sync engine
@@ -253,6 +253,24 @@ implement them without a change above it.
 `remote.ts` don't change. The desktop implementation builds a `Response` from the
 command's status, headers and body.
 
+Three rules about sign-out hold for every host. `host.ts` states them too.
+
+1. **The host clears and seals the mirror first.** Before any `onSignedOut` listener
+   runs, the host has called `store.clear()` and then `store.seal()` on the
+   `MirrorStore`, so a feed page still in flight can't repopulate it. The web host does
+   this in `session.ts` (`endSession`), and `editing.ts`'s sign-out listener relies on
+   it.
+2. **No response after sign-out.** Once the session has ended, `api` and
+   `uploadAttachment` run the signed-out flow if it hasn't run and throw
+   `SignedOutError`. They never resolve with a response after sign-out, including one
+   that arrives after another request signed out, and never return a 401 for an ended
+   session. The outbox (`isSignedOut`), the loader and `remote.ts` stop on that error
+   instead of retrying.
+3. **Signed out is final for the page.** `signedOut` never goes back to false, the
+   store can't be unsealed, the outbox stays stopped and `storage.erase()` can't be
+   undone. `signIn()` must therefore end in a fresh page load; on the desktop, a fresh
+   app state with new instances of all of these.
+
 The two hosts differ behind the interfaces in these ways:
 
 - **Refresh.** The web transport retries after `401 session_refresh_needed`, because
@@ -428,7 +446,7 @@ interface SyncStorage {
   load(): Promise<StoredAccount>;
   /** All of it or none of it. */
   commit(c: Commit): Promise<void>;
-  /** Deletes rows, cursor, mutations and meta (sign-out). Final: later commits and setMeta reject. */
+  /** Deletes rows, cursor, mutations and meta (sign-out). Runs after writes already issued; final: later commits and setMeta reject. */
   erase(): Promise<void>;
   /** Small per-account values (client_id, server_id); null when unset. */
   meta(key: string): Promise<string | null>;
@@ -457,7 +475,9 @@ The rules this interface carries:
 - **A 410 discards local data and runs a full sync.** Unsent mutations survive it, as
   they do in memory today ("pending edits survive a 410 resync"). The discard is the full
   sync's first commit with `reset: true`, which deletes rows and keeps mutations; there is
-  no separate `wipe()`. `erase()` is the sign-out call and deletes everything.
+  no separate `wipe()`. `erase()` is the sign-out call and deletes everything. An
+  implementation orders it after every write already issued, by queuing it behind open
+  transactions or aborting them, so nothing an earlier commit wrote survives it.
 - **Every feed row is stored,** whatever its kind: `theme_image` and `app_settings` rows
   too, so a restart shows the same app as the session before it.
 - **One database per account,** named after `server_id` from `GET /sync/info` (SYNC-API
@@ -716,6 +736,11 @@ Changed in phase 0 from the sketches this document first held:
   A restored `initial` outbox sends without user action.
 - `Session.watch()` carries the web's idle sign-out, and `hiddenSocketCloseMs: null`
   keeps a hidden page's socket open.
+- The sign-out rules are part of the interface ("The seams"): the host seals the mirror
+  before the listeners run, `api` and `uploadAttachment` throw `SignedOutError` after
+  sign-out, and sign-in after sign-out needs a fresh page or app state.
+- The outbox waits until its write chain stops growing before it takes a batch, so an
+  edit enqueued during the wait is sent only after its own write commits.
 
 Done when every existing web test passes unchanged in meaning, the engine's boundary
 test still passes, and the web client deployed to the test server behaves as before.

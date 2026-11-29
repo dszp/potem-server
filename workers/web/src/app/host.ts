@@ -15,7 +15,15 @@ export class SignedOutError extends Error {
   }
 }
 
-/** A sync API request. `path` is the path after /api/v1/, with its query. A POST body is JSON. */
+/**
+ * A sync API request. `path` is the path after /api/v1/, with its query. A POST body is JSON.
+ *
+ * Once the session has ended, it runs the signed-out flow (if it hasn't run)
+ * and throws SignedOutError. It never resolves with a response after sign-out,
+ * including one that arrives after another request signed out, and never
+ * returns a 401 for an ended session. The outbox (isSignedOut), the loader and
+ * remote.ts rely on this to stop instead of retrying.
+ */
 export type ApiFetch = (
   path: string,
   init?: { signal?: AbortSignal; method?: "POST"; body?: string },
@@ -23,7 +31,11 @@ export type ApiFetch = (
 
 export interface Transport {
   api: ApiFetch;
-  /** POST attachments (SYNC-API 5.6); resolves with the server's answer unchanged. */
+  /**
+   * POST attachments (SYNC-API 5.6); resolves with the server's answer unchanged.
+   * Signs out as `api` does: after sign-out it throws SignedOutError, never a
+   * response. editing.ts drops the uploads at sign-out, so the throw isn't retried.
+   */
   uploadAttachment(req: UploadRequest): Promise<Response>;
   /** The URL an <a> or <img> uses for an attachment. */
   attachmentUrl(id: string): string;
@@ -35,8 +47,21 @@ export interface Transport {
   themeImageUrl(id: string): string;
 }
 
+/**
+ * Signed out is final for this page. `signedOut` never goes back to false,
+ * the MirrorStore stays sealed, the outbox stays stopped and storage.erase()
+ * can't be undone, so signIn() must end in a fresh page load (on a desktop, a
+ * fresh app state with new instances of all of these).
+ */
 export interface Session {
   readonly signedOut: boolean;
+  /**
+   * Runs `cb` once the session ends. Before any listener runs, the host has
+   * cleared and sealed the MirrorStore (store.clear(), then store.seal()), so a
+   * page still in flight can't repopulate it; editing's sign-out handling
+   * relies on that. The store is the host's to seal: the web host does it in
+   * session.ts endSession.
+   */
   onSignedOut(cb: () => void): () => void;
   /** true when requests can go out, refreshing first if due; false after the signed-out flow ran. Throws when unreachable. */
   ensureFresh(): Promise<boolean>;
