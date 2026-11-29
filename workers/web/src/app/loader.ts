@@ -9,7 +9,7 @@ import type { MirrorStore } from "../sync/store.ts";
 import type { PullResult } from "./offline.ts";
 import { isServerId } from "./server-id.ts";
 import { throttle } from "./throttle.ts";
-import { type ApiFetch, type Session, SignedOutError } from "./host.ts";
+import { type ApiFetch, NetworkError, type Session, SignedOutError, noAnswer } from "./host.ts";
 
 /** The server answered with an error status. A request that got no answer at all is a different failure (fetch rejects). */
 export class HttpAnswerError extends Error {
@@ -21,10 +21,27 @@ export class HttpAnswerError extends Error {
   }
 }
 
-/** Whether `e` means the request never got an answer (a failed or timed-out fetch), rather than an answer that was wrong. */
+/** Whether `e` means the request never got an answer: only the tag the fetch boundary puts on it (host.ts NetworkError). */
 function neverAnswered(e: unknown): boolean {
-  if (e instanceof HttpAnswerError) return false;
-  return e instanceof TypeError || (e instanceof Error && (e.name === "AbortError" || e.name === "TimeoutError"));
+  return e instanceof NetworkError;
+}
+
+/** `api(path)`, with a rejection that isn't the sign-out read as no answer (ApiFetch's contract says as much; a stub may not). */
+async function ask(api: ApiFetch, path: string): Promise<Response> {
+  try {
+    return await api(path);
+  } catch (e) {
+    throw noAnswer(e);
+  }
+}
+
+/** The body as JSON. A body that doesn't parse is the server's fault; one that never arrives is no answer. */
+async function readBody(res: Response): Promise<unknown> {
+  try {
+    return await res.json();
+  } catch (e) {
+    throw e instanceof SyntaxError ? e : noAnswer(e);
+  }
 }
 
 /** Active scope: open tasks and recent completions. 1000 is the feed's largest page. */
@@ -120,16 +137,16 @@ export function todayIn(timeZone: string, now: Date): string {
 /** The FetchPage pullAll uses: the active-scope feed, mapping a cursor 410 to its 410 result. */
 export function changesFetchPage(api: ApiFetch, session: Pick<Session, "signedOut">): FetchPage {
   return async (cursor) => {
-    const res = await api(cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
+    const res = await ask(api, cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
     if (res.ok) {
-      const page = (await res.json()) as FeedPage;
+      const page = (await readBody(res)) as FeedPage;
       // The transport checked when the headers arrived; the session can end while
       // the body is read. The sealed store would drop the page anyway; this
       // stops the pull too.
       if (session.signedOut) throw new SignedOutError();
       return { ok: true, page };
     }
-    const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+    const body = (await readBody(res).catch(() => null)) as { error?: unknown } | null;
     if (res.status === 410 && (body?.error === "cursor_reset" || body?.error === "cursor_expired")) {
       return { ok: false, status: 410, error: body.error };
     }
@@ -208,9 +225,9 @@ export function createLoader(
   };
 
   async function readInfo(): Promise<ServerInfo> {
-    const res = await api("sync/info");
+    const res = await ask(api, "sync/info");
     if (!res.ok) throw new HttpAnswerError("/sync/info", res.status);
-    const body = (await res.json()) as { server_id?: unknown; timezone?: unknown; capabilities?: unknown };
+    const body = (await readBody(res)) as { server_id?: unknown; timezone?: unknown; capabilities?: unknown };
     const serverId = serverIdOf(body);
     if (serverId === null) throw new Error("/sync/info has no valid server_id");
     let timezone = typeof body.timezone === "string" && isZone(body.timezone) ? body.timezone : null;

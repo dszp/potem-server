@@ -57,6 +57,17 @@ describe("bffFetch", () => {
     expect(seen).toEqual([ctl.signal]);
   });
 
+  it("a request that gets no answer rejects with NetworkError, the fetch's error kept as its reason", async () => {
+    const down = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    }) as unknown as typeof fetch;
+    const session = createSessionClient(down, { store: new MirrorStore(), locks: null, channel: null });
+    await expect(createBffFetch(down, session)("sync/info")).rejects.toMatchObject({
+      name: "NetworkError",
+      reason: expect.any(TypeError),
+    });
+  });
+
   it("on session_refresh_needed refreshes once and retries", async () => {
     const { bffFetch, log } = fakeBff([refreshNeeded, () => json({ ok: 1 })]);
     const res = await bffFetch("sync/info");
@@ -285,7 +296,7 @@ describe("withTimeout", () => {
     const session = createSessionClient(timed, { store: new MirrorStore(), locks: null, channel: null });
     const pending = createBffFetch(timed, session)("sync/mutations", { method: "POST", body: "{}" });
     t.fire();
-    await expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+    await expect(pending).rejects.toMatchObject({ name: "NetworkError", reason: { name: "TimeoutError" } });
     expect(session.signedOut).toBe(false);
   });
 

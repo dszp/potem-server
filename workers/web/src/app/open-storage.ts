@@ -23,7 +23,7 @@
 
 import type { Commit, SyncStorage } from "../sync/storage.ts";
 import { type DataKey, importDataKey } from "./crypt.ts";
-import type { KeyCheck, OpenedStorage, Prefs } from "./host.ts";
+import { type KeyCheck, NetworkError, type OpenedStorage, type Prefs } from "./host.ts";
 import { type AccountDb, type AccountDbEnv, openAccountDb } from "./idb-storage.ts";
 import { isServerId } from "./server-id.ts";
 
@@ -359,17 +359,20 @@ function openAccount(
   async function recheck(): Promise<KeyCheck> {
     if (checked) return checked;
     let answer: NetworkAnswer = { dataKey: null, serverId: null };
+    let cause: "network" | "server" = "server";
     try {
       const dataKey = await env.session.dataKey();
       if (dataKey !== null) {
         const id = await env.serverId();
         answer = { dataKey, serverId: isServerId(id) ? id : null };
       }
-    } catch {
-      // No network: the stored key stays.
+    } catch (e) {
+      // No answer: the stored key stays. Only a request that got none at all is the network's.
+      cause = e instanceof NetworkError ? "network" : "server";
     }
     try {
-      return await check(answer);
+      const result = await check(answer);
+      return result.status === "unchecked" ? { status: "unchecked", cause } : result;
     } catch (e) {
       console.warn("storage key check failed", e);
       return { status: "failed" };

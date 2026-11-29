@@ -10,7 +10,7 @@
 import type { Outbox } from "../sync/outbox.ts";
 import type { StoredMutation } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import { type KeyCheck, type OpenedStorage, type Prefs, type Session, SignedOutError } from "./host.ts";
+import { type KeyCheck, NetworkError, type OpenedStorage, type Prefs, type Session, SignedOutError } from "./host.ts";
 import { INFO_META, type Loader, type SavedSync } from "./loader.ts";
 import { unsavedEditsText } from "./model.ts";
 import { DEADLINES_META, lapsedAt, parseDeadlines } from "./offline.ts";
@@ -24,9 +24,27 @@ import type { Uploader } from "./uploads.ts";
  */
 export type Verdict = "ok" | "unreachable" | "failed" | "switching";
 
+/** Why a start couldn't finish: "network", nothing answered; "server", something did and it wasn't usable. */
+export type FailureKind = "network" | "server";
+
+/** The storage check got no usable answer: `kind` says whether the network or the server is why. */
+export class UnreachableError extends Error {
+  constructor(readonly kind: FailureKind) {
+    super(kind === "network" ? "the storage check got no answer" : "the server didn't answer the storage check");
+    this.name = "UnreachableError";
+  }
+}
+
+/** What a start's failure says about the connection: only a request that got no answer is the network's. */
+export function failureKind(e: unknown): FailureKind {
+  return e instanceof NetworkError || (e instanceof UnreachableError && e.kind === "network") ? "network" : "server";
+}
+
 export interface StorageGate {
   /** Rechecks while the check is unsettled, then says what it means. Never rejects. */
   check(): Promise<Verdict>;
+  /** Why the last check() said "unreachable". */
+  cause(): FailureKind;
   /** Resolves once the check is "ok"; stays pending for every other outcome. */
   ready(): Promise<void>;
 }
@@ -51,7 +69,8 @@ const never = new Promise<never>(() => {});
 
 export function createStorageGate(deps: StorageGateDeps): StorageGate {
   const { opened } = deps;
-  if (opened === null) return { check: async () => "ok", ready: async () => {} };
+  if (opened === null) return { check: async () => "ok", cause: () => "network", ready: async () => {} };
+  let cause: FailureKind = "network";
 
   // keyCheck waits for a network answer; this listener is what supplies one
   // when the page started offline. Once settled, recheck() returns at once.
@@ -83,9 +102,13 @@ export function createStorageGate(deps: StorageGateDeps): StorageGate {
   return {
     async check() {
       const c = await opened.recheck().catch((): KeyCheck => ({ status: "failed" }));
-      if (c.status === "unchecked") return "unreachable";
+      if (c.status === "unchecked") {
+        cause = c.cause ?? "network";
+        return "unreachable";
+      }
       return verdict;
     },
+    cause: () => cause,
     ready: () => verdict.then((v) => (v === "ok" ? undefined : never)),
   };
 }
@@ -127,7 +150,9 @@ export type StartState =
 export interface StartDeps {
   session: Pick<Session, "ensureFresh" | "signedOut">;
   loader: Pick<Loader, "load" | "hydrated">;
-  gate: Pick<StorageGate, "check">;
+  gate: Pick<StorageGate, "check"> & { cause?: StorageGate["cause"] };
+  /** Hears why a start failed, once per failure (the connectivity's reportPull). */
+  report?: (kind: FailureKind) => void;
 }
 
 export interface Start {
@@ -165,11 +190,12 @@ export function createStart(deps: StartDeps, show: (s: StartState) => void): Sta
         set({ status: "error", reload: true });
         return;
       }
-      if (verdict === "unreachable") throw new Error("the server didn't answer the storage check");
+      if (verdict === "unreachable") throw new UnreachableError(gate.cause?.() ?? "network");
       await loader.load();
       set({ status: "ready", offline: false });
     } catch (e) {
       if (e instanceof SignedOutError || session.signedOut) return;
+      deps.report?.(failureKind(e));
       // Read again: a re-key during the check emptied the mirror.
       if (loader.hydrated()) {
         console.warn("offline: showing saved data", e);

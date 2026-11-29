@@ -24,12 +24,30 @@ export class SignedOutError extends Error {
 }
 
 /**
+ * A request got no answer: the fetch rejected (offline, refused, timed out) or
+ * the body never arrived. The one tag that says "network", as opposed to a
+ * server that answered badly (a status, a body that doesn't parse or fit).
+ */
+export class NetworkError extends Error {
+  constructor(readonly reason: unknown) {
+    super(`no answer: ${reason instanceof Error ? reason.message : String(reason)}`);
+    this.name = "NetworkError";
+  }
+}
+
+/** `e` as the error a failed fetch reports: SignedOutError and NetworkError stay as they are, anything else is a NetworkError. */
+export function noAnswer(e: unknown): unknown {
+  return e instanceof SignedOutError || e instanceof NetworkError ? e : new NetworkError(e);
+}
+
+/**
  * A sync API request. `path` is the path after /api/v1/, with its query. A POST body is JSON.
  *
  * Once the session has ended, it runs the signed-out flow (if it hasn't run)
  * and throws SignedOutError. It never resolves with a response after sign-out,
  * including one that arrives after another request signed out, and never
- * returns a 401 for an ended session. The outbox (isSignedOut), the loader and
+ * returns a 401 for an ended session. A request that gets no answer rejects
+ * with NetworkError. The outbox (isSignedOut), the loader and
  * remote.ts rely on this to stop instead of retrying.
  */
 export type ApiFetch = (
@@ -146,8 +164,11 @@ export interface OpenedStorage {
 
 /** What the network said about the stored key and server. */
 export type KeyCheck =
-  /** No network answer: the stored key stays (recheck and verifyKey return it; keyCheck waits for an answer). */
-  | { status: "unchecked" }
+  /**
+   * No answer: the stored key stays (recheck and verifyKey return it; keyCheck waits for an answer).
+   * `cause`: "network" when nothing answered, "server" when something did and it wasn't usable.
+   */
+  | { status: "unchecked"; cause?: "network" | "server" }
   /** The stored key is the session's (or was set from it at an online open). */
   | { status: "same" }
   /** A new sign-in to the same server: the outbox moved to the new key, the rows were dropped. */

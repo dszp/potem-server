@@ -5,7 +5,7 @@ import type { Mutation } from "../sync/mutation.ts";
 import { describeStorageContract } from "../sync/storage.contract.ts";
 import type { Commit, StoredMutation } from "../sync/storage.ts";
 import { importDataKey } from "./crypt.ts";
-import type { Prefs } from "./host.ts";
+import { NetworkError, type Prefs } from "./host.ts";
 import { openAccountDb } from "./idb-storage.ts";
 import { type OpenWebStorageEnv, openWebStorage, verifyKey } from "./open-storage.ts";
 
@@ -325,6 +325,11 @@ describe("verifyKey", () => {
     expect((await inspect(env.idb, "srv-a", KEY_A)).fingerprintMatches).toBe(true);
   });
 
+  it("a recheck that the server answered badly is unchecked with cause server", async () => {
+    const { opened } = await offlineOpen(() => Promise.reject(new Error("session check failed: 503")));
+    expect(await opened.recheck()).toEqual({ status: "unchecked", cause: "server" });
+  });
+
   it("an offline open checks the key itself once the session and /sync/info answer", async () => {
     let reply!: (k: string | null) => void;
     const { idb, opened } = await offlineOpen(() => new Promise((r) => (reply = r)));
@@ -336,9 +341,9 @@ describe("verifyKey", () => {
   it("recheck() after an offline start settles keyCheck once the network answers", async () => {
     let online = false;
     const { idb, opened } = await offlineOpen(() =>
-      online ? Promise.resolve(KEY_B) : Promise.reject(new TypeError("Failed to fetch")),
+      online ? Promise.resolve(KEY_B) : Promise.reject(new NetworkError(new TypeError("Failed to fetch"))),
     );
-    expect(await opened.recheck()).toEqual({ status: "unchecked" });
+    expect(await opened.recheck()).toEqual({ status: "unchecked", cause: "network" });
     let settled = false;
     void opened.keyCheck.then(() => (settled = true));
     await tick();

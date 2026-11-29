@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import { memoryStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { type ApiFetch, type KeyCheck, SignedOutError } from "./host.ts";
+import { type ApiFetch, type KeyCheck, NetworkError, SignedOutError } from "./host.ts";
+import { createConnectivity, networkUp } from "./offline.ts";
 import type { Mutation } from "../sync/mutation.ts";
 import { createEditing } from "./editing.ts";
 import { createLoader } from "./loader.ts";
@@ -16,6 +17,7 @@ import {
   leaveOldServer,
   readSavedStart,
   reconnect,
+  failureKind,
   takeDroppedEditsText,
 } from "./start.ts";
 
@@ -498,5 +500,96 @@ describe("reconnect", () => {
     reconnect({ startUnfinished: false, start, reload });
     expect(reload).toHaveBeenCalledTimes(1);
     expect(start).not.toHaveBeenCalled();
+  });
+});
+
+describe("what a failed start says about the connection", () => {
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const list = (id: string): FeedChange => ({ kind: "list", id, seq: 1, deleted: false, data: { name: id } as never });
+
+  function page(over: {
+    api?: ApiFetch;
+    ensureFresh?: () => Promise<boolean>;
+    gate?: { check: () => Promise<Verdict>; cause?: () => "network" | "server" };
+  }) {
+    const win = Object.assign(new EventTarget(), { navigator: { onLine: true } });
+    const connectivity = createConnectivity({ win });
+    const api: ApiFetch = over.api ?? (async () => json({}));
+    const store = new MirrorStore();
+    // Saved rows, so the page is hydrated and the failed start leaves it showing them, offline.
+    const loader = createLoader(api, store, { signedOut: false }, memoryStorage(), { cursor: "1", complete: true, rows: [list("saved")], info: null });
+    const states: StartState[] = [];
+    const start = createStart(
+      {
+        session: { signedOut: false, ensureFresh: over.ensureFresh ?? (async () => true) },
+        loader,
+        gate: over.gate ?? { check: async () => "ok" },
+        report: (kind) => connectivity.reportPull(kind),
+      },
+      (s) => states.push(s),
+    );
+    return { connectivity, start, states };
+  }
+
+  it("a start whose /sync/info answers 503 shows the server line and keeps files enabled", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const p = page({ api: async () => json({}, 503) });
+    await p.start.run();
+    expect(p.states.at(-1)).toEqual({ status: "ready", offline: true });
+    expect(p.connectivity.state()).toBe("server");
+    expect(networkUp(p.connectivity.state())).toBe(true);
+  });
+
+  it("a start whose fetch rejects shows the offline line and disables files", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const p = page({
+      api: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await p.start.run();
+    expect(p.connectivity.state()).toBe("offline");
+    expect(networkUp(p.connectivity.state())).toBe(false);
+  });
+
+  it("a storage check the server never answered reads as the server, one nothing answered as the network", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const server = page({ gate: { check: async () => "unreachable", cause: () => "server" } });
+    await server.start.run();
+    expect(server.connectivity.state()).toBe("server");
+    const network = page({ gate: { check: async () => "unreachable", cause: () => "network" } });
+    await network.start.run();
+    expect(network.connectivity.state()).toBe("offline");
+  });
+
+  it("a session check that got a 502 reads as the server, one that got nothing as the network", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const server = page({
+      ensureFresh: async () => {
+        throw new Error("session refresh failed: 502 upstream_unavailable");
+      },
+    });
+    await server.start.run();
+    expect(server.connectivity.state()).toBe("server");
+    const network = page({
+      ensureFresh: async () => {
+        throw new NetworkError(new TypeError("Failed to fetch"));
+      },
+    });
+    await network.start.run();
+    expect(network.connectivity.state()).toBe("offline");
+  });
+
+  it("failureKind: only the network's own errors are the network", () => {
+    expect(failureKind(new NetworkError(new Error("x")))).toBe("network");
+    expect(failureKind(new TypeError("x is not a function"))).toBe("server");
+    expect(failureKind(new Error("boom"))).toBe("server");
+  });
+
+  it("a gate's own check() is unreachable with the check's cause", async () => {
+    const opened = fakeOpened(() => ({ status: "unchecked", cause: "server" }));
+    const gate = createStorageGate({ opened, online: new EventTarget(), onRekeyed: () => {}, onServerChanged: () => {} });
+    expect(await gate.check()).toBe("unreachable");
+    expect(gate.cause()).toBe("server");
   });
 });

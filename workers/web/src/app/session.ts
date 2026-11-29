@@ -28,7 +28,7 @@
 // /auth/login, which loads a fresh page.
 
 import type { MirrorStore } from "../sync/store.ts";
-import type { SignOutReason } from "./host.ts";
+import { type SignOutReason, noAnswer } from "./host.ts";
 import type { Deadlines } from "./offline.ts";
 
 /** GET /bff/session. Times are epoch seconds on the BFF's clock; `now` is that clock when it answered. */
@@ -95,8 +95,9 @@ export interface SessionClient {
   logout(): Promise<void>;
   /**
    * Runs the signed-out flow with `reason`; later calls do nothing, so the
-   * first reason wins. The other tabs are told unless `broadcast` is false:
-   * an end guessed from this device's clock isn't theirs to share.
+   * first reason wins. The other tabs are told unless `broadcast` is false,
+   * or the limits are the seed's (seedLimits): an end guessed from this
+   * device's clock isn't theirs to share.
    */
   markSignedOut(reason?: SignOutReason, opts?: { broadcast?: boolean }): void;
   readonly signedOut: boolean;
@@ -142,6 +143,8 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
   // own sign-out, whichever request noticed it first.
   let loggingOut = false;
   let limits: SessionLimits | null = null;
+  // The limits come from the last page's saved deadlines, not a BFF answer: an end judged from them is this device's guess.
+  let seeded = false;
   let dataKey: string | null = null;
   let lastActivity = Date.now();
   let lastBroadcast = 0;
@@ -177,12 +180,15 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
       refreshAt: info.refresh_at * 1000 - offsetMs,
       idleMs: info.idle_minutes * 60_000,
     };
+    seeded = false;
     for (const cb of [...limitListeners]) cb();
   }
 
   async function post(force: boolean): Promise<boolean> {
     const headers: Record<string, string> = force ? { ...CSRF_HEADER, "x-potem-force": "1" } : CSRF_HEADER;
-    const res = await fetchFn("/bff/session/refresh", { method: "POST", headers });
+    const res = await fetchFn("/bff/session/refresh", { method: "POST", headers }).catch((e: unknown) => {
+      throw noAnswer(e);
+    });
     if (res.status === 204) {
       lastContact = Date.now();
       return true;
@@ -197,7 +203,9 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
 
   async function current({ activity = false } = {}): Promise<SessionInfo> {
     const res = await underLock(() =>
-      activity ? fetchFn("/bff/session", { headers: ACTIVITY_HEADER }) : fetchFn("/bff/session"),
+      (activity ? fetchFn("/bff/session", { headers: ACTIVITY_HEADER }) : fetchFn("/bff/session")).catch((e: unknown) => {
+        throw noAnswer(e);
+      }),
     );
     if (!res.ok) throw new Error(`session check failed: ${res.status}`);
     const info = (await res.json()) as SessionInfo;
@@ -240,6 +248,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
       if (limits !== null || signOutReason !== null) return;
       // No refresh is due: refreshAt is never, since refreshing needs the BFF.
       limits = { endsAt: d.endsAt, refreshAt: Infinity, idleMs: d.idleMs };
+      seeded = true;
       lastActivity = Math.min(Date.now(), d.idleEnd - d.idleMs);
       for (const cb of [...limitListeners]) cb();
     },
@@ -277,7 +286,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
       endSession(true, "signed_out");
     },
 
-    markSignedOut: (reason = "expired", opts) => endSession(opts?.broadcast !== false, reason),
+    markSignedOut: (reason = "expired", opts) => endSession(opts?.broadcast !== false && !seeded, reason),
 
     get signedOut() {
       return signOutReason !== null;

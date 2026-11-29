@@ -684,6 +684,34 @@ describe("createLoader: reporting what the server did", () => {
     expect(reports2).toEqual(["network"]);
   });
 
+  it("reads a 200 /sync/info with a null body as the server's fault, not the network's", async () => {
+    const { loader, reports } = setup((path) => (path === "sync/info" ? json(null) : ok(path)));
+    await expect(loader.load()).rejects.toThrow();
+    expect(reports).toEqual(["server"]);
+  });
+
+  it("reads a feed page that doesn't parse, or is malformed, as the server's fault", async () => {
+    const bad = setup((path) => (path === "sync/info" ? ok(path) : new Response("not json", { status: 200 })));
+    await expect(bad.loader.load()).rejects.toThrow();
+    expect(bad.reports).toEqual(["server"]);
+    const nullPage = setup((path) => (path === "sync/info" ? ok(path) : json(null)));
+    await expect(nullPage.loader.load()).rejects.toThrow();
+    expect(nullPage.reports).toEqual(["server"]);
+  });
+
+  it("reads a body that never arrives as no answer", async () => {
+    const broken = () => {
+      const res = json({});
+      res.json = async () => {
+        throw new TypeError("network error");
+      };
+      return res;
+    };
+    const { loader, reports } = setup((path) => (path === "sync/info" ? broken() : ok(path)));
+    await expect(loader.load()).rejects.toThrow();
+    expect(reports).toEqual(["network"]);
+  });
+
   it("doesn't report a pull that failed because the session ended", async () => {
     const session = { signedOut: false };
     const { loader, reports } = setup((path) => {

@@ -154,10 +154,11 @@ describe("createSessionClient", () => {
       throw new TypeError("Failed to fetch");
     });
     const client = createSessionClient(fn, { store, locks: null, channel: null });
-    await expect(client.ensureFresh()).rejects.toBeInstanceOf(TypeError);
+    // No answer is tagged, so the page can tell it from a server that answered badly.
+    await expect(client.ensureFresh()).rejects.toMatchObject({ name: "NetworkError", reason: expect.any(TypeError) });
     expect(client.signedOut).toBe(false);
     failRead = false;
-    await expect(client.ensureFresh()).rejects.toBeInstanceOf(TypeError);
+    await expect(client.ensureFresh()).rejects.toMatchObject({ name: "NetworkError" });
     expect(client.signedOut).toBe(false);
     expect(client.signOutReason).toBeNull();
   });
@@ -872,5 +873,21 @@ describe("markSignedOut", () => {
     c.markSignedOut("expired", { broadcast: false });
     expect(c.signOutReason).toBe("expired");
     expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("tells no one while the limits are the saved seed's, and tells them again once a real answer set them", async () => {
+    const { postMessage, ch } = posts();
+    const seeded = createSessionClient((async () => json(signedInInfo())) as typeof fetch, { store: filledStore(), locks: null, channel: ch });
+    seeded.seedLimits({ endsAt: Date.now() + 1000, idleEnd: Date.now() + 1000, idleMs: 1000 });
+    seeded.markSignedOut("expired");
+    expect(seeded.signOutReason).toBe("expired");
+    expect(postMessage).not.toHaveBeenCalled();
+
+    const second = posts();
+    const real = createSessionClient((async () => json(signedInInfo())) as typeof fetch, { store: filledStore(), locks: null, channel: second.ch });
+    real.seedLimits({ endsAt: Date.now() + 1000, idleEnd: Date.now() + 1000, idleMs: 1000 });
+    await real.current(); // the BFF answered: the limits are its own
+    real.markSignedOut("expired");
+    expect(second.postMessage).toHaveBeenCalledWith({ type: "signed_out", reason: "expired" });
   });
 });

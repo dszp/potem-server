@@ -62,18 +62,15 @@ export function App() {
 
   useEffect(() => session.onSignedOut(() => setState({ status: "signed_out" })), [session]);
 
-  const starter = useMemo(() => createStart({ session, loader, gate }, setState), [session, loader, gate]);
+  const starter = useMemo(
+    () => createStart({ session, loader, gate, report: (kind) => connectivity.reportPull(kind) }, setState),
+    [session, loader, gate, connectivity],
+  );
   const start = useCallback(() => void starter.run(), [starter]);
 
   useEffect(() => {
     start();
   }, [start]);
-
-  // A start that couldn't reach the server is offline for the indicator too,
-  // unless the loader already said why.
-  useEffect(() => {
-    if (offline && connectivity.state() === "online") connectivity.reportPull("network");
-  }, [offline, connectivity]);
 
   // After a failed pull, try again when the browser says the network is back
   // or the window gains focus. A start that never finished runs again;
