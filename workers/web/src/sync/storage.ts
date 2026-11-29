@@ -29,6 +29,7 @@ export interface Commit {
   complete?: boolean;
   /** Upserts by mutation id; a put of an existing id keeps its place. */
   putMutations?: readonly StoredMutation[];
+  /** Applied after `putMutations`, so an id both put and dropped in one commit is gone. */
   dropMutations?: readonly string[];
 }
 
@@ -42,6 +43,11 @@ export interface SyncStorage {
   meta(key: string): Promise<string | null>;
   setMeta(key: string, value: string): Promise<void>;
 }
+
+// Feed rows and mutations are JSON, so a JSON round trip copies them without
+// structuredClone (not in the engine's ES2022 lib). Every implementation hands
+// out and keeps its own copies, as a database would.
+const copy = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
 const rowKey = (r: FeedChange) => `${r.kind}:${r.id}`;
 
@@ -57,8 +63,8 @@ export function memoryStorage(): SyncStorage {
       return {
         cursor,
         complete,
-        rows: [...rows.values()],
-        outbox: [...outbox.values()],
+        rows: [...rows.values()].map(copy),
+        outbox: [...outbox.values()].map(copy),
       };
     },
 
@@ -70,12 +76,12 @@ export function memoryStorage(): SyncStorage {
           throw new TypeError("storage: a row needs a string kind and id");
         }
         if (r.deleted) nextRows.delete(rowKey(r));
-        else nextRows.set(rowKey(r), r);
+        else nextRows.set(rowKey(r), copy(r));
       }
       const nextOutbox = new Map(outbox);
       for (const m of c.putMutations ?? []) {
         if (typeof m?.mutation?.id !== "string") throw new TypeError("storage: a mutation needs a string id");
-        nextOutbox.set(m.mutation.id, m); // Map.set on an existing key keeps its position
+        nextOutbox.set(m.mutation.id, copy(m)); // Map.set on an existing key keeps its position
       }
       for (const id of c.dropMutations ?? []) nextOutbox.delete(id);
 

@@ -113,6 +113,51 @@ export function describeStorageContract(name: string, make: () => SyncStorage): 
       expect(second.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
     });
 
+    it("copies on the way out: mutating a loaded row or mutation does not change the next load", async () => {
+      const s = make();
+      await s.commit({ rows: [row("task", "a")], putMutations: [unsent("m1")] });
+      const first = await s.load();
+      (first.rows[0] as unknown as { data: { marker: string } }).data.marker = "changed";
+      first.outbox[0]!.state = "applied";
+      first.outbox[0]!.mutation.sid = "changed";
+      const second = await s.load();
+      expect((second.rows[0] as unknown as { data: { marker: string } }).data.marker).toBe("task:a");
+      expect(second.outbox[0]).toEqual(unsent("m1"));
+    });
+
+    it("copies on the way in: mutating an object after commit does not change the next load", async () => {
+      const s = make();
+      const r = row("task", "a");
+      const m = unsent("m1");
+      await s.commit({ rows: [r], putMutations: [m] });
+      (r as unknown as { data: { marker: string } }).data.marker = "changed";
+      m.state = "applied";
+      m.mutation.sid = "changed";
+      const a = await s.load();
+      expect((a.rows[0] as unknown as { data: { marker: string } }).data.marker).toBe("task:a");
+      expect(a.outbox[0]).toEqual(unsent("m1"));
+    });
+
+    it("a commit with a mutation lacking a string id rejects and changes nothing", async () => {
+      const s = make();
+      await s.commit({ rows: [row("task", "a")], cursor: "c1", putMutations: [unsent("m1")] });
+      const bad = { mutation: { ...mut("x"), id: 7 }, state: "unsent" } as unknown as StoredMutation;
+      await expect(
+        s.commit({ rows: [row("task", "b")], cursor: "c2", complete: true, putMutations: [unsent("m2"), bad], dropMutations: ["m1"] }),
+      ).rejects.toThrow();
+      const a = await s.load();
+      expect(keys(a.rows)).toEqual(["task:a"]);
+      expect(a.cursor).toBe("c1");
+      expect(a.complete).toBe(false);
+      expect(a.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
+    });
+
+    it("an id both put and dropped in one commit is gone: drops apply after puts", async () => {
+      const s = make();
+      await s.commit({ putMutations: [unsent("m1"), unsent("m2")], dropMutations: ["m1"] });
+      expect((await s.load()).outbox.map((m) => m.mutation.id)).toEqual(["m2"]);
+    });
+
     it("a commit with a row lacking a string id rejects and changes nothing", async () => {
       const s = make();
       await s.commit({ rows: [row("task", "a")], cursor: "c1", putMutations: [unsent("m1")] });
