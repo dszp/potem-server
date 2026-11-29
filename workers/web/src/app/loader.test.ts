@@ -193,6 +193,30 @@ describe("createLoader", () => {
     expect(store.lists().map((l) => l.id)).toEqual(["l1", "l2", "l3"]);
   });
 
+  it("a reload whose commit rejects keeps the cursor, so the next reload asks from it again", async () => {
+    const { fn, paths } = server();
+    const inner = memoryStorage();
+    let failing = false;
+    const storage = {
+      ...inner,
+      async commit(c: Parameters<typeof inner.commit>[0]) {
+        if (failing) throw new Error("disk full");
+        await inner.commit(c);
+      },
+    };
+    const store = new MirrorStore();
+    const loader = createLoader(fn, store, LIVE, storage);
+    await loader.load();
+    failing = true;
+    await expect(loader.reload()).rejects.toThrow(/disk full/);
+    expect(store.lists().map((l) => l.id)).toEqual(["l1", "l2"]);
+    failing = false;
+    paths.length = 0;
+    await loader.reload();
+    expect(paths).toEqual(["sync/changes?scope=active&limit=1000&cursor=2"]);
+    expect(store.lists().map((l) => l.id)).toEqual(["l1", "l2", "l3"]);
+  });
+
   it("reload() before a load does nothing", async () => {
     const { fn, paths } = server();
     await createLoader(fn, new MirrorStore(), LIVE, memoryStorage()).reload();
