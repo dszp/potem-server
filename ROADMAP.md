@@ -686,3 +686,25 @@ database and `BLOB_DIR` (Node), Durable Objects SQLite point-in-time recovery
 - **Export and import in the web client**, in the same JSON format as the apps' export,
   so a file exported from one client can be imported into another.
 
+
+## 17. Optional AI filing (idea, not planned)
+
+Recorded 2026-11-29 from David; nothing to build yet. When a task is created or renamed,
+the server would ask a model, for example one on Cloudflare Workers AI, which list the
+task belongs in and possibly for a cleaned-up title. The server would then apply the
+answer as ordinary edits (a move, a rename). The clients would see normal changes and
+need no new code, apart from a setting at most. It stays off unless the operator turns
+it on, because every call costs money. A standalone or Node server could call a local
+URL or app instead of a hosted model.
+
+Questions to settle before building it:
+
+- **Apply or suggest.** Move and rename at once, or offer the change for the owner to
+  accept.
+- **What leaves the server.** Only the title and the list names, or the note too. The
+  task text is the owner's data, so the setting has to say exactly what is sent and
+  where.
+- **Undo.** How the owner reverses a wrong move or rename, and whether an edit the owner
+  makes afterwards stops the filing from changing that task again.
+- **Cost limits.** A daily cap on calls, and what happens to tasks created once the cap
+  is reached.
