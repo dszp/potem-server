@@ -115,4 +115,34 @@ export interface OpenedStorage {
   saved: StoredAccount;
   /** true when this start has no network answer yet (opened from a stored key). */
   offline: boolean;
+  /**
+   * The check of the stored key and server against the network. Settled at
+   * once after an online open; after an offline open it settles at the first
+   * network answer, and stays pending while there is none. `saved` was read
+   * before it: after "rekeyed" or "wrong_server" its rows are no longer on
+   * disk, so re-read storage before trusting them.
+   */
+  keyCheck: Promise<KeyCheck>;
+  /**
+   * After a "wrong_server" check that switched, ends the refusal of writes.
+   * Call it once the page has dropped everything it showed or queued from the
+   * old server; a write issued before the call never lands. Does nothing otherwise.
+   */
+  acknowledgeWrongServer(): void;
 }
+
+/** What the network said about the stored key and server. */
+export type KeyCheck =
+  /** No network answer: the stored key stays (only verifyKey returns it; keyCheck waits for an answer). */
+  | { status: "unchecked" }
+  /** The stored key is the session's (or was set from it at an online open). */
+  | { status: "same" }
+  /** A new sign-in to the same server: the outbox moved to the new key, the rows were dropped. */
+  | { status: "rekeyed" }
+  /**
+   * The database belonged to server `from`, the session to `to`. It was never
+   * re-keyed: it was destroyed with its `unsent` edits and, when `switched`,
+   * potem-<to> opened in its place. Writes are refused until
+   * acknowledgeWrongServer().
+   */
+  | { status: "wrong_server"; from: string; to: string; unsent: number; switched: boolean };

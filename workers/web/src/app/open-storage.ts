@@ -23,7 +23,7 @@
 
 import type { Commit, SyncStorage } from "../sync/storage.ts";
 import { type DataKey, importDataKey } from "./crypt.ts";
-import type { OpenedStorage, Prefs } from "./host.ts";
+import type { KeyCheck, OpenedStorage, Prefs } from "./host.ts";
 import { type AccountDb, type AccountDbEnv, openAccountDb } from "./idb-storage.ts";
 import { isServerId } from "./server-id.ts";
 
@@ -38,42 +38,21 @@ export interface OpenWebStorageEnv extends AccountDbEnv {
   serverId(): Promise<string | null>;
 }
 
-/** What the network said about an open database's key and server. */
-export type KeyCheck =
-  /** No answer from the session or /sync/info: the stored key stays and writes go ahead under it. */
-  | { status: "unchecked" }
-  /** The stored key is the session's (or was set from it at an online open). */
-  | { status: "same" }
-  /** A new sign-in to the same server: the outbox was moved to the new key, the rows dropped. */
-  | { status: "rekeyed" }
-  /**
-   * The database belongs to server `from`, the session to `to`. Nothing more
-   * was written to potem-<from>; it was destroyed with its `unsent` edits, and
-   * when `switched`, the storage now writes to potem-<to>. The page must drop
-   * what it showed or queued from the old database.
-   */
-  | { status: "wrong_server"; from: string; to: string; unsent: number; switched: boolean };
+export type { KeyCheck } from "./host.ts";
 
 export interface OpenedAccount {
   /** The server whose database the storage writes to now. */
   readonly serverId: string;
   /**
-   * Explicit sign-out: forgets the server id, erases the database (key record
-   * included) after every call already made on the storage, then closes and
-   * deletes it.
+   * Explicit sign-out: erases the database (key record included) after every
+   * call already made on the storage, forgets the server id, then closes and
+   * deletes it. Succeeds while writes are refused after a server switch.
    */
   destroy(): Promise<void>;
 }
 
 export interface OpenedWebStorage extends OpenedStorage {
   account: OpenedAccount;
-  /**
-   * The key check's result. Settled already after an online open; after an
-   * offline open it settles once the network answers (or fails to). `saved`
-   * was read before it: after "rekeyed" or "wrong_server" the rows in `saved`
-   * are no longer on disk, so re-read storage before trusting them.
-   */
-  keyCheck: Promise<KeyCheck>;
 }
 
 /** The answers a key check needs: either null means no network answer. */
@@ -82,25 +61,23 @@ export interface NetworkAnswer {
   serverId: string | null;
 }
 
-interface Internals {
-  check(answer: NetworkAnswer): Promise<KeyCheck>;
-  switchTo(serverId: string, key: DataKey): Promise<boolean>;
-}
-const internals = new WeakMap<OpenedAccount, Internals>();
+const checks = new WeakMap<OpenedAccount, (answer: NetworkAnswer) => Promise<KeyCheck>>();
 
 /**
  * Checks an opened database against the network's answer; run it before the
- * first pull. A new sign-in to the same server re-keys (case 3). A different
- * server is refused: no re-key, and every later write rejects until the
- * database is replaced (openWebStorage's own check does that). No answer
- * keeps the stored key. Every outcome releases the pull commits an offline
+ * first pull, whenever the page first reaches the network. A new sign-in to
+ * the same server re-keys (case 3). A different server is never re-keyed: its
+ * database is destroyed and potem-<new id> opened, and every write issued
+ * until the page calls acknowledgeWrongServer() rejects. No answer keeps the
+ * stored key and returns "unchecked" without settling keyCheck, so a later
+ * call can still check. Every outcome releases the pull commits an offline
  * open held. Once it has checked a real answer it does nothing more and
  * returns that result. Rejects, leaving the old key and ciphertexts, when the
  * key can't be imported or the rekey fails.
  */
 export function verifyKey(account: OpenedAccount, answer: NetworkAnswer): Promise<KeyCheck> {
-  const i = internals.get(account);
-  return i ? i.check(answer) : Promise.reject(new TypeError("open-storage: not an opened account"));
+  const check = checks.get(account);
+  return check ? check(answer) : Promise.reject(new TypeError("open-storage: not an opened account"));
 }
 
 function readPref(prefs: Prefs | null): string | null {
@@ -173,10 +150,16 @@ const isPullCommit = (c: Commit) =>
  * their own lane, in order, until the key check settles. A pull racing a
  * re-key would otherwise land rows the re-key then drops, under a cursor that
  * claims them. Outbox and meta writes don't wait: a re-key re-seals the whole
- * outbox and meta after them, so an offline edit is on disk at once. While
- * the check itself runs, every call not yet handed to the AccountDb waits.
- * A re-key or a server switch swaps the AccountDb instance underneath, so the
+ * outbox and meta after them, so an offline edit is on disk at once. While a
+ * check or a server switch runs, every call not yet handed to the AccountDb
+ * waits. A re-key or a switch swaps the AccountDb instance underneath, so the
  * page keeps the one object it was given.
+ *
+ * Every write is stamped with a generation when it is issued. Finding another
+ * server's database starts a new generation and refuses writes; so does the
+ * page's acknowledgement, which ends the refusal. A write issued before that
+ * acknowledgement can't land, however late it reaches the AccountDb: it was
+ * made against the old server's data. Erase is never refused.
  */
 function openAccount(
   env: OpenWebStorageEnv,
@@ -184,12 +167,25 @@ function openAccount(
   firstServer: string,
   key: CryptoKey,
   opened: KeyCheck | null,
-): { storage: SyncStorage; account: OpenedAccount } {
+): OpenedWebStorageParts {
   let db = firstDb;
   let serverId = firstServer;
   let inner = db.storage(key);
-  // Set when the database turned out to be another server's: writes reject.
+  let generation = 0;
+  // Set from finding another server's database until the page acknowledges it.
   let refused: Error | null = null;
+  let switched = false;
+
+  let resolveKeyCheck: (c: KeyCheck) => void = () => {};
+  const keyCheck = new Promise<KeyCheck>((resolve) => (resolveKeyCheck = resolve));
+  let checked: KeyCheck | null = null;
+  const settle = (c: KeyCheck): KeyCheck => {
+    checked = c;
+    resolveKeyCheck(c);
+    return c;
+  };
+  if (opened) settle(opened);
+
   // An offline open's pending check: pull commits wait for it.
   let pullHold: Promise<void> | null = null;
   let releasePulls = () => {};
@@ -214,11 +210,15 @@ function openAccount(
     return release;
   };
 
+  type Kind = "read" | "write" | "erase";
   let tail: Promise<unknown> = Promise.resolve();
-  function enqueue<T>(write: boolean, call: () => Promise<T>): Promise<T> {
+  function enqueue<T>(kind: Kind, call: () => Promise<T>, issued = generation): Promise<T> {
     const p = tail.then(async () => {
       while (allHold) await allHold;
-      if (write && refused) throw refused;
+      if (kind === "write") {
+        if (refused) throw refused;
+        if (issued !== generation) throw new Error("storage: written before the server changed");
+      }
       return call();
     });
     tail = p.catch(() => undefined);
@@ -229,19 +229,20 @@ function openAccount(
   let pullTail: Promise<void> = Promise.resolve();
   let pullsWaiting = 0;
   function commitPull(c: Commit): Promise<void> {
+    const issued = generation;
     pullsWaiting += 1;
     let result!: Promise<void>;
     const joined = pullTail.then(async () => {
       while (pullHold) await pullHold;
       pullsWaiting -= 1;
-      result = enqueue(true, () => inner.commit(c));
+      result = enqueue("write", () => inner.commit(c), issued);
     });
     pullTail = joined;
     return joined.then(() => result);
   }
 
   const storage: SyncStorage = {
-    load: () => enqueue(false, () => inner.load()),
+    load: () => enqueue("read", () => inner.load()),
     commit: (input) => {
       // Copied now: the call may wait, and a caller may change its objects
       // meanwhile (the contract's call-time copy).
@@ -252,14 +253,35 @@ function openAccount(
         return Promise.reject(error);
       }
       if (isPullCommit(c) && (pullHold || pullsWaiting > 0)) return commitPull(c);
-      return enqueue(true, () => inner.commit(c));
+      return enqueue("write", () => inner.commit(c));
     },
-    erase: () => enqueue(true, () => inner.erase()),
-    meta: (name) => enqueue(false, () => inner.meta(name)),
-    setMeta: (name, value) => enqueue(true, () => inner.setMeta(name, value)),
+    erase: () => enqueue("erase", () => inner.erase()),
+    meta: (name) => enqueue("read", () => inner.meta(name)),
+    setMeta: (name, value) => enqueue("write", () => inner.setMeta(name, value)),
   };
 
-  let checked: KeyCheck | null = opened;
+  /** Destroys the other server's database and opens potem-<to> under `next`. false when that fails (writes stay refused). */
+  async function switchTo(to: string, next: DataKey): Promise<boolean> {
+    const from = serverId;
+    try {
+      await inner.erase().catch((e: unknown) => console.warn("could not erase the other server's database", e));
+      db.close();
+      forgetPref(env.prefs, from);
+      await deleteDatabase(env.idb, `potem-${from}`).catch((e: unknown) =>
+        console.warn("could not delete the other server's database", e),
+      );
+      const fresh = await openKeyed(env, to, next);
+      db = fresh.db;
+      serverId = to;
+      inner = db.storage(next.key);
+      writePref(env.prefs, to);
+      return true;
+    } catch (e) {
+      console.warn("could not open the new server's database", e);
+      return false;
+    }
+  }
+
   let checking: Promise<unknown> = Promise.resolve();
   function check(answer: NetworkAnswer): Promise<KeyCheck> {
     const run = checking.then(async (): Promise<KeyCheck> => {
@@ -273,51 +295,27 @@ function openAccount(
       // waits, so none lands between reading the stored key and the rekey.
       const releaseAll = holdAll();
       try {
+        const next = await importDataKey(env.subtle, dataKey);
         if (answered !== serverId) {
           refused = new Error(`storage: this database belongs to another server (${serverId}, not ${answered})`);
-          const unsent = (await inner.load()).outbox.filter((m) => m.state === "unsent").length;
-          return (checked = { status: "wrong_server", from: serverId, to: answered, unsent, switched: false });
+          generation += 1;
+          const from = serverId;
+          const unsent = await inner
+            .load()
+            .then((a) => a.outbox.filter((m) => m.state === "unsent").length)
+            .catch(() => 0);
+          switched = await switchTo(answered, next);
+          return settle({ status: "wrong_server", from, to: answered, unsent, switched });
         }
-        const next = await importDataKey(env.subtle, dataKey);
         const stored = await db.storedKey();
         // null: erased since (an explicit sign-out); nothing to check.
-        if (stored === null || stored.fingerprint === next.fingerprint) return (checked = { status: "same" });
+        if (stored === null || stored.fingerprint === next.fingerprint) return settle({ status: "same" });
         await db.rekey(stored.key, next);
         inner = db.storage(next.key);
-        return (checked = { status: "rekeyed" });
+        return settle({ status: "rekeyed" });
       } finally {
         releaseAll();
         releasePulls();
-      }
-    });
-    checking = run.catch(() => undefined);
-    return run;
-  }
-
-  /** Destroys the refused database and opens potem-<to> under `next` in its place. false when that fails (writes keep rejecting). */
-  function switchTo(to: string, next: DataKey): Promise<boolean> {
-    const run = checking.then(async () => {
-      const releaseAll = holdAll();
-      try {
-        const from = serverId;
-        await inner.erase().catch((e: unknown) => console.warn("could not erase the other server's database", e));
-        db.close();
-        forgetPref(env.prefs, from);
-        await deleteDatabase(env.idb, `potem-${from}`).catch((e: unknown) =>
-          console.warn("could not delete the other server's database", e),
-        );
-        const fresh = await openKeyed(env, to, next);
-        db = fresh.db;
-        serverId = to;
-        inner = db.storage(next.key);
-        refused = null;
-        writePref(env.prefs, to);
-        return true;
-      } catch (e) {
-        console.warn("could not open the new server's database", e);
-        return false;
-      } finally {
-        releaseAll();
       }
     });
     checking = run.catch(() => undefined);
@@ -329,37 +327,43 @@ function openAccount(
       return serverId;
     },
     async destroy() {
-      forgetPref(env.prefs, serverId);
       try {
         await storage.erase();
       } finally {
+        // Read after the erase: a switch that ran before it changed the server.
+        const id = serverId;
+        forgetPref(env.prefs, id);
         db.close();
-        await deleteDatabase(env.idb, `potem-${serverId}`);
+        await deleteDatabase(env.idb, `potem-${id}`);
       }
     },
   };
-  internals.set(account, { check, switchTo });
-  return { storage, account };
+  checks.set(account, check);
+  return {
+    storage,
+    account,
+    keyCheck,
+    acknowledgeWrongServer() {
+      if (!refused || !switched) return;
+      refused = null;
+      generation += 1;
+    },
+  };
 }
 
-async function loaded(
-  opened: { storage: SyncStorage; account: OpenedAccount },
-  db: AccountDb,
-  offline: boolean,
-  keyCheck: () => Promise<KeyCheck>,
-): Promise<OpenedWebStorage> {
-  let saved;
+type OpenedWebStorageParts = Omit<OpenedWebStorage, "saved" | "offline">;
+
+async function loaded(parts: OpenedWebStorageParts, db: AccountDb, offline: boolean): Promise<OpenedWebStorage> {
   try {
-    saved = await opened.storage.load();
+    return { ...parts, saved: await parts.storage.load(), offline };
   } catch (e) {
     db.close();
     throw e;
   }
-  return { ...opened, saved, offline, keyCheck: keyCheck() };
 }
 
-/** The background check of an offline open: the session, then /sync/info, then verifyKey, then a server switch if needed. */
-async function checkOnline(env: OpenWebStorageEnv, account: OpenedAccount): Promise<KeyCheck> {
+/** The background check of an offline open: the session, then /sync/info, then verifyKey. */
+async function checkOnline(env: OpenWebStorageEnv, account: OpenedAccount): Promise<void> {
   let answer: NetworkAnswer = { dataKey: null, serverId: null };
   try {
     const dataKey = await env.session.dataKey();
@@ -370,15 +374,7 @@ async function checkOnline(env: OpenWebStorageEnv, account: OpenedAccount): Prom
   } catch {
     // Any failure to reach them counts as no network: the stored key stays.
   }
-  try {
-    const result = await verifyKey(account, answer);
-    if (result.status !== "wrong_server") return result;
-    const next = await importDataKey(env.subtle, answer.dataKey!);
-    return { ...result, switched: await internals.get(account)!.switchTo(result.to, next) };
-  } catch (e) {
-    console.warn("storage key check failed", e);
-    return { status: "unchecked" };
-  }
+  await verifyKey(account, answer).catch((e: unknown) => console.warn("storage key check failed", e));
 }
 
 export async function openWebStorage(env: OpenWebStorageEnv): Promise<OpenedWebStorage> {
@@ -391,9 +387,11 @@ export async function openWebStorage(env: OpenWebStorageEnv): Promise<OpenedWebS
       throw e;
     });
     if (stored) {
-      const opened = openAccount(env, db, remembered, stored.key, null);
+      const parts = openAccount(env, db, remembered, stored.key, null);
       // load() is queued before the check starts, so it reads what this key sealed.
-      return loaded(opened, db, true, () => checkOnline(env, opened.account));
+      const result = loaded(parts, db, true);
+      void checkOnline(env, parts.account);
+      return result;
     }
     // A database without a key is empty or erased: nothing in it is readable.
     db.close();
@@ -407,5 +405,5 @@ export async function openWebStorage(env: OpenWebStorageEnv): Promise<OpenedWebS
   const next = await importDataKey(env.subtle, dataKey);
   const { db, check } = await openKeyed(env, serverId, next);
   writePref(env.prefs, serverId);
-  return loaded(openAccount(env, db, serverId, next.key, check), db, false, () => Promise.resolve(check));
+  return loaded(openAccount(env, db, serverId, next.key, check), db, false);
 }

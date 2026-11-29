@@ -192,29 +192,69 @@ describe("openWebStorage", () => {
     const b = await inspect(idb, "b", KEY_B);
     expect(b.fingerprintMatches).toBe(true);
     expect(b.account).toEqual({ cursor: null, complete: false, rows: [], outbox: [] });
-    // The page's storage now writes to potem-b.
+    // Once the page has acknowledged the switch, the storage writes to potem-b.
+    opened.acknowledgeWrongServer();
     await opened.storage.commit({ rows: [task("t2")], cursor: "c2" });
     expect((await inspect(idb, "b", KEY_B)).account?.rows.map((r) => r.id)).toEqual(["t2"]);
   });
 
-  it("verifyKey refuses another server's answer: no re-key, and nothing more is written", async () => {
+  it("a later verifyKey with a different server destroys the old database, reports its unsent edits and opens the new one", async () => {
     const idb = new IDBFactory();
     await seed(idb, "a", KEY_A, { rows: [task("t1")], putMutations: [unsent("m1")] });
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    // Offline at start: the background check gets no answer.
+    const opened = await openWebStorage(
+      makeEnv({ idb, prefs, session: { dataKey: () => Promise.reject(new TypeError("Failed to fetch")) } }),
+    );
+    let settled = false;
+    void opened.keyCheck.then(() => (settled = true));
+    await tick();
+    expect(settled).toBe(false);
+    // Online later.
+    const result = await verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" });
+    expect(result).toEqual({ status: "wrong_server", from: "a", to: "b", unsent: 1, switched: true });
+    expect(await opened.keyCheck).toEqual(result);
+    expect(await databaseNames(idb)).toEqual(["potem-b"]);
+    expect(prefs.getItem(SERVER_PREF)).toBe("b");
+    expect((await inspect(idb, "b", KEY_B)).fingerprintMatches).toBe(true);
+  });
+
+  it("no write issued before the page acknowledges a server switch lands anywhere", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A, { putMutations: [unsent("m1")] });
     const opened = await openWebStorage(makeEnv({ idb, prefs: memoryPrefs({ [SERVER_PREF]: "a" }), session: { dataKey: never } }));
-    const pull = opened.storage.commit({ rows: [task("t9")], cursor: "c9" });
-    expect(await verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" })).toEqual({
-      status: "wrong_server",
-      from: "a",
-      to: "b",
-      unsent: 1,
-      switched: false,
-    });
-    await expect(pull).rejects.toThrow("another server");
-    await expect(opened.storage.commit({ putMutations: [unsent("m2")] })).rejects.toThrow();
-    const a = await inspect(idb, "a", KEY_A);
-    expect(a.fingerprintMatches).toBe(true);
-    expect(a.account?.rows.map((r) => r.id)).toEqual(["t1"]);
-    expect(a.account?.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
+    const put = (id: string) => opened.storage.commit({ putMutations: [unsent(id)] });
+    const writes: Promise<unknown>[] = [];
+    const check = verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" });
+    writes.push(put("p0"));
+    // Spread over the check and the switch: erase, delete, open, setKey.
+    for (let i = 1; i <= 6; i++) {
+      await tick();
+      writes.push(put(`p${i}`), opened.storage.setMeta("client_id", `c${i}`));
+    }
+    expect((await check).status).toBe("wrong_server");
+    // After the switch, before the acknowledgement.
+    writes.push(put("p7"), opened.storage.commit({ rows: [task("t7")], cursor: "c7" }));
+    const results = await Promise.allSettled(writes);
+    results.forEach((r, i) => expect(r.status, `write ${i}`).toBe("rejected"));
+    expect(await opened.storage.meta("client_id")).toBeNull();
+    // Issued before the acknowledgement, reaching the AccountDb after it.
+    const late = put("p9");
+    opened.acknowledgeWrongServer();
+    await expect(late).rejects.toThrow("before the server changed");
+    await put("p8");
+    const b = await inspect(idb, "b", KEY_B);
+    expect(b.account?.outbox.map((m) => m.mutation.id)).toEqual(["p8"]);
+    expect(b.account?.rows).toEqual([]);
+  });
+
+  it("acknowledgeWrongServer does nothing when there was no server switch", async () => {
+    const env = makeEnv();
+    const opened = await openWebStorage(env);
+    const before = opened.storage.commit({ putMutations: [unsent("m1")] });
+    opened.acknowledgeWrongServer();
+    await before;
+    expect((await inspect(env.idb, "srv-a", KEY_A)).account?.outbox.map((m) => m.mutation.id)).toEqual(["m1"]);
   });
 
   it("probing a remembered server id creates no database when there is none", async () => {
@@ -321,14 +361,17 @@ describe("verifyKey", () => {
     expect(await opened.storage.meta("client_id")).toBe("c-1");
   });
 
-  it("with no network, held pull commits go ahead under the stored key", async () => {
+  it("with no network, held pull commits go ahead under the stored key and keyCheck waits for a real answer", async () => {
     const { idb, opened } = await offlineOpen(() => Promise.reject(new TypeError("Failed to fetch")));
-    const pull = opened.storage.commit({ rows: [task("t2")] });
-    expect(await opened.keyCheck).toEqual({ status: "unchecked" });
-    await pull;
+    let settled = false;
+    void opened.keyCheck.then(() => (settled = true));
+    await opened.storage.commit({ rows: [task("t2")] });
     const after = await inspect(idb, SAME, KEY_A);
     expect(after.fingerprintMatches).toBe(true);
     expect(after.account?.rows.map((r) => r.id).sort()).toEqual(["t1", "t2"]);
+    expect(settled).toBe(false);
+    expect(await verifyKey(opened.account, answer(KEY_A))).toEqual({ status: "same" });
+    expect(await opened.keyCheck).toEqual({ status: "same" });
   });
 
   it("a key check that fails keeps the old key and ciphertexts and releases held commits", async () => {
@@ -356,6 +399,33 @@ describe("destroy (explicit sign-out)", () => {
     expect(order).toEqual(["commit", "erase"]);
     expect(env.prefs!.getItem(SERVER_PREF)).toBeNull();
     expect(await databaseNames(env.idb)).toEqual([]);
+  });
+
+  it("during a server switch forgets the new server's id and deletes its database", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A, { putMutations: [unsent("m1")] });
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    const opened = await openWebStorage(makeEnv({ idb, prefs, session: { dataKey: never } }));
+    const check = verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" });
+    await tick();
+    const destroyed = opened.account.destroy();
+    await check;
+    await destroyed;
+    expect(prefs.getItem(SERVER_PREF)).toBeNull();
+    expect(await databaseNames(idb)).toEqual([]);
+  });
+
+  it("succeeds while writes are refused after a server switch", async () => {
+    const idb = new IDBFactory();
+    await seed(idb, "a", KEY_A);
+    const prefs = memoryPrefs({ [SERVER_PREF]: "a" });
+    const opened = await openWebStorage(makeEnv({ idb, prefs, session: { dataKey: never } }));
+    await verifyKey(opened.account, { dataKey: KEY_B, serverId: "b" });
+    // editing's own erase on sign-out, then destroy, both before any acknowledgement.
+    await expect(opened.storage.erase()).resolves.toBeUndefined();
+    await expect(opened.account.destroy()).resolves.toBeUndefined();
+    expect(prefs.getItem(SERVER_PREF)).toBeNull();
+    expect(await databaseNames(idb)).toEqual([]);
   });
 
   it("leaves another server's remembered id alone", async () => {
