@@ -144,7 +144,16 @@ describe("createLoader", () => {
       "sync/changes?scope=active&limit=1000&cursor=1",
     ]);
     expect(store.lists().map((l) => l.id)).toEqual(["l1", "l2"]);
-    expect(loader.info()).toEqual({ timezone: "America/New_York", capabilities });
+    expect(loader.info()).toEqual({ serverId: "s", timezone: "America/New_York", capabilities });
+  });
+
+  it("throws when /sync/info's server_id is missing or not [A-Za-z0-9-]{1,64}", async () => {
+    for (const server_id of [undefined, "", "a b", "../x", 7]) {
+      const fn = stub((path) => (path === "sync/info" ? json({ server_id, timezone: "UTC", capabilities: {} }) : json(page([], "1")))).fn;
+      const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage());
+      await expect(loader.load(), JSON.stringify(server_id)).rejects.toThrow("server_id");
+      expect(loader.info(), JSON.stringify(server_id)).toBeNull();
+    }
   });
 
   it("computes today in the server's zone", async () => {
@@ -280,27 +289,27 @@ describe("createLoader", () => {
 
 describe("canUploadAttachments", () => {
   it("is on only when capabilities.attachment_upload is true", () => {
-    expect(canUploadAttachments({ timezone: "UTC", capabilities: { attachment_upload: true } })).toBe(true);
-    expect(canUploadAttachments({ timezone: "UTC", capabilities: { attachment_upload: "yes" } })).toBe(false);
-    expect(canUploadAttachments({ timezone: "UTC", capabilities: {} })).toBe(false);
+    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: { attachment_upload: true } })).toBe(true);
+    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: { attachment_upload: "yes" } })).toBe(false);
+    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: {} })).toBe(false);
     expect(canUploadAttachments(null)).toBe(false);
   });
 });
 
 describe("myDayDueToday", () => {
   it("is on only when capabilities.my_day_due_today is true", () => {
-    expect(myDayDueToday({ timezone: "UTC", capabilities: { my_day_due_today: true } })).toBe(true);
-    expect(myDayDueToday({ timezone: "UTC", capabilities: { my_day_due_today: false } })).toBe(false);
-    expect(myDayDueToday({ timezone: "UTC", capabilities: {} })).toBe(false);
+    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: { my_day_due_today: true } })).toBe(true);
+    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: { my_day_due_today: false } })).toBe(false);
+    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: {} })).toBe(false);
     expect(myDayDueToday(null)).toBe(false);
   });
 });
 
 describe("myDayOn", () => {
   it("is off only when /sync/info says my_day: false", () => {
-    expect(myDayOn({ timezone: "UTC", capabilities: { my_day: false } })).toBe(false);
-    expect(myDayOn({ timezone: "UTC", capabilities: { my_day: true } })).toBe(true);
-    expect(myDayOn({ timezone: "UTC", capabilities: {} })).toBe(true);
+    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: { my_day: false } })).toBe(false);
+    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: { my_day: true } })).toBe(true);
+    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: {} })).toBe(true);
     expect(myDayOn(null)).toBe(true);
   });
 });

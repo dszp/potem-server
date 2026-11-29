@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { importDataKey, seal, unseal } from "./crypt";
+import { DATA_KEY as FAKE_DATA_KEY } from "./dev/fake-bff.ts";
 
 const subtle = crypto.subtle;
 const random = (n: number) => crypto.getRandomValues(new Uint8Array(n));
@@ -75,5 +76,11 @@ describe("crypt", () => {
   it("seal refuses a value JSON can't carry", async () => {
     const { key } = await importDataKey(subtle, DATA_KEY);
     await expect(seal(subtle, key, undefined, random)).rejects.toThrow();
+  });
+});
+
+describe("the fake BFF's data_key", () => {
+  it("imports, so pnpm run web:dev opens encrypted storage as a real sign-in does", async () => {
+    await expect(importDataKey(crypto.subtle, FAKE_DATA_KEY)).resolves.toMatchObject({ fingerprint: expect.any(String) });
   });
 });

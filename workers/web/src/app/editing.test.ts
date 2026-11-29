@@ -465,6 +465,17 @@ describe("createEditing: an expired session", () => {
     expect(editing.lapsed()).toBe(true);
   });
 
+  it("an expired session marks the sync incomplete, so the next start pulls in full instead of from the kept cursor", async () => {
+    const kept = memorySyncStorage();
+    const { session } = setup({ syncStorage: kept });
+    await kept.commit({ rows: [list("L9")], cursor: "c1", complete: true });
+    session.end("expired");
+    await tick();
+    const after = await kept.load();
+    expect(after.rows).toEqual([]);
+    expect(after.complete).toBe(false);
+  });
+
   it("an explicit sign-out discards and erases everything", async () => {
     const kept = memorySyncStorage();
     const { editing, session } = setup({ syncStorage: kept });

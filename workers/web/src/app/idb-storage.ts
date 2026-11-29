@@ -1,6 +1,7 @@
 import type { FeedChange } from "../sync/feed.ts";
 import type { Commit, StoredAccount, StoredMutation, SyncStorage } from "../sync/storage.ts";
 import { type DataKey, type Sealed, seal, unseal } from "./crypt.ts";
+import { isServerId } from "./server-id.ts";
 
 // The web app's SyncStorage: one IndexedDB database per server, every value
 // AES-GCM sealed under the account's key (crypt.ts). Only IndexedDB keys are in
@@ -44,11 +45,7 @@ export interface AccountDb {
   close(): void;
 }
 
-const SERVER_ID = /^[A-Za-z0-9-]{1,64}$/;
-
-export function isServerId(id: string): boolean {
-  return SERVER_ID.test(id);
-}
+export { isServerId };
 
 const DB_VERSION = 1;
 const ROWS = "rows";
@@ -332,7 +329,14 @@ function openDatabase(idb: IDBFactory, name: string): Promise<IDBDatabase> {
       db.createObjectStore(META);
       db.createObjectStore(KEY);
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // Another tab deleting or upgrading the database waits until every open
+      // connection closes; closing here lets it go ahead. This page's later
+      // calls then reject.
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
     req.onerror = () => reject(req.error ?? new Error("storage: could not open the database"));
   });
 }

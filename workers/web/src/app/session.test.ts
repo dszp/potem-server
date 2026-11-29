@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
-import { type LockRequester, type SessionClient, createSessionClient, watchSession } from "./session.ts";
+import { type LockRequester, type SessionClient, type SessionInfo, createSessionClient, watchSession } from "./session.ts";
 
 type Call = { url: string; method: string; headers: Headers };
 
@@ -74,6 +74,18 @@ describe("createSessionClient", () => {
     expect(await client.current()).toEqual(info);
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["GET /bff/session"]);
     expect(store.lists()).toHaveLength(1);
+  });
+
+  it("dataKey() is null before a signed-in current(), then its data_key, and null again once signed out", async () => {
+    let info: SessionInfo = { ...signedInInfo(), data_key: "key-1" };
+    const { fn } = stubFetch(() => json(info));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    expect(client.dataKey()).toBeNull();
+    await client.current();
+    expect(client.dataKey()).toBe("key-1");
+    info = { signed_in: false };
+    await client.current();
+    expect(client.dataKey()).toBeNull();
   });
 
   it("current({ activity: true }) sends X-Potem-Activity: 1; current() and ensureFresh() don't", async () => {

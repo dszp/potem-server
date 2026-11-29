@@ -6,6 +6,7 @@ import { type FetchPage, pullAll } from "../sync/pull.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import type { FeedPage } from "../sync/feed.ts";
 import type { MirrorStore } from "../sync/store.ts";
+import { isServerId } from "./server-id.ts";
 import { throttle } from "./throttle.ts";
 import { type ApiFetch, type Session, SignedOutError } from "./host.ts";
 
@@ -14,6 +15,8 @@ const CHANGES = "sync/changes?scope=active&limit=1000";
 const FOCUS_INTERVAL_MS = 30_000;
 
 export interface ServerInfo {
+  /** The server's id (`server_id`): names the web app's database, so it is checked with isServerId. */
+  serverId: string;
   /** The IANA zone the feed's bare dates are in and "today" is computed in. */
   timezone: string;
   capabilities: Record<string, unknown>;
@@ -90,6 +93,12 @@ export function changesFetchPage(api: ApiFetch, session: Pick<Session, "signedOu
   };
 }
 
+/** /sync/info's server_id when it is a valid id (isServerId), else null. */
+export function serverIdOf(body: unknown): string | null {
+  const id = typeof body === "object" && body !== null ? (body as { server_id?: unknown }).server_id : undefined;
+  return isServerId(id) ? id : null;
+}
+
 const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 function isZone(timeZone: string): boolean {
@@ -122,7 +131,9 @@ export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Se
   async function readInfo(): Promise<ServerInfo> {
     const res = await api("sync/info");
     if (!res.ok) throw new Error(`/sync/info answered ${res.status}`);
-    const body = (await res.json()) as { timezone?: unknown; capabilities?: unknown };
+    const body = (await res.json()) as { server_id?: unknown; timezone?: unknown; capabilities?: unknown };
+    const serverId = serverIdOf(body);
+    if (serverId === null) throw new Error("/sync/info has no valid server_id");
     let timezone = typeof body.timezone === "string" && isZone(body.timezone) ? body.timezone : null;
     if (timezone === null) {
       // A server from before 0.19.1 doesn't send its zone; a zone Intl doesn't
@@ -132,7 +143,7 @@ export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Se
       warnedZone = true;
     }
     const capabilities = typeof body.capabilities === "object" && body.capabilities !== null ? body.capabilities : {};
-    return { timezone, capabilities: capabilities as Record<string, unknown> };
+    return { serverId, timezone, capabilities: capabilities as Record<string, unknown> };
   }
 
   // A pull that fails once the session has ended failed because of it: sign-out

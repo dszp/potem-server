@@ -208,6 +208,18 @@ describe("idb-storage", () => {
     expect(await idb.databases()).toEqual([]);
   });
 
+  it("closes itself when another connection deletes the database, so the delete isn't blocked", async () => {
+    const { idb, db } = await setUp();
+    const deleted = new Promise<string>((resolve) => {
+      const r = idb.deleteDatabase(`potem-${SERVER}`);
+      r.onsuccess = () => resolve("deleted");
+      r.onblocked = () => resolve("blocked");
+    });
+    expect(await deleted).toBe("deleted");
+    expect(await idb.databases()).toEqual([]);
+    await expect(db.storedKey()).rejects.toThrow();
+  });
+
   it("opens the database named potem-<server_id>", async () => {
     const { idb, db } = await setUp();
     expect((await idb.databases()).map((d) => d.name)).toEqual([`potem-${SERVER}`]);

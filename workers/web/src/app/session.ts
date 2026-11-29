@@ -52,6 +52,11 @@ export interface SessionClient {
    * only watchSession sends it, after user activity.
    */
   current(opts?: { activity?: boolean }): Promise<SessionInfo>;
+  /**
+   * The data_key from the last signed-in current(): the key the web app's
+   * storage is sealed under. null before one and once the session has ended.
+   */
+  dataKey(): string | null;
   /** The deadlines from the last signed-in current(), or null before one. */
   limits(): SessionLimits | null;
   /** Calls `cb` whenever limits() changes. Returns an unsubscribe. */
@@ -125,6 +130,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
   // own sign-out, whichever request noticed it first.
   let loggingOut = false;
   let limits: SessionLimits | null = null;
+  let dataKey: string | null = null;
   let lastActivity = Date.now();
   let lastBroadcast = 0;
   let lastContact = 0;
@@ -135,6 +141,7 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     if (signOutReason !== null) return;
     if (loggingOut) reason = "signed_out";
     signOutReason = reason;
+    dataKey = null;
     store.clear();
     store.seal();
     if (broadcast) channel?.postMessage({ type: SIGNED_OUT, reason });
@@ -187,6 +194,9 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
       return { signed_in: false };
     }
     lastContact = Date.now();
+    // An answer that arrives after the session ended (another tab's sign-out
+    // meanwhile) doesn't bring the key back.
+    if (signOutReason === null) dataKey = info.data_key;
     setLimits(info, Date.now());
     return info;
   }
@@ -206,6 +216,8 @@ export function createSessionClient(fetchFn: typeof fetch, opts: SessionOptions)
     refreshOnce,
 
     limits: () => limits,
+
+    dataKey: () => dataKey,
 
     onLimits(cb) {
       limitListeners.add(cb);

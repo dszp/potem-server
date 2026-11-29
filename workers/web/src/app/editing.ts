@@ -323,7 +323,9 @@ export function createEditing(deps: EditingDeps): Editing {
     discarded = lapsedEdits + droppedUploads;
     // Safe against a put still in flight landing after it: reset deletes only
     // rows, never mutations (storage.ts Commit), so the stored edits survive.
-    deps.syncStorage.commit({ reset: true, rows: [] }).catch((e: unknown) => console.warn("sync storage reset failed", e));
+    // complete: false, because a kept cursor over no rows would make the next
+    // start pull incrementally into an empty mirror; it does a full sync instead.
+    deps.syncStorage.commit({ reset: true, rows: [], complete: false }).catch((e: unknown) => console.warn("sync storage reset failed", e));
   });
   // After sign-out an edit has nowhere to go (the store is sealed and the
   // outbox stopped); queuing it would only miscount what was lost.

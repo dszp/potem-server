@@ -4,7 +4,7 @@
 // path or a platform API.
 
 import type { SocketLike } from "../sync/push.ts";
-import type { SyncStorage } from "../sync/storage.ts";
+import type { StoredAccount, SyncStorage } from "../sync/storage.ts";
 import type { UploadRequest } from "./uploads.ts";
 
 /**
@@ -100,5 +100,19 @@ export interface Host {
   hiddenSocketCloseMs: number | null;
   /** null when the platform has none. */
   prefs: Prefs | null;
+  /**
+   * Opens this account's storage; call it once per page, before anything
+   * writes. Rejects when there is nothing to open (no stored key and no
+   * network, signed out, or an invalid server id); the app then runs on
+   * memory storage and shows its sign-in or load-failure screen.
+   */
+  openStorage(): Promise<OpenedStorage>;
+}
+
+export interface OpenedStorage {
   storage: SyncStorage;
+  /** What was saved: rows to hydrate, the cursor, unsent and applied mutations. Empty for a new database. */
+  saved: StoredAccount;
+  /** true when this start has no network answer yet (opened from a stored key). */
+  offline: boolean;
 }

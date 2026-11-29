@@ -1,3 +1,4 @@
+import { IDBFactory } from "fake-indexeddb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
 import { UPLOAD_TIMEOUT_MS, REQUEST_TIMEOUT_MS } from "./api.ts";
@@ -35,7 +36,13 @@ function eventTarget(listeners: Fake["listeners"]) {
   };
 }
 
-function setup(opts: { localStorage?: () => Storage; answer?: (url: string, init?: RequestInit) => Response } = {}) {
+function setup(
+  opts: {
+    localStorage?: () => Storage;
+    answer?: (url: string, init?: RequestInit) => Response;
+    indexedDB?: () => IDBFactory;
+  } = {},
+) {
   const fake: Fake = {
     fetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -71,6 +78,11 @@ function setup(opts: { localStorage?: () => Storage; answer?: (url: string, init
       if (opts.localStorage) return opts.localStorage();
       throw new Error("not set");
     },
+    get indexedDB(): IDBFactory {
+      if (opts.indexedDB) return opts.indexedDB();
+      throw new Error("not set");
+    },
+    crypto,
   } as unknown as Window & typeof globalThis;
   const host = createWebHost({ win, store: new MirrorStore() });
   return { host, fake };
@@ -285,7 +297,110 @@ describe("createWebHost", () => {
     expect(setup({ localStorage: () => ls }).host.prefs).toBe(ls);
   });
 
-  it("storage is an in-memory sync storage", () => {
-    expect(setup().host.storage).toBeDefined();
+});
+
+describe("createWebHost: openStorage", () => {
+  const DATA_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+  function memoryStorage(): Storage {
+    const map = new Map<string, string>();
+    return {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => void map.set(k, v),
+      removeItem: (k: string) => void map.delete(k),
+    } as unknown as Storage;
+  }
+
+  function storageSetup(over: { session?: () => Response; logout?: () => Response } = {}) {
+    const idb = new IDBFactory();
+    const ls = memoryStorage();
+    let session =
+      over.session ??
+      (() => {
+        const now = Math.floor(Date.now() / 1000);
+        return json({ signed_in: true, expires_at: now + 3600, idle_minutes: 60, refresh_at: now + 1800, now, data_key: DATA_KEY });
+      });
+    const { host, fake } = setup({
+      localStorage: () => ls,
+      indexedDB: () => idb,
+      answer: (url) => {
+        if (url === "/bff/session") return session();
+        if (url === "/bff/api/sync/info") return json({ server_id: "srv-w", timezone: "UTC", capabilities: {} });
+        if (url === "/auth/logout") return (over.logout ?? (() => json({})))();
+        return json({});
+      },
+    });
+    return { host, fake, idb, ls, setSession: (fn: () => Response) => (session = fn) };
+  }
+
+  const names = async (idb: IDBFactory) => (await idb.databases()).map((d) => d.name);
+  /** Waits for `check` to hold, up to a second. */
+  async function eventually(check: () => Promise<boolean>) {
+    for (let i = 0; i < 100; i++) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error("timed out");
+  }
+
+  it("opens potem-<server_id> with the session's data_key and remembers the server", async () => {
+    const { host, fake, idb, ls } = storageSetup();
+    const opened = await host.openStorage();
+    expect(opened.offline).toBe(false);
+    expect(opened.saved.rows).toEqual([]);
+    expect(await names(idb)).toEqual(["potem-srv-w"]);
+    expect(ls.getItem("potem.server_id")).toBe("srv-w");
+    const urls = fake.fetch.mock.calls.map((c) => String(c[0]));
+    expect(urls.filter((u) => u === "/bff/session")).toHaveLength(1);
+    expect(urls).toContain("/bff/api/sync/info");
+  });
+
+  it("the next page opens the same database offline, before the network", async () => {
+    const first = storageSetup();
+    await (await first.host.openStorage()).storage.commit({ cursor: "c1", complete: true });
+    const { host, fake } = setup({
+      localStorage: () => first.ls,
+      indexedDB: () => first.idb,
+      answer: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    const opened = await host.openStorage();
+    expect(opened.offline).toBe(true);
+    expect(opened.saved.cursor).toBe("c1");
+    expect(fake.fetch.mock.calls.map((c) => String(c[0]))).not.toContain("/bff/api/sync/info");
+  });
+
+  it("an explicit sign-out deletes the database and forgets the server id", async () => {
+    const { host, idb, ls } = storageSetup();
+    await host.openStorage();
+    await host.session.signOut();
+    await eventually(async () => (await names(idb)).length === 0);
+    expect(ls.getItem("potem.server_id")).toBeNull();
+  });
+
+  it("an expired session keeps the database and the server id", async () => {
+    const { host, idb, ls, setSession } = storageSetup();
+    await host.openStorage();
+    setSession(() => json({ signed_in: false }));
+    expect(await host.session.ensureFresh()).toBe(false);
+    expect(host.session.signOutReason).toBe("expired");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await names(idb)).toEqual(["potem-srv-w"]);
+    expect(ls.getItem("potem.server_id")).toBe("srv-w");
+  });
+
+  it("rejects when /bff/session can't be reached and nothing is stored", async () => {
+    const { host } = storageSetup({
+      session: () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await expect(host.openStorage()).rejects.toThrow();
+  });
+
+  it("rejects when IndexedDB is unavailable", async () => {
+    const { host } = setup({ localStorage: () => memoryStorage(), indexedDB: () => undefined as unknown as IDBFactory });
+    await expect(host.openStorage()).rejects.toThrow();
   });
 });

@@ -21,6 +21,7 @@ const WEB_HOST_FILES = new Set([
   "./main.tsx",
   "./crypt.ts",
   "./idb-storage.ts",
+  "./open-storage.ts",
 ]);
 const WEB_HOST_MODULES = new Set([...WEB_HOST_FILES].map((f) => withoutExtension(`${APP_DIR}/${f.slice(2)}`)));
 

@@ -1,12 +1,13 @@
-// The web host: the BFF's /bff/api proxy, the cookie session, localStorage and
-// the page's WebSocket. With api.ts, session.ts, download.ts and main.tsx it
-// is the only code that knows the BFF (host-boundary.test.ts).
+// The web host: the BFF's /bff/api proxy, the cookie session, localStorage,
+// IndexedDB, WebCrypto and the page's WebSocket. With the other web host files
+// (host-boundary.test.ts) it is the only code that knows the BFF and those APIs.
 
-import { memoryStorage } from "../sync/storage.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
 import { openAttachment, saveWithAnchor } from "./download.ts";
-import type { Host, Prefs } from "./host.ts";
+import type { Host, OpenedStorage, Prefs } from "./host.ts";
+import { serverIdOf } from "./loader.ts";
+import { openWebStorage } from "./open-storage.ts";
 import { createSessionClient, watchSession } from "./session.ts";
 
 export interface WebHostEnv {
@@ -43,6 +44,39 @@ export function createWebHost(env: WebHostEnv): Host {
   }
   const save = saveWithAnchor(win.document);
 
+  // One database per page: a second call gets the first one's answer.
+  let opening: Promise<OpenedStorage> | null = null;
+  async function openStorage(): Promise<OpenedStorage> {
+    // Either may be missing (a private window, an insecure origin) or throw on access.
+    const idb = win.indexedDB;
+    const subtle = win.crypto?.subtle;
+    if (!idb || !subtle) throw new Error("storage: IndexedDB or WebCrypto is unavailable");
+    const opened = await openWebStorage({
+      idb,
+      subtle,
+      random: (n) => win.crypto.getRandomValues(new Uint8Array(n)),
+      prefs,
+      // Any network failure (offline, or an Access redirect fetch can't follow) rejects here: "no network".
+      session: { dataKey: async () => ((await client.current()).signed_in ? client.dataKey() : null) },
+      async serverId() {
+        const res = await bff("sync/info");
+        if (!res.ok) throw new Error(`/sync/info answered ${res.status}`);
+        return serverIdOf(await res.json());
+      },
+    });
+    // An explicit sign-out destroys the key and the database. Run after every
+    // sign-out listener, editing's included (registered after this one): its
+    // erase is queued first, and destroy's erase, close and delete follow it.
+    // An expiry keeps both, for the next sign-in to re-key.
+    client.onSignedOut((reason) => {
+      if (reason !== "signed_out") return;
+      queueMicrotask(() => {
+        opened.account.destroy().catch((e: unknown) => console.warn("could not delete the local database", e));
+      });
+    });
+    return opened;
+  }
+
   return {
     transport: {
       api: bff,
@@ -78,7 +112,6 @@ export function createWebHost(env: WebHostEnv): Host {
     openSocket: () => new win.WebSocket(new URL("/bff/socket", win.location.href).href.replace(/^http/, "ws")),
     hiddenSocketCloseMs: HIDDEN_SOCKET_CLOSE_MS,
     prefs,
-    // One mirror lives in memory only: a reload pulls again.
-    storage: memoryStorage(),
+    openStorage: () => (opening ??= openStorage()),
   };
 }
