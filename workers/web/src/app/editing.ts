@@ -102,8 +102,10 @@ export interface Editing {
   outbox: Outbox;
   edits: Edits;
   uploads: Uploader;
-  /** Edits and uploads the server hasn't answered: what closing the tab would lose. */
+  /** Edits and uploads the server hasn't answered. */
   unsent(): number;
+  /** Unsent edits storage doesn't hold yet (a write running or failed): what closing the tab would lose. */
+  unsaved(): number;
   notices: Notices;
   /** Gives the store today's date again; the app calls it when its today changes (midnight, a wake). */
   refreshContext(): void;
@@ -193,6 +195,27 @@ export function watchOnline(outbox: Pick<Outbox, "flush">, target: EventTarget):
   const onOnline = () => void outbox.flush();
   target.addEventListener("online", onOnline);
   return () => target.removeEventListener("online", onOnline);
+}
+
+/** What leaving the page would lose, for the beforeunload warning. */
+export interface LeaveState {
+  /** An edit box holds a change it hasn't saved (unloading doesn't unmount it, so it can't save). */
+  editorDirty: boolean;
+  /** Uploads the server hasn't answered: they live in memory only. */
+  unsentUploads: number;
+  unsentEdits: number;
+  /** Unsent edits storage doesn't hold: the write is still running, or it failed. */
+  unsavedEdits: number;
+  /** false when the page runs on memory storage, which a reload loses. */
+  storageKeepsEdits: boolean;
+  /** The page is reloading itself (a server switch): nothing to ask. */
+  leavingOnPurpose: boolean;
+}
+
+/** Whether closing or reloading the tab should ask first. */
+export function warnOnLeave(s: LeaveState): boolean {
+  if (s.leavingOnPurpose) return false;
+  return s.editorDirty || s.unsentUploads > 0 || (s.storageKeepsEdits ? s.unsavedEdits : s.unsentEdits) > 0;
 }
 
 /** How long an explicit sign-out waits for unsent edits to go before it signs out anyway. */
@@ -359,6 +382,7 @@ export function createEditing(deps: EditingDeps): Editing {
     outbox,
     uploads,
     unsent: () => outbox.unsent().length + uploads.unsent(),
+    unsaved: () => outbox.unsaved(),
     edits: createEdits(guarded, store, loader, {
       newSid: random,
       onNoteRefused: (sid, text) => notices.add({ op: "task.update", sid, error: "note_changed", ...recover(text) }),

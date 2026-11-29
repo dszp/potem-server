@@ -3,7 +3,7 @@ import type { FeedChange, FeedList, FeedTask } from "../sync/feed.ts";
 import type { Mutation, SendResult } from "../sync/mutation.ts";
 import { type StoredMutation, type SyncStorage, memoryStorage as memorySyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, watchOnline } from "./editing.ts";
+import { CLIENT_ID_KEY, MutationsHttpError, createEditing, flushWithin, sendMutations, warnOnLeave, watchOnline } from "./editing.ts";
 import { type ApiFetch, type SignOutReason, SignedOutError } from "./host.ts";
 
 function taskData(over: Partial<FeedTask> = {}): FeedTask {
@@ -884,5 +884,42 @@ describe("createEditing: page notices", () => {
     const { editing } = setup();
     editing.notices.add({ op: "task.create", sid: "", error: "no_default_list" });
     expect(editing.notices.list()).toEqual([{ id: expect.any(Number), op: "task.create", sid: "", error: "no_default_list" }]);
+  });
+});
+
+describe("warnOnLeave", () => {
+  const calm = { editorDirty: false, unsentUploads: 0, unsentEdits: 0, unsavedEdits: 0, storageKeepsEdits: true, leavingOnPurpose: false };
+
+  it("stays quiet when nothing would be lost", () => {
+    expect(warnOnLeave(calm)).toBe(false);
+    // Stored edits send on the next start.
+    expect(warnOnLeave({ ...calm, unsentEdits: 3 })).toBe(false);
+  });
+
+  it("warns for an edit box with a change, an unsent upload, or an edit storage doesn't hold", () => {
+    expect(warnOnLeave({ ...calm, editorDirty: true })).toBe(true);
+    expect(warnOnLeave({ ...calm, unsentUploads: 1 })).toBe(true);
+    expect(warnOnLeave({ ...calm, unsentEdits: 2, unsavedEdits: 1 })).toBe(true);
+  });
+
+  it("counts every unsent edit when the page has no storage", () => {
+    expect(warnOnLeave({ ...calm, unsentEdits: 1, storageKeepsEdits: false })).toBe(true);
+  });
+
+  it("stays quiet when the page reloads itself", () => {
+    expect(warnOnLeave({ ...calm, editorDirty: true, unsentUploads: 1, leavingOnPurpose: true })).toBe(false);
+  });
+});
+
+describe("createEditing: unsaved", () => {
+  it("counts edits whose storage write failed", async () => {
+    const syncStorage = memorySyncStorage();
+    const failing: SyncStorage = { ...syncStorage, commit: () => Promise.reject(new Error("quota")) };
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { editing } = setup({ syncStorage: failing, answer: () => new Promise<Response>(() => {}) });
+    editing.edits.rename("t1", "New");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(editing.unsaved()).toBe(1);
+    vi.restoreAllMocks();
   });
 });

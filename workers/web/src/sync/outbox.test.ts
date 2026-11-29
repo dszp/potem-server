@@ -999,3 +999,40 @@ describe("ready", () => {
     expect(h.sent).toEqual([]);
   });
 });
+
+describe("unsaved", () => {
+  it("counts unsent edits until their storage write lands, and keeps those whose write failed", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let fail = false;
+    const storage: Pick<SyncStorage, "commit"> = {
+      async commit() {
+        await held;
+        if (fail) throw new Error("quota");
+      },
+    };
+    const h = harness((b) => new Error(`offline ${b.length}`), { storage, onStorageError: () => {} });
+    h.outbox.enqueue(edit("t1"));
+    expect(h.outbox.unsaved()).toBe(1);
+    release();
+    await settle();
+    expect(h.outbox.unsaved()).toBe(0);
+    fail = true;
+    h.outbox.enqueue(edit("t2"));
+    await settle();
+    expect(h.outbox.unsaved()).toBe(1);
+  });
+
+  it("an edit that leaves the queue is no longer unsaved, and restored edits never are", async () => {
+    const storage: Pick<SyncStorage, "commit"> = { commit: () => Promise.reject(new Error("quota")) };
+    const restored = { id: "old-1", at: "2026-11-26T09:00:00.000Z", op: "task.update" as const, sid: "t9", fields: { title: "x" } };
+    const h = harness(undefined, { storage, onStorageError: () => {}, initial: [{ mutation: restored, state: "unsent" }] });
+    expect(h.outbox.unsaved()).toBe(0);
+    h.outbox.enqueue(edit("t1"));
+    await settle();
+    expect(h.outbox.unsaved()).toBe(1);
+    await h.outbox.flush();
+    expect(h.outbox.unsent()).toEqual([]);
+    expect(h.outbox.unsaved()).toBe(0);
+  });
+});

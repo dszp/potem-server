@@ -50,6 +50,8 @@ export interface Outbox {
   pending(): readonly Mutation[];
   /** Edits the server hasn't answered yet: what closing the tab or signing out would lose. */
   unsent(): readonly Mutation[];
+  /** How many unsent edits storage doesn't hold yet: the write is still running, or it failed. */
+  unsaved(): number;
   subscribe(fn: () => void): () => void;
   flush(): Promise<void>;
   /** Drops everything; returns how many edits were unsent. */
@@ -181,6 +183,8 @@ export function createOutbox(deps: OutboxDeps): Outbox {
   const rejectWatchers = new Set<(m: Mutation, r: Rejection) => void>();
   const supersededWatchers = new Set<(m: Mutation, fields: string[]) => void>();
 
+  // Enqueued edits whose unsent put hasn't landed: still running, or failed.
+  const unstored = new Set<string>();
   // A listener that throws must not break the send loop or the other listeners.
   const each = <A extends unknown[]>(fns: Set<(...a: A) => void>, ...args: A) => {
     for (const fn of [...fns]) {
@@ -192,13 +196,19 @@ export function createOutbox(deps: OutboxDeps): Outbox {
     }
   };
   const changed = () => {
+    if (unstored.size > 0) {
+      // An edit that left the queue is the server's or gone: nothing left to lose.
+      const queued = new Set(queue.map((m) => m.id));
+      for (const id of unstored) if (!queued.has(id)) unstored.delete(id);
+    }
     shown = landed.length === 0 ? queue : [...landed, ...queue];
     each(watchers);
   };
 
-  const write = (c: Commit) => {
+  const write = (c: Commit, stored?: () => void) => {
     writes = writes
       .then(() => deps.storage.commit(c))
+      .then(stored)
       .catch((err: unknown) => {
         try {
           deps.onStorageError?.(err);
@@ -457,13 +467,15 @@ export function createOutbox(deps: OutboxDeps): Outbox {
     enqueue(input) {
       const m: Mutation = { ...input, id: deps.random(), at: deps.now().toISOString() };
       queue = [...queue, m];
-      put([m], "unsent");
+      unstored.add(m.id);
+      write({ putMutations: [{ mutation: m, state: "unsent" }] }, () => unstored.delete(m.id));
       changed();
       if (!stopped && !run && (!timer || timerIsBackoff)) later(BATCH_WINDOW_MS, false);
       return m;
     },
     pending: () => shown,
     unsent: () => queue,
+    unsaved: () => (unstored.size === 0 ? 0 : queue.filter((m) => unstored.has(m.id)).length),
     subscribe(fn) {
       watchers.add(fn);
       return () => watchers.delete(fn);
