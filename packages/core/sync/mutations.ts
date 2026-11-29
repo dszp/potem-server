@@ -5,6 +5,8 @@
 // (packages/core/ops/), the same code the MCP tools use.
 
 import { SMART_LISTS } from "../index/change-feed";
+import { log } from "../log";
+import type { ClientStamp } from "../types";
 
 export const MAX_BATCH = 25;
 // Mutations still waiting when this runs out come back `skipped`, so a batch
@@ -273,9 +275,10 @@ export async function applyBatch(
   exec: Executor,
   body: { mutations: unknown[] },
   principal: string,
-  opts: { now?: () => number; budgetMs?: number } = {},
+  opts: { now?: () => number; budgetMs?: number; client?: ClientStamp } = {},
 ): Promise<{ cursor: string; results: MutationResult[] }> {
   const now = opts.now ?? Date.now;
+  const logMutation = (raw: unknown, r: MutationResult) => logMutationLine(raw, r, opts.client);
   const deadline = now() + (opts.budgetMs ?? BATCH_TIME_BUDGET_MS);
   const results: MutationResult[] = [];
   // An entity whose earlier mutation in this batch didn't apply: later ones
@@ -290,7 +293,9 @@ export async function applyBatch(
   for (const raw of body.mutations) {
     const v = validate(raw);
     if ("error" in v) {
-      results.push({ id: v.id, status: "rejected", error: v.error });
+      const r: MutationResult = { id: v.id, status: "rejected", error: v.error };
+      results.push(r);
+      logMutation(raw, r);
       continue;
     }
     const m = v;
@@ -300,7 +305,9 @@ export async function applyBatch(
     if (blocked.has(key(self)) || waits || now() > deadline) {
       blocked.add(key(self));
       if (isCreate(m.op)) uncreated.add(key(self));
-      results.push({ id: m.id, status: "skipped" });
+      const r: MutationResult = { id: m.id, status: "skipped" };
+      results.push(r);
+      logMutation(m, r);
       continue;
     }
     const r = await applyOne(store, exec, m, principal, now());
@@ -309,8 +316,41 @@ export async function applyBatch(
       if (isCreate(m.op)) uncreated.add(key(self));
     }
     results.push(r);
+    logMutation(m, r);
   }
   return { cursor: await store.syncCursor(), results };
+}
+
+// One line per mutation: its op, ids and outcome, never its fields (the
+// owner's titles and notes) or who signed in; the app install and sign-in come
+// from the token's client stamp. client_id is the trustworthy label (the
+// library generates it); client_name is whatever the client registered, kept
+// to 60 printable ASCII characters, and can claim another app's name. Values from a mutation
+// that failed validation are logged only when they have the shape of an op or
+// an id, so a client can't write arbitrary text into the log.
+const LOGGABLE_OP = /^[a-z_]{1,20}(\.[a-z_]{1,20}){0,2}$/;
+function logMutationLine(raw: unknown, r: MutationResult, client: ClientStamp | undefined): void {
+  const m = (raw && typeof raw === "object" ? raw : {}) as { op?: unknown; sid?: unknown };
+  const op = typeof m.op === "string" && LOGGABLE_OP.test(m.op) ? m.op : "invalid";
+  const sid = typeof m.sid === "string" && SID_RE.test(m.sid) ? m.sid : undefined;
+  log.info("mutation", {
+    op,
+    mutation_id: typeof r.id === "string" && ID_RE.test(r.id) ? r.id : "invalid",
+    ...(sid ? { sid } : {}),
+    status: r.status,
+    ...("error" in r ? { error: errorCode(r.error) } : {}),
+    // Which app install and sign-in sent it (types.ts Props.client); absent
+    // for a token issued before the stamp, until its next refresh.
+    ...(client ? { client_id: client.id, ...(client.name ? { client_name: client.name } : {}), session: client.session } : {}),
+  });
+}
+
+// The code alone: an error can carry client text after a colon
+// ("unknown_fields:<the names the client sent>").
+const ERROR_CODE = /^[a-z_]{1,60}$/;
+function errorCode(error: string): string {
+  const code = error.split(":")[0];
+  return ERROR_CODE.test(code) ? code : "invalid";
 }
 
 async function applyOne(

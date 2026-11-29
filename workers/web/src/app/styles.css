@@ -494,6 +494,8 @@ button { font: inherit; color: inherit; }
 .older-row { padding-bottom: 6px; }
 .text-button { border: 0; background: none; padding: 0; color: var(--accent-default); cursor: pointer; font: inherit; }
 .text-button:hover { text-decoration: underline; }
+/* A text button that reads as a link, underlined like one: the signed-out page's Sign in. */
+.text-button.link { text-decoration: underline; }
 
 /* ------------------------------------------------------------ detail */
 
@@ -792,6 +794,7 @@ dialog.name-prompt .confirm-buttons { margin-top: 16px; }
   color: var(--bg);
   font-size: 14px;
 }
+.notice-ref { display: block; margin-top: 2px; font-family: ui-monospace, monospace; font-size: 12px; opacity: 0.75; user-select: all; }
 .notice-action {
   flex: none;
   padding: 3px 8px;

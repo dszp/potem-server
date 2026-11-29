@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SocketLike } from "../sync/push.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { watchLive } from "./live.ts";
-import { SignedOutError } from "./api.ts";
-import { type SessionClient, createSessionClient } from "./session.ts";
+import { type LiveDeps, watchLive } from "./live.ts";
+import { createSessionClient } from "./session.ts";
+import { SignedOutError } from "./host.ts";
 
 /**
  * A socket the test drives: it records listeners and the code it was closed
@@ -63,9 +63,11 @@ function deferred() {
 
 type SessionAnswer = "signed_in" | "due" | "signed_out";
 
-type LiveSession = Pick<SessionClient, "ensureFresh" | "onSignedOut" | "signedOut">;
+type LiveSession = LiveDeps["session"];
 
-function setup(opts: { session?: SessionAnswer; stub?: LiveSession; state?: "visible" | "hidden" } = {}) {
+function setup(
+  opts: { session?: SessionAnswer; stub?: LiveSession; state?: "visible" | "hidden"; hiddenCloseMs?: number | null } = {},
+) {
   const sockets: FakeSocket[] = [];
   const pulls: ReturnType<typeof deferred>[] = [];
   const loader = {
@@ -114,6 +116,7 @@ function setup(opts: { session?: SessionAnswer; stub?: LiveSession; state?: "vis
     },
     random: () => 0,
     log,
+    hiddenCloseMs: opts.hiddenCloseMs === undefined ? 5 * 60_000 : opts.hiddenCloseMs,
   });
   const last = () => sockets[sockets.length - 1]!;
   return {
@@ -226,6 +229,16 @@ describe("watchLive", () => {
     t.setVisibility("visible");
     t.setVisibility("hidden");
     await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(t.last().closedWith).toBeNull();
+    expect(t.sockets).toHaveLength(1);
+    t.stop();
+  });
+
+  it("with hiddenCloseMs null, a hidden page keeps its socket", async () => {
+    const t = setup({ hiddenCloseMs: null });
+    t.last().hello();
+    t.setVisibility("hidden");
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
     expect(t.last().closedWith).toBeNull();
     expect(t.sockets).toHaveLength(1);
     t.stop();

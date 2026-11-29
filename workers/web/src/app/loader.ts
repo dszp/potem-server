@@ -3,11 +3,11 @@
 // through the engine's pullAll. The cursor is kept for incremental pulls.
 
 import { type FetchPage, pullAll } from "../sync/pull.ts";
+import type { SyncStorage } from "../sync/storage.ts";
 import type { FeedPage } from "../sync/feed.ts";
 import type { MirrorStore } from "../sync/store.ts";
-import { type BffFetch, SignedOutError } from "./api.ts";
-import type { SessionClient } from "./session.ts";
 import { throttle } from "./throttle.ts";
+import { type ApiFetch, type Session, SignedOutError } from "./host.ts";
 
 /** Active scope: open tasks and recent completions. 1000 is the feed's largest page. */
 const CHANGES = "sync/changes?scope=active&limit=1000";
@@ -71,12 +71,12 @@ export function todayIn(timeZone: string, now: Date): string {
 }
 
 /** The FetchPage pullAll uses: the active-scope feed, mapping a cursor 410 to its 410 result. */
-export function changesFetchPage(bffFetch: BffFetch, session: Pick<SessionClient, "signedOut">): FetchPage {
+export function changesFetchPage(api: ApiFetch, session: Pick<Session, "signedOut">): FetchPage {
   return async (cursor) => {
-    const res = await bffFetch(cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
+    const res = await api(cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
     if (res.ok) {
       const page = (await res.json()) as FeedPage;
-      // bffFetch checked when the headers arrived; the session can end while
+      // The transport checked when the headers arrived; the session can end while
       // the body is read. The sealed store would drop the page anyway; this
       // stops the pull too.
       if (session.signedOut) throw new SignedOutError();
@@ -102,8 +102,8 @@ function isZone(timeZone: string): boolean {
   }
 }
 
-export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pick<SessionClient, "signedOut">): Loader {
-  const fetchPage = changesFetchPage(bffFetch, session);
+export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Session, "signedOut">, storage: SyncStorage): Loader {
+  const fetchPage = changesFetchPage(api, session);
   let info: ServerInfo | null = null;
   let cursor: string | null = null;
   let reloading: Promise<void> | null = null;
@@ -120,7 +120,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
   };
 
   async function readInfo(): Promise<ServerInfo> {
-    const res = await bffFetch("sync/info");
+    const res = await api("sync/info");
     if (!res.ok) throw new Error(`/sync/info answered ${res.status}`);
     const body = (await res.json()) as { timezone?: unknown; capabilities?: unknown };
     let timezone = typeof body.timezone === "string" && isZone(body.timezone) ? body.timezone : null;
@@ -135,9 +135,17 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
     return { timezone, capabilities: capabilities as Record<string, unknown> };
   }
 
+  // A pull that fails once the session has ended failed because of it: sign-out
+  // erases the storage, and every later commit rejects. Its callers ignore a
+  // SignedOutError, so the pull ends quietly instead of logging that error.
+  const pull = (from: string | null) =>
+    pullAll(fetchPage, store, storage, from).catch((e: unknown) => {
+      throw session.signedOut ? new SignedOutError() : e;
+    });
+
   function reload(): Promise<void> {
     if (cursor === null) return Promise.resolve();
-    reloading ??= pullAll(fetchPage, store, cursor)
+    reloading ??= pull(cursor)
       .then((r) => {
         cursor = r.cursor;
         pulled();
@@ -151,7 +159,7 @@ export function createLoader(bffFetch: BffFetch, store: MirrorStore, session: Pi
   return {
     async load() {
       info = await readInfo();
-      cursor = (await pullAll(fetchPage, store, null)).cursor;
+      cursor = (await pull(null)).cursor;
       pulled();
     },
 

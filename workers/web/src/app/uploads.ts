@@ -1,9 +1,9 @@
 // Uploads files to tasks (SYNC-API §5.6), one at a time per tab.
 //
 // The uploader knows nothing about the transport: `send` is injected, and the
-// page's one (api.ts sendUpload) posts through the BFF. A desktop host can
-// pass its own without changing anything here, which is why this file holds
-// no URL, header or fetch.
+// page passes the host's transport.uploadAttachment, which on the web posts
+// through the BFF. A desktop host can pass its own without changing anything
+// here, which is why this file holds no URL, header or fetch.
 //
 // - One upload is in flight at a time; the rest wait in the order added.
 // - An upload waits until the server has its task (`ready`): a task whose

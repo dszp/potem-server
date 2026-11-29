@@ -1,4 +1,5 @@
 import type { Mutation, MutationResult, SendResult } from "./mutation";
+import type { Commit, StoredMutation, SyncStorage } from "./storage";
 
 export type Cancel = () => void;
 
@@ -17,6 +18,12 @@ export interface OutboxDeps {
   // True for an error that says the request itself will never be accepted
   // (the app maps HTTP 400, 413 and 415 here), so resending it as is can't help.
   isPermanent(err: unknown): boolean;
+  /** Where each mutation's state is written; sending waits for the write. */
+  storage: Pick<SyncStorage, "commit">;
+  /** Mutations restored from storage, in order: unsent ones are queued, applied ones wait for a pull. */
+  initial?: readonly StoredMutation[];
+  /** A failed write; the outbox goes on as if it had succeeded. */
+  onStorageError?(err: unknown): void;
 }
 
 export interface Rejection {
@@ -121,11 +128,28 @@ function utf8Bytes(s: string): number {
 // - flush() sends now, skipping any window or backoff timer. Called during a
 //   run, it starts no second request and resolves when that run ends: the
 //   queue is empty, the run backed off, or the session signed out.
+// - Every change of a mutation's state is written to storage, in order, on
+//   one chain: enqueue puts it as unsent, an applied answer puts it as
+//   applied, and it is dropped when it leaves pending() (the pull landed, it
+//   was rejected, or discard). Each batch is taken only after the writes
+//   before it finish, so a sent mutation is always stored first. A failed
+//   write goes to onStorageError and changes nothing else: the edit is still
+//   in memory and still goes. A signed-out stop writes nothing; the unsent
+//   edits stay stored until discard().
+//   An edit enqueued while a batch waits for the writes joins it, and the
+//   batch then also waits for that edit's write.
+// - `initial` restores a stored outbox without writing it again: the unsent
+//   mutations queue with their ids, the applied ones wait in pending() for a
+//   pull. A window is set for them, as for an edit.
+//   That window sends restored edits without any user action.
 export function createOutbox(deps: OutboxDeps): Outbox {
-  let queue: readonly Mutation[] = [];
+  const initial = deps.initial ?? [];
+  let queue: readonly Mutation[] = initial.filter((s) => s.state === "unsent").map((s) => s.mutation);
   // Applied, awaiting a pull that began after the answer.
-  let landed: readonly Mutation[] = [];
-  let shown: readonly Mutation[] = [];
+  let landed: readonly Mutation[] = initial.filter((s) => s.state === "applied").map((s) => s.mutation);
+  let shown: readonly Mutation[] = landed.length === 0 ? queue : [...landed, ...queue];
+  // Every storage write, in the order the changes happened.
+  let writes: Promise<void> = Promise.resolve();
   let timer: Cancel | null = null;
   let timerIsBackoff = false;
   let run: Promise<void> | null = null;
@@ -155,6 +179,24 @@ export function createOutbox(deps: OutboxDeps): Outbox {
   const changed = () => {
     shown = landed.length === 0 ? queue : [...landed, ...queue];
     each(watchers);
+  };
+
+  const write = (c: Commit) => {
+    writes = writes
+      .then(() => deps.storage.commit(c))
+      .catch((err: unknown) => {
+        try {
+          deps.onStorageError?.(err);
+        } catch {
+          /* the reporter's own error */
+        }
+      });
+  };
+  const put = (ms: readonly Mutation[], state: StoredMutation["state"]) => {
+    if (ms.length > 0) write({ putMutations: ms.map((mutation) => ({ mutation, state })) });
+  };
+  const forget = (ids: readonly string[]) => {
+    if (ids.length > 0) write({ dropMutations: ids });
   };
 
   const clearTimer = () => {
@@ -193,6 +235,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
     const queued = new Set(queue.map((m) => m.id));
     queue = queue.filter((m) => !ids.has(m.id));
     for (const id of ids) failedAnswers.delete(id);
+    forget([...ids].filter((id) => queued.has(id)));
     if (queue.length !== queued.size) changed();
     for (const [m, r] of rejected) if (queued.has(m.id)) each(rejectWatchers, m, r);
   };
@@ -224,9 +267,10 @@ export function createOutbox(deps: OutboxDeps): Outbox {
     }
     pullFailures = 0;
     if (waiting.size > 0) {
-      const before = landed.length;
+      const gone = landed.filter((m) => waiting.has(m.id));
       landed = landed.filter((m) => !waiting.has(m.id));
-      if (landed.length !== before) changed();
+      forget(gone.map((m) => m.id));
+      if (gone.length > 0) changed();
     }
     if (landed.length === 0) clearPullTimer();
   };
@@ -308,6 +352,14 @@ export function createOutbox(deps: OutboxDeps): Outbox {
 
   const loop = async () => {
     while (!stopped && queue.length > 0) {
+      // Send only what storage already holds. An edit enqueued during the wait
+      // chains another write, so wait again until the chain stops growing.
+      let w: Promise<void>;
+      do {
+        w = writes;
+        await w;
+      } while (w !== writes);
+      if (stopped || queue.length === 0) return;
       const batch = nextBatch();
       if (batch.length === 0) {
         dropOne(queue[0]!, "too_large");
@@ -345,6 +397,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
           for (const id of ids) failedAnswers.delete(id);
           queue = queue.filter((m) => !ids.has(m.id));
           landed = [...landed, ...out.applied];
+          put(out.applied, "applied");
           changed();
         }
         await pullLanded();
@@ -382,10 +435,13 @@ export function createOutbox(deps: OutboxDeps): Outbox {
     return run;
   };
 
+  if (initial.length > 0) later(BATCH_WINDOW_MS, false);
+
   return {
     enqueue(input) {
       const m: Mutation = { ...input, id: deps.random(), at: deps.now().toISOString() };
       queue = [...queue, m];
+      put([m], "unsent");
       changed();
       if (!stopped && !run && (!timer || timerIsBackoff)) later(BATCH_WINDOW_MS, false);
       return m;
@@ -406,6 +462,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
       pullFailures = 0;
       failedAnswers.clear();
       epoch += 1;
+      forget([...landed, ...queue].map((m) => m.id));
       queue = [];
       landed = [];
       if (had > 0) changed();
