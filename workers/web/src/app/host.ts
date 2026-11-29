@@ -126,8 +126,9 @@ export interface Session {
   onSignOutPending(cb: () => void): () => void;
   /**
    * Sends the pending sign-out to the server. true once nothing is pending
-   * (any answer counts, and true at once when nothing was); false when it got
-   * no answer. Never rejects. The host also sends it when the network returns.
+   * (the server confirmed the session ended, or nothing was pending); false
+   * otherwise, the sign-out still pending. Never rejects. The host also sends
+   * it when the network returns.
    */
   finishSignOut(): Promise<boolean>;
 }

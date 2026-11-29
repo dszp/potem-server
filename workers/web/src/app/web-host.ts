@@ -81,15 +81,31 @@ export function createWebHost(env: WebHostEnv): Host {
     }
     for (const fn of [...pendingListeners]) fn();
   };
-  /** POST /auth/logout: true for any answer (a 401 means the session had already ended), false for none. */
-  const postLogout = (): Promise<boolean> =>
-    fetchFn("/auth/logout", { method: "POST", headers: { "x-potem": "1" } }).then(
-      () => true,
-      (e: unknown) => {
-        console.warn("sign-out request got no answer", e);
-        return false;
-      },
-    );
+  /**
+   * POST /auth/logout: true only when the BFF confirms the session has ended.
+   * handleLogout (src/bff/auth.ts) answers 204 with the cookie cleared; a 401
+   * {"error":"signed_out"} also means no session is left. Anything else counts
+   * as no answer and keeps the sign-out pending: a failed request, a 5xx, a
+   * 403 (CSRF), and a redirect or page that isn't the BFF's (Cloudflare
+   * Access in front of it), which `redirect: "manual"` keeps from being
+   * followed to a 200.
+   */
+  const postLogout = async (): Promise<boolean> => {
+    let res: Response;
+    try {
+      res = await fetchFn("/auth/logout", { method: "POST", headers: { "x-potem": "1" }, redirect: "manual" });
+    } catch (e) {
+      console.warn("sign-out request got no answer", e);
+      return false;
+    }
+    if (res.type !== "opaqueredirect" && res.status === 204) return true;
+    if (res.status === 401) {
+      const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+      if (body?.error === "signed_out") return true;
+    }
+    console.warn(`sign-out request not confirmed: ${res.type === "opaqueredirect" ? "redirect" : res.status}`);
+    return false;
+  };
   let finishing: Promise<boolean> | null = null;
   const finishSignOut = (): Promise<boolean> => {
     if (!signOutPending()) return Promise.resolve(true);

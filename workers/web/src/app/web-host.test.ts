@@ -453,6 +453,31 @@ describe("createWebHost: openStorage", () => {
     expect(await host.session.finishSignOut()).toBe(true);
   });
 
+  for (const [label, answer] of [
+    ["a 503", () => new Response(null, { status: 503 })],
+    ["a 302", () => new Response(null, { status: 302, headers: { location: "https://access.example.com/" } })],
+    ["an opaque redirect", () => Object.defineProperties(new Response(null), { type: { value: "opaqueredirect" }, status: { value: 0 } })],
+    ["a 200 page that isn't the BFF's", () => new Response("<!doctype html>", { status: 200, headers: { "content-type": "text/html" } })],
+    ["a 401 without signed_out", () => json({ error: "unauthorized" }, 401)],
+    ["a 403", () => new Response(null, { status: 403 })],
+  ] as const) {
+    it(`${label} from the logout keeps the sign-out pending`, async () => {
+      const { host, ls } = pendingSetup(answer as () => Response);
+      expect(await host.session.finishSignOut()).toBe(false);
+      expect(ls.getItem("potem.pending_logout")).toBe("1");
+      expect(await beginStart(host)).toEqual({ signedOut: "pending" });
+    });
+  }
+
+  it("the BFF's 204 and a 401 signed_out clear the pending sign-out, and the POST doesn't follow redirects", async () => {
+    for (const answer of [() => new Response(null, { status: 204 }), () => json({ error: "signed_out" }, 401)]) {
+      const { host, ls, fake } = pendingSetup(answer);
+      expect(await host.session.finishSignOut()).toBe(true);
+      expect(ls.getItem("potem.pending_logout")).toBeNull();
+      expect((fake.fetch.mock.calls[0]![1] as RequestInit).redirect).toBe("manual");
+    }
+  });
+
   it("the online event retries a pending sign-out, and tells the page", async () => {
     let answer: () => Response = offline;
     const { host, ls, fake, calls } = pendingSetup(() => answer());
