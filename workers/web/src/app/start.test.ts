@@ -19,6 +19,7 @@ import {
   createStorageGate,
   leaveOldServer,
   readSavedStart,
+  afterHello,
   reconnect,
   retryUnfinishedStart,
   failureKind,
@@ -621,7 +622,7 @@ describe("reconnect", () => {
     await expect(loader.reload()).rejects.toThrow();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const run = vi.fn(() => void start.run());
-    reconnect({ startUnfinished: false, start: run, reload: () => loader.reload() }); // focus
+    reconnect({ startUnfinished: false, start: run, reload: () => loader.reload(), flush: async () => {} }); // focus
     await settle();
     expect(run).not.toHaveBeenCalled();
     expect(states).toHaveLength(shown); // no "loading", no error page
@@ -632,7 +633,7 @@ describe("reconnect", () => {
   it("a start that never finished runs again", () => {
     const start = vi.fn();
     const reload = vi.fn(async () => {});
-    reconnect({ startUnfinished: true, start, reload });
+    reconnect({ startUnfinished: true, start, reload, flush: async () => {} });
     expect(start).toHaveBeenCalledTimes(1);
     expect(reload).not.toHaveBeenCalled();
   });
@@ -640,9 +641,42 @@ describe("reconnect", () => {
   it("pulls when the start finished", () => {
     const start = vi.fn();
     const reload = vi.fn(async () => {});
-    reconnect({ startUnfinished: false, start, reload });
+    reconnect({ startUnfinished: false, start, reload, flush: async () => {} });
     expect(reload).toHaveBeenCalledTimes(1);
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it("sends waiting edits at once, whether or not the start finished", () => {
+    for (const startUnfinished of [true, false]) {
+      const flush = vi.fn(async () => {});
+      reconnect({ startUnfinished, start: () => {}, reload: async () => {}, flush });
+      expect(flush).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe("afterHello", () => {
+  it("runs an unfinished start again and sends waiting edits", () => {
+    const start = vi.fn();
+    const flush = vi.fn(async () => {});
+    afterHello({ startUnfinished: true, start, flush });
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(flush).toHaveBeenCalledTimes(1);
+  });
+
+  it("only sends waiting edits when the start finished: the hello pulls on its own", () => {
+    const start = vi.fn();
+    const flush = vi.fn(async () => {});
+    afterHello({ startUnfinished: false, start, flush });
+    expect(start).not.toHaveBeenCalled();
+    expect(flush).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs a failed send rather than rejecting", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    afterHello({ startUnfinished: false, start: () => {}, flush: async () => Promise.reject(new Error("x")) });
+    await settle();
+    expect(warn).toHaveBeenCalled();
   });
 });
 

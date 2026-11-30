@@ -255,9 +255,25 @@ export function createStart(deps: StartDeps, show: (s: StartState) => void): Sta
  * finished is live: it only pulls again, so a failure leaves what it shows,
  * and open editors, alone. Never rejects.
  */
-export function reconnect(deps: { startUnfinished: boolean; start(): void; reload(): Promise<void> }): void {
+export function reconnect(deps: { startUnfinished: boolean; start(): void; reload(): Promise<void>; flush(): Promise<void> }): void {
   if (deps.startUnfinished) deps.start();
   else deps.reload().catch((e: unknown) => console.warn("pull on reconnect failed", e));
+  sendWaiting(deps.flush);
+}
+
+/**
+ * The push socket's hello: the server answers. An unfinished start runs again
+ * (its key check opens the outbox after an offline open), and waiting edits
+ * go now rather than at the end of the outbox's backoff, which reaches 30 s
+ * while offline. The hello pulls on its own.
+ */
+export function afterHello(deps: { startUnfinished: boolean; start(): void; flush(): Promise<void> }): void {
+  if (deps.startUnfinished) deps.start();
+  sendWaiting(deps.flush);
+}
+
+function sendWaiting(flush: () => Promise<void>): void {
+  flush().catch((e: unknown) => console.warn("sending waiting edits failed", e));
 }
 
 /**

@@ -35,6 +35,12 @@ export interface PushDeps {
 export interface Push {
   start(): void;
   stop(): void;
+  /**
+   * The network may be back: a reconnect waiting out its backoff connects
+   * now, and the backoff starts again from 1 s. Does nothing while a socket
+   * is connecting or open, while a session check runs, or when stopped.
+   */
+  retryNow(): void;
 }
 
 const PING_MS = 30_000;
@@ -83,6 +89,9 @@ const CLOSE_TIMEOUT = 4000;
 // - Three closes in a row without a hello (timeouts included) ask for the
 //   same check once, until a hello ends the run: "ok" reconnects after the
 //   normal backoff, "signed_out" stops.
+// - retryNow() (the browser's online event) cuts a waiting backoff short and
+//   resets it, so the next few failures retry at 1, 2, 4 s: the online event
+//   can come before the network carries requests.
 // - stop() closes with 1000 and cancels every timer. Events from a socket or a
 //   session check that belong to an earlier run are ignored.
 export function createPush(deps: PushDeps): Push {
@@ -299,5 +308,11 @@ export function createPush(deps: PushDeps): Push {
       connect();
     },
     stop,
+    retryNow() {
+      if (!running || reconnect === null) return;
+      reconnect = clear(reconnect);
+      attempt = 0;
+      connect();
+    },
   };
 }
