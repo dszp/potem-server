@@ -96,6 +96,19 @@ export const NoteIcon = (p: P) => (
     <path d="M8 9.5h8M8 13h8M8 16.5h5" />
   </Svg>
 );
+export const CalendarPlusIcon = (p: P) => (
+  <Svg {...p}>
+    <rect x="3.5" y="5" width="17" height="15" rx="2" />
+    <path d="M3.5 9.5h17M8 3v4M16 3v4M12 12v6M9 15h6" />
+  </Svg>
+);
+/** A formatted page: bullets beside lines (the Mac app's doc.richtext). */
+export const FormattedIcon = (p: P) => (
+  <Svg {...p}>
+    <rect x="4" y="4.5" width="16" height="15" rx="2" />
+    <path d="M8 9.5h.01M11 9.5h5M8 13h.01M11 13h5M8 16.5h.01M11 16.5h3" />
+  </Svg>
+);
 export const LinkIcon = (p: P) => (
   <Svg {...p}>
     <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" />

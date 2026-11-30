@@ -22,7 +22,9 @@ import {
 import { getTheme, setTheme } from "./theme.ts";
 import { NO_UPDATES, createUpdates } from "./sw-register.ts";
 import { createWebHost } from "./web-host.ts";
+import { noteFormat } from "./note-format.ts";
 import { ErrorBoundary } from "./views/ErrorBoundary.tsx";
+import { NoteFormatContext } from "./views/MarkdownNote.tsx";
 import { OpenElsewhere } from "./views/OpenElsewhere.tsx";
 import { SignedOutPage } from "./views/SignIn.tsx";
 
@@ -182,10 +184,14 @@ async function start(): Promise<void> {
     });
   });
 
+  // Formatted or plain notes, remembered in this browser's prefs.
+  const formatting = noteFormat(host.prefs);
   root.render(
     <ErrorBoundary onSignOut={() => host.session.signOut()} onReload={() => window.location.reload()}>
       <AppContext.Provider value={deps}>
-        <App />
+        <NoteFormatContext.Provider value={formatting}>
+          <App />
+        </NoteFormatContext.Provider>
       </AppContext.Provider>
     </ErrorBoundary>,
   );
