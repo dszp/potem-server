@@ -22,6 +22,10 @@ export interface LiveDeps {
   /** In [0, 1), for the reconnect jitter. */
   random(): number;
   log(event: string): void;
+  /** Called at each hello: the server answered, so a start that failed can retry. */
+  onHello?: () => void;
+  /** Where the browser's "online" event fires: a socket waiting to reconnect connects now. */
+  online: EventTarget;
 }
 
 /**
@@ -91,7 +95,10 @@ export function watchLive(deps: LiveDeps): () => void {
     open: deps.openSocket,
     schedule: deps.schedule,
     random: deps.random,
-    onHello: pull,
+    onHello: () => {
+      pull();
+      deps.onHello?.();
+    },
     onChanged: pull,
     onSessionCheck: async () => {
       if (await session.ensureFresh()) return "ok";
@@ -101,6 +108,12 @@ export function watchLive(deps: LiveDeps): () => void {
     onState,
     log: deps.log,
   });
+
+  // The reconnect backoff reaches 30 s while offline; the online event cuts it
+  // short. The hello that follows pulls, and the page sends waiting edits.
+  const onOnline = () => {
+    if (!stopped && pushRunning) push.retryNow();
+  };
 
   const startPush = () => {
     pushRunning = true;
@@ -127,6 +140,7 @@ export function watchLive(deps: LiveDeps): () => void {
     stopped = true;
     stopSignedOut();
     doc.removeEventListener("visibilitychange", onVisibility);
+    deps.online.removeEventListener("online", onOnline);
     hiddenTimer?.();
     hiddenTimer = null;
     push.stop();
@@ -140,6 +154,7 @@ export function watchLive(deps: LiveDeps): () => void {
     return stop;
   }
   doc.addEventListener("visibilitychange", onVisibility);
+  deps.online.addEventListener("online", onOnline);
   startPush();
   onVisibility(); // a page that loads hidden starts its hiddenCloseMs now
   return stop;

@@ -9,7 +9,7 @@
 // session_refresh_needed, or signed_out at any point, ends the session. It
 // never loops beyond that.
 
-import { SignedOutError } from "./host.ts";
+import { SignedOutError, noAnswer } from "./host.ts";
 import type { SessionClient } from "./session.ts";
 
 /**
@@ -50,7 +50,13 @@ export function createBffFetch(fetchFn: typeof fetch, session: SessionClient): B
       // answered 401 before forwarding it, and its mutation ids make a resend
       // safe anyway (SYNC-API §5.4).
       const reqInit = requestInit(init);
-      const res = await (reqInit ? fetchFn(url, reqInit) : fetchFn(url));
+      let res: Response;
+      try {
+        res = await (reqInit ? fetchFn(url, reqInit) : fetchFn(url));
+      } catch (e) {
+        // The caller's own abort is theirs to see as it is.
+        throw init?.signal?.aborted ? e : noAnswer(e);
+      }
       // A response that lands after the page signed out (another request's
       // signed_out, or another tab's) must not repopulate the cleared mirror.
       if (session.signedOut) throw new SignedOutError();

@@ -66,7 +66,14 @@ type SessionAnswer = "signed_in" | "due" | "signed_out";
 type LiveSession = LiveDeps["session"];
 
 function setup(
-  opts: { session?: SessionAnswer; stub?: LiveSession; state?: "visible" | "hidden"; hiddenCloseMs?: number | null } = {},
+  opts: {
+    session?: SessionAnswer;
+    stub?: LiveSession;
+    state?: "visible" | "hidden";
+    hiddenCloseMs?: number | null;
+    onHello?: () => void;
+    online?: EventTarget;
+  } = {},
 ) {
   const sockets: FakeSocket[] = [];
   const pulls: ReturnType<typeof deferred>[] = [];
@@ -117,6 +124,8 @@ function setup(
     random: () => 0,
     log,
     hiddenCloseMs: opts.hiddenCloseMs === undefined ? 5 * 60_000 : opts.hiddenCloseMs,
+    onHello: opts.onHello,
+    online: opts.online ?? new EventTarget(),
   });
   const last = () => sockets[sockets.length - 1]!;
   return {
@@ -144,6 +153,34 @@ afterEach(() => {
 });
 
 describe("watchLive", () => {
+  it("tells the page at each hello, not at a changed notice, so a failed start can retry", () => {
+    const onHello = vi.fn();
+    const t = setup({ onHello });
+    t.last().changed();
+    expect(onHello).not.toHaveBeenCalled();
+    t.last().hello();
+    expect(onHello).toHaveBeenCalledTimes(1);
+    t.stop();
+  });
+
+  it("reconnects at once when the browser says it is online, instead of waiting out the backoff", async () => {
+    const online = new EventTarget();
+    const t = setup({ online });
+    for (let i = 0; i < 6; i++) {
+      t.last().serverClose(1006);
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    const before = t.sockets.length;
+    t.last().serverClose(1006); // now waiting a 30 s backoff
+    await vi.advanceTimersByTimeAsync(100);
+    expect(t.sockets).toHaveLength(before);
+    online.dispatchEvent(new Event("online"));
+    expect(t.sockets).toHaveLength(before + 1);
+    t.stop();
+    online.dispatchEvent(new Event("online"));
+    expect(t.sockets).toHaveLength(before + 1);
+  });
+
   it("opens one socket and pulls on hello and on changed", async () => {
     const t = setup();
     expect(t.sockets).toHaveLength(1);

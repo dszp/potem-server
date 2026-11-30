@@ -4,36 +4,100 @@
 
 import { type FetchPage, pullAll } from "../sync/pull.ts";
 import type { SyncStorage } from "../sync/storage.ts";
-import type { FeedPage } from "../sync/feed.ts";
+import type { FeedChange, FeedPage } from "../sync/feed.ts";
 import type { MirrorStore } from "../sync/store.ts";
+import type { PullResult } from "./offline.ts";
+import { isServerId } from "./server-id.ts";
 import { throttle } from "./throttle.ts";
-import { type ApiFetch, type Session, SignedOutError } from "./host.ts";
+import { type ApiFetch, NetworkError, type Session, SignedOutError, noAnswer } from "./host.ts";
+
+/** The server answered with an error status. A request that got no answer at all is a different failure (fetch rejects). */
+export class HttpAnswerError extends Error {
+  constructor(
+    what: string,
+    readonly status: number,
+  ) {
+    super(`${what} answered ${status}`);
+  }
+}
+
+/** Whether `e` means the request never got an answer: only the tag the fetch boundary puts on it (host.ts NetworkError). */
+function neverAnswered(e: unknown): boolean {
+  return e instanceof NetworkError;
+}
+
+/** `api(path)`, with a rejection that isn't the sign-out read as no answer (ApiFetch's contract says as much; a stub may not). */
+async function ask(api: ApiFetch, path: string): Promise<Response> {
+  try {
+    return await api(path);
+  } catch (e) {
+    throw noAnswer(e);
+  }
+}
+
+/** The body as JSON. A body that doesn't parse is the server's fault; one that never arrives is no answer. */
+async function readBody(res: Response): Promise<unknown> {
+  try {
+    return await res.json();
+  } catch (e) {
+    throw e instanceof SyntaxError ? e : noAnswer(e);
+  }
+}
 
 /** Active scope: open tasks and recent completions. 1000 is the feed's largest page. */
 const CHANGES = "sync/changes?scope=active&limit=1000";
 const FOCUS_INTERVAL_MS = 30_000;
 
 export interface ServerInfo {
+  /** The server's id (`server_id`): names the web app's database, so it is checked with isServerId. */
+  serverId: string;
   /** The IANA zone the feed's bare dates are in and "today" is computed in. */
   timezone: string;
   capabilities: Record<string, unknown>;
 }
 
+/** What storage saved for the loader: StoredAccount's rows, cursor and complete flag, and the server info. */
+export interface SavedSync {
+  cursor: string | null;
+  /** false while a full sync was still paging: its cursor can't resume it, and its rows aren't the whole mirror. */
+  complete: boolean;
+  rows: readonly FeedChange[];
+  /** The last /sync/info read, as saved under meta INFO_META; null when there is none. */
+  info: string | null;
+}
+
+/** The storage meta name the last /sync/info read is saved under. */
+export const INFO_META = "info";
+
 export interface Loader {
-  /** /sync/info, then a full pull. Throws when either fails. */
+  /**
+   * /sync/info, then a pull: from the saved cursor the first time, when the
+   * saved sync was complete, else in full. Throws when either fails; a failed
+   * load keeps the saved cursor for the next one.
+   */
   load(): Promise<void>;
+  /**
+   * Whether the mirror holds saved rows from a complete sync, so the page can
+   * show them before the network answers. A saved sync that hadn't finished
+   * isn't applied: it would show part of the mirror as all of it.
+   */
+  hydrated(): boolean;
+  /** The saved rows are gone from storage (a re-key dropped them): empties the mirror, and the next load pulls in full. */
+  discardSaved(): void;
   /** An incremental pull from the kept cursor; nothing before the first load. Concurrent calls share one pull. */
   reload(): Promise<void>;
   /**
    * An incremental pull that starts after this call: it waits out a pull
    * already in flight (whether it succeeds or not), then pulls again. The
    * outbox uses it once the server has answered a batch, since a pull that
-   * began before the answer may predate the server's write.
+   * began before the answer may predate the server's write. Before the first
+   * load has pulled, it waits for a load in flight and then pulls, or, with
+   * none, rejects: a page showing saved data can send edits before it loads.
    */
   pullAfter(): Promise<void>;
   /** Runs `fn` after each pull that succeeds: load, reload or pullAfter, whoever started it. Returns a function that stops it. */
   onPulled(fn: () => void): () => void;
-  /** What /sync/info said, once loaded. */
+  /** What /sync/info said: the saved read until a load reads it live. */
   info(): ServerInfo | null;
   /** Today in the server's zone, as YYYY-MM-DD. */
   today(now?: Date): string;
@@ -73,21 +137,27 @@ export function todayIn(timeZone: string, now: Date): string {
 /** The FetchPage pullAll uses: the active-scope feed, mapping a cursor 410 to its 410 result. */
 export function changesFetchPage(api: ApiFetch, session: Pick<Session, "signedOut">): FetchPage {
   return async (cursor) => {
-    const res = await api(cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
+    const res = await ask(api, cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
     if (res.ok) {
-      const page = (await res.json()) as FeedPage;
+      const page = (await readBody(res)) as FeedPage;
       // The transport checked when the headers arrived; the session can end while
       // the body is read. The sealed store would drop the page anyway; this
       // stops the pull too.
       if (session.signedOut) throw new SignedOutError();
       return { ok: true, page };
     }
-    const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+    const body = (await readBody(res).catch(() => null)) as { error?: unknown } | null;
     if (res.status === 410 && (body?.error === "cursor_reset" || body?.error === "cursor_expired")) {
       return { ok: false, status: 410, error: body.error };
     }
-    throw new Error(`the change feed answered ${res.status}`);
+    throw new HttpAnswerError("the change feed", res.status);
   };
+}
+
+/** /sync/info's server_id when it is a valid id (isServerId), else null. */
+export function serverIdOf(body: unknown): string | null {
+  const id = typeof body === "object" && body !== null ? (body as { server_id?: unknown }).server_id : undefined;
+  return isServerId(id) ? id : null;
 }
 
 const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -102,11 +172,46 @@ function isZone(timeZone: string): boolean {
   }
 }
 
-export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Session, "signedOut">, storage: SyncStorage): Loader {
+/** The saved info when it is a valid ServerInfo, else null. */
+export function parseSavedInfo(text: string | null): ServerInfo | null {
+  if (text === null) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const { serverId, timezone, capabilities } = v as Record<string, unknown>;
+  if (!isServerId(serverId) || typeof timezone !== "string" || !isZone(timezone)) return null;
+  if (typeof capabilities !== "object" || capabilities === null || Array.isArray(capabilities)) return null;
+  return { serverId, timezone, capabilities: capabilities as Record<string, unknown> };
+}
+
+/**
+ * `saved` is what storage held at start: a complete sync's rows are applied
+ * to `store` here, and its info stands in for /sync/info until a load.
+ * `report` hears what each read of the server did: "ok" after a pull,
+ * "network" or "server" after a failed /sync/info or pull (neverAnswered),
+ * nothing for one the sign-out ended.
+ */
+export function createLoader(
+  api: ApiFetch,
+  store: MirrorStore,
+  session: Pick<Session, "signedOut">,
+  storage: SyncStorage,
+  saved?: SavedSync,
+  report?: (result: PullResult) => void,
+): Loader {
   const fetchPage = changesFetchPage(api, session);
-  let info: ServerInfo | null = null;
+  let info: ServerInfo | null = parseSavedInfo(saved?.info ?? null);
   let cursor: string | null = null;
+  // The cursor the first load resumes from; null once used or discarded.
+  let resume = saved?.complete ? saved.cursor : null;
+  let hydrated = saved?.complete === true && saved.rows.length > 0 && store.applyPage(saved.rows);
   let reloading: Promise<void> | null = null;
+  // The load in flight, until it ends.
+  let loading: Promise<void> | null = null;
   let warnedZone = false;
   const pulledHooks = new Set<() => void>();
   const pulled = () => {
@@ -120,9 +225,11 @@ export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Se
   };
 
   async function readInfo(): Promise<ServerInfo> {
-    const res = await api("sync/info");
-    if (!res.ok) throw new Error(`/sync/info answered ${res.status}`);
-    const body = (await res.json()) as { timezone?: unknown; capabilities?: unknown };
+    const res = await ask(api, "sync/info");
+    if (!res.ok) throw new HttpAnswerError("/sync/info", res.status);
+    const body = (await readBody(res)) as { server_id?: unknown; timezone?: unknown; capabilities?: unknown };
+    const serverId = serverIdOf(body);
+    if (serverId === null) throw new Error("/sync/info has no valid server_id");
     let timezone = typeof body.timezone === "string" && isZone(body.timezone) ? body.timezone : null;
     if (timezone === null) {
       // A server from before 0.19.1 doesn't send its zone; a zone Intl doesn't
@@ -132,16 +239,24 @@ export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Se
       warnedZone = true;
     }
     const capabilities = typeof body.capabilities === "object" && body.capabilities !== null ? body.capabilities : {};
-    return { timezone, capabilities: capabilities as Record<string, unknown> };
+    return { serverId, timezone, capabilities: capabilities as Record<string, unknown> };
   }
 
   // A pull that fails once the session has ended failed because of it: sign-out
   // erases the storage, and every later commit rejects. Its callers ignore a
   // SignedOutError, so the pull ends quietly instead of logging that error.
   const pull = (from: string | null) =>
-    pullAll(fetchPage, store, storage, from).catch((e: unknown) => {
-      throw session.signedOut ? new SignedOutError() : e;
-    });
+    pullAll(fetchPage, store, storage, from).then(
+      (r) => {
+        report?.("ok");
+        return r;
+      },
+      (e: unknown) => {
+        if (session.signedOut) throw new SignedOutError();
+        if (!(e instanceof SignedOutError)) report?.(neverAnswered(e) ? "network" : "server");
+        throw e;
+      },
+    );
 
   function reload(): Promise<void> {
     if (cursor === null) return Promise.resolve();
@@ -157,15 +272,45 @@ export function createLoader(api: ApiFetch, store: MirrorStore, session: Pick<Se
   }
 
   return {
-    async load() {
-      info = await readInfo();
-      cursor = (await pull(null)).cursor;
-      pulled();
+    load() {
+      const run = (async () => {
+        info = await readInfo().catch((e: unknown) => {
+          if (!session.signedOut && !(e instanceof SignedOutError)) report?.(neverAnswered(e) ? "network" : "server");
+          throw e;
+        });
+        // Kept for an offline start's zone and capabilities; a failure only costs that.
+        storage.setMeta(INFO_META, JSON.stringify(info)).catch((e: unknown) => {
+          if (!session.signedOut) console.warn("could not save the server info", e);
+        });
+        cursor = (await pull(resume)).cursor;
+        resume = null;
+        pulled();
+      })();
+      const tracked: Promise<void> = run.finally(() => {
+        if (loading === tracked) loading = null;
+      });
+      // Awaited only by pullAfter, which reports the failure itself.
+      tracked.catch(() => undefined);
+      loading = tracked;
+      return run;
+    },
+
+    hydrated: () => hydrated,
+
+    discardSaved() {
+      resume = null;
+      hydrated = false;
+      store.clear();
     },
 
     reload,
 
     pullAfter() {
+      if (cursor === null) {
+        // No pull has brought the server's state yet: wait for the first one.
+        if (loading === null) return Promise.reject(new Error("pullAfter: nothing has loaded yet"));
+        return loading.then(() => (cursor === null ? Promise.reject(new Error("pullAfter: the load didn't pull")) : reload()));
+      }
       const prior = reloading;
       if (prior === null) return reload();
       // `reloading` is cleared before `prior` settles, so this starts a new

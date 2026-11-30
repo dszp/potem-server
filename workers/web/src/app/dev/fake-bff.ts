@@ -44,8 +44,8 @@ const TIMEZONE = "America/New_York";
 const DAY_MS = 86_400_000;
 const SEED = 1;
 const LISTS = 40;
-/** Exported for build.test.ts, which checks no build contains it. */
-export const DATA_KEY = "ZmFrZS1kZXYtZGF0YS1rZXktbm90LWEtc2VjcmV0LTAw";
+/** base64url of 32 bytes, like the real BFF's, so importDataKey accepts it. Exported for build.test.ts, which checks no build contains it. */
+export const DATA_KEY = "ZmFrZS1kZXYtZGF0YS1rZXktbm90LWEtc2VjcmV0LTA";
 const CAPABILITIES = {
   my_day: true,
   step_order: true,
@@ -56,6 +56,7 @@ const CAPABILITIES = {
   attachment_upload: true,
   attachment_cache: false,
   theme_images: false,
+  html_body: true,
   push: "none",
   source: "graph",
 };
@@ -129,6 +130,14 @@ function showcase(today: string): FeedChange[] {
       title: "A text note with lines",
       body: { type: "text", content: "First line\nSecond line <b>stays as typed</b>\n\nhttps://example.com/after-a-blank" },
       due: day(5),
+    }),
+    task("showcase-md", key(55), {
+      title: "A Markdown note with dated lines",
+      body: {
+        type: "text",
+        content:
+          "- 2024-12-31 - Sent the **renewal** form\n- 2024-12-30 - Called, waiting on a quote\n\n## Details\nOrder via [the portal](https://example.com/portal), then:\n1. Upload the `PDF`\n2. Confirm\n\n> Quoted from the email\n\n<script>alert(1)</script> stays text.",
+      },
     }),
     task("showcase-4", key(56), {
       title: "Finished example",

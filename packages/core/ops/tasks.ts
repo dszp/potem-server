@@ -133,11 +133,14 @@ async function applyLinkRules(ctx: OpsContext, listId: string, task: TodoTask): 
 
 type Importance = "low" | "normal" | "high";
 type Status = "notStarted" | "inProgress" | "completed" | "waitingOnOthers" | "deferred";
+// A body's content type, as Graph names it. Absent means text.
+export type BodyType = "text" | "html";
 
 export type CreateTaskInput = {
   list_id: string;
   title: string;
   body?: string;
+  body_type?: BodyType;
   due?: string;
   reminder?: string;
   start?: string;
@@ -150,7 +153,7 @@ export type CreateTaskInput = {
   sid?: string;
 };
 
-// Only supplied fields are sent. The body is plain text.
+// Only supplied fields are sent. The body is text unless body_type says html.
 export function createTask(
   ctx: OpsContext,
   input: CreateTaskInput,
@@ -161,7 +164,7 @@ export function createTask(
     const dates = graphDateFields(ctx.env.TIMEZONE, input);
     if (!dates.ok) return dates;
     const graphBody: Record<string, unknown> = { title: input.title, ...dates.value };
-    if (input.body !== undefined) graphBody.body = { content: input.body, contentType: "text" };
+    if (input.body !== undefined) graphBody.body = { content: input.body, contentType: input.body_type ?? "text" };
     if (input.importance !== undefined) graphBody.importance = input.importance;
     if (input.status !== undefined) graphBody.status = input.status;
     if (input.isReminderOn !== undefined) graphBody.isReminderOn = input.isReminderOn;
@@ -196,6 +199,7 @@ export type UpdateTaskInput = {
   task_id: string;
   title?: string;
   body?: string;
+  body_type?: BodyType;
   due?: string | null;
   reminder?: string | null;
   start?: string | null;
@@ -229,7 +233,7 @@ export function updateTask(
     if (!dates.ok) return dates;
     const graphBody: Record<string, unknown> = { ...dates.value };
     if (input.title !== undefined) graphBody.title = input.title;
-    if (input.body !== undefined) graphBody.body = { content: input.body, contentType: "text" };
+    if (input.body !== undefined) graphBody.body = { content: input.body, contentType: input.body_type ?? "text" };
     // completed_date stays a UTC date: converting local midnight to UTC would
     // move the date back a day for any zone east of UTC.
     if (completed_date !== undefined) {

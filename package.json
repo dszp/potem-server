@@ -1,6 +1,6 @@
 {
   "name": "potem-server",
-  "version": "0.21.2",
+  "version": "0.22.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -48,6 +48,7 @@
     "@vitejs/plugin-react": "6.3.0",
     "buffer": "^6.0.3",
     "esbuild": "^0.28.2",
+    "fake-indexeddb": "6.2.8",
     "jsonc-parser": "^3.3.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",

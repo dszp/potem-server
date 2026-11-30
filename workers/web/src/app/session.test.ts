@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MirrorStore } from "../sync/store.ts";
-import { type LockRequester, type SessionClient, createSessionClient, watchSession } from "./session.ts";
+import { type LockRequester, type SessionClient, type SessionInfo, createSessionClient, logoutOutcome, watchSession } from "./session.ts";
 
-type Call = { url: string; method: string; headers: Headers };
+type Call = { url: string; method: string; headers: Headers; redirect: RequestRedirect | undefined };
 
 /** A fetch stub that records calls and answers from a handler. */
 function stubFetch(handler: (c: Call) => Response | Promise<Response>) {
   const calls: Call[] = [];
   const fn = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
-    const c = { url: String(input), method: init.method ?? "GET", headers: new Headers(init.headers) };
+    const c = { url: String(input), method: init.method ?? "GET", headers: new Headers(init.headers), redirect: init.redirect };
     calls.push(c);
     return handler(c);
   });
@@ -76,6 +76,18 @@ describe("createSessionClient", () => {
     expect(store.lists()).toHaveLength(1);
   });
 
+  it("dataKey() is null before a signed-in current(), then its data_key, and null again once signed out", async () => {
+    let info: SessionInfo = { ...signedInInfo(), data_key: "key-1" };
+    const { fn } = stubFetch(() => json(info));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    expect(client.dataKey()).toBeNull();
+    await client.current();
+    expect(client.dataKey()).toBe("key-1");
+    info = { signed_in: false };
+    await client.current();
+    expect(client.dataKey()).toBeNull();
+  });
+
   it("current({ activity: true }) sends X-Potem-Activity: 1; current() and ensureFresh() don't", async () => {
     const { fn, calls } = stubFetch(() => json(signedInInfo()));
     const client = createSessionClient(fn, { store, locks: null, channel: null });
@@ -127,6 +139,28 @@ describe("createSessionClient", () => {
     expect(await client.ensureFresh()).toBe(false);
     expect(calls).toHaveLength(1);
     expect(client.signedOut).toBe(true);
+  });
+
+  it("ensureFresh() rejects on a network error, reading or refreshing, and the session stays signed in", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(LOCAL_START);
+    const now = LOCAL_START / 1000;
+    let failRead = true;
+    const { fn } = stubFetch((c) => {
+      if (c.url === "/bff/session") {
+        if (failRead) throw new TypeError("Failed to fetch");
+        return json(signedInInfo({ now, refresh_at: now - 1 }));
+      }
+      throw new TypeError("Failed to fetch");
+    });
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    // No answer is tagged, so the page can tell it from a server that answered badly.
+    await expect(client.ensureFresh()).rejects.toMatchObject({ name: "NetworkError", reason: expect.any(TypeError) });
+    expect(client.signedOut).toBe(false);
+    failRead = false;
+    await expect(client.ensureFresh()).rejects.toMatchObject({ name: "NetworkError" });
+    expect(client.signedOut).toBe(false);
+    expect(client.signOutReason).toBeNull();
   });
 
   it("touch() records activity and tells the other tabs, which record it too", async () => {
@@ -278,6 +312,75 @@ describe("createSessionClient", () => {
     await expect(client.logout()).rejects.toThrow();
     expect(client.signedOut).toBe(false);
     expect(store.lists()).toHaveLength(1);
+    expect(client.signedOutLocally).toBe(false);
+  });
+
+  it("logout() that gets no answer still signs out on this device, as signed_out", async () => {
+    const { fn } = stubFetch(() => Promise.reject(new TypeError("Failed to fetch")));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    await client.logout();
+    expect(client.signOutReason).toBe("signed_out");
+    expect(seen).toHaveBeenCalledWith("signed_out");
+    expect(store.lists()).toHaveLength(0);
+    expect(client.signedOutLocally).toBe(true);
+  });
+
+  it("logoutOutcome reads each answer to POST /auth/logout", async () => {
+    const opaque = { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as unknown as Response;
+    const cases: [string, Response, string][] = [
+      ["204", new Response(null, { status: 204 }), "confirmed"],
+      ["401 signed_out", json({ error: "signed_out" }, 401), "confirmed"],
+      ["401 other error", json({ error: "unauthorized" }, 401), "refused"],
+      ["401 not JSON", new Response("<html></html>", { status: 401, headers: { "content-type": "text/html" } }), "refused"],
+      ["403", new Response(null, { status: 403 }), "refused"],
+      ["503", new Response(null, { status: 503 }), "refused"],
+      ["302", new Response(null, { status: 302, headers: { location: "/x" } }), "unconfirmed"],
+      ["opaqueredirect", opaque, "unconfirmed"],
+      ["200 page", new Response("<html></html>", { status: 200 }), "unconfirmed"],
+    ];
+    for (const [label, res, want] of cases) expect(await logoutOutcome(res), label).toBe(want);
+  });
+
+  it("logout() doesn't follow a redirect, so one can't pass for the BFF's answer", async () => {
+    const { fn, calls } = stubFetch(() => new Response(null, { status: 204 }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.logout();
+    expect(calls[0]?.redirect).toBe("manual");
+  });
+
+  it("logout() answered 401 signed_out is a confirmed sign-out", async () => {
+    const { fn } = stubFetch(() => json({ error: "signed_out" }, 401));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.logout();
+    expect(client.signOutReason).toBe("signed_out");
+    expect(client.signedOutLocally).toBe(false);
+  });
+
+  it("logout() answered by a redirect signs out on this device only", async () => {
+    const redirect = { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as unknown as Response;
+    const { fn } = stubFetch(() => redirect);
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.logout();
+    expect(client.signOutReason).toBe("signed_out");
+    expect(client.signedOutLocally).toBe(true);
+  });
+
+  it("logout() answered 200 by something that isn't the BFF signs out on this device only", async () => {
+    const { fn } = stubFetch(() => new Response("<html></html>", { status: 200 }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.logout();
+    expect(client.signOutReason).toBe("signed_out");
+    expect(client.signedOutLocally).toBe(true);
+  });
+
+  it("logout() the server answered isn't a local-only sign-out", async () => {
+    const { fn } = stubFetch(() => new Response(null, { status: 204 }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    expect(client.signedOutLocally).toBe(false);
+    await client.logout();
+    expect(client.signedOutLocally).toBe(false);
   });
 
   it("posts signed_out on potem-session, and another tab receiving it clears its store", async () => {
@@ -298,7 +401,109 @@ describe("createSessionClient", () => {
     expect(otherSeen).toHaveBeenCalledTimes(1);
     expect(otherStore.lists()).toHaveLength(0);
     expect(other.signedOut).toBe(true);
-    await vi.waitFor(() => expect(messages).toEqual([{ type: "signed_out" }]));
+    await vi.waitFor(() => expect(messages).toEqual([{ type: "signed_out", reason: "expired" }]));
+  });
+
+  it("logout ends the session with reason signed_out", async () => {
+    const { fn } = stubFetch(() => new Response(null, { status: 204 }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    expect(client.signOutReason).toBeNull();
+    await client.logout();
+    expect(seen).toHaveBeenCalledWith("signed_out");
+    expect(client.signOutReason).toBe("signed_out");
+  });
+
+  it("a signed_out answer that lands while a logout is pending still ends it as signed_out", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const { fn } = stubFetch(async (c) => {
+      if (c.url === "/auth/logout") {
+        await gate;
+        return new Response(null, { status: 204 });
+      }
+      return json({ signed_in: false });
+    });
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    const loggingOut = client.logout();
+    await client.current(); // the BFF already answers signed out
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveBeenCalledWith("signed_out");
+    release();
+    await loggingOut;
+    expect(client.signOutReason).toBe("signed_out");
+  });
+
+  it("a logout the server refuses doesn't leave later expiries counted as signed_out", async () => {
+    const { fn } = stubFetch((c) => (c.url === "/auth/logout" ? new Response(null, { status: 500 }) : json({ signed_in: false })));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await expect(client.logout()).rejects.toThrow();
+    await client.current();
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("a signed_out answer from the BFF ends it as expired", async () => {
+    const { fn } = stubFetch(() => json({ error: "signed_out" }, 401));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    await client.refreshOnce();
+    expect(seen).toHaveBeenCalledWith("expired");
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("current() saying signed out ends it as expired", async () => {
+    const { fn } = stubFetch(() => json({ signed_in: false }));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    await client.current();
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("markSignedOut() defaults to expired, and the first reason wins", () => {
+    const { fn } = stubFetch(() => json({}));
+    const client = createSessionClient(fn, { store, locks: null, channel: null });
+    client.markSignedOut("signed_out");
+    client.markSignedOut("expired");
+    expect(client.signOutReason).toBe("signed_out");
+    const other = createSessionClient(fn, { store: filledStore(), locks: null, channel: null });
+    other.markSignedOut();
+    expect(other.signOutReason).toBe("expired");
+  });
+
+  it("another tab's broadcast carries its reason", async () => {
+    const { fn } = stubFetch(() => new Response(null, { status: 204 }));
+    const other = createSessionClient(fn, { store: filledStore(), locks: null, channel: channel() });
+    const seen = vi.fn();
+    other.onSignedOut(seen);
+    const listener = channel();
+    const messages: unknown[] = [];
+    listener.onmessage = (e) => messages.push(e.data);
+    const client = createSessionClient(fn, { store, locks: null, channel: channel() });
+    await client.logout();
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith("signed_out"));
+    expect(other.signOutReason).toBe("signed_out");
+    await vi.waitFor(() => expect(messages).toEqual([{ type: "signed_out", reason: "signed_out" }]));
+  });
+
+  it("a broadcast without a reason counts as expired", async () => {
+    const { fn } = stubFetch(() => json({}));
+    const client = createSessionClient(fn, { store, locks: null, channel: channel() });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    channel().postMessage({ type: "signed_out" });
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith("expired"));
+  });
+
+  it("a broadcast with an unknown reason counts as expired", async () => {
+    const { fn } = stubFetch(() => json({}));
+    const client = createSessionClient(fn, { store, locks: null, channel: channel() });
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    channel().postMessage({ type: "signed_out", reason: "bogus" });
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith("expired"));
   });
 
   it("ignores other messages on the channel", async () => {
@@ -332,7 +537,8 @@ describe("watchSession", () => {
     const target = new EventTarget();
     const doc = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
     const win = new EventTarget();
-    const stop = watchSession(client, { target, doc, win });
+    const saved: { endsAt: number; idleEnd: number; idleMs: number }[] = [];
+    const stop = watchSession(client, { target, doc, win, saveDeadlines: (d) => saved.push(d) });
     const sessionChecks = () => calls.filter((c) => c.url === "/bff/session").length - 1;
     return {
       client,
@@ -341,6 +547,7 @@ describe("watchSession", () => {
       win,
       stop,
       calls,
+      saved,
       sessionChecks,
       refreshes: () => refreshes,
       answer: (a: Answer) => (session = a),
@@ -424,6 +631,15 @@ describe("watchSession", () => {
     expect(client.signedOut).toBe(false);
     await vi.advanceTimersByTimeAsync(seconds(60));
     expect(client.signedOut).toBe(true);
+  });
+
+  it("the idle deadline ends it as expired", async () => {
+    const { client } = await setup(signedInInfo({ idle_minutes: 10 }));
+    const seen = vi.fn();
+    client.onSignedOut(seen);
+    await vi.advanceTimersByTimeAsync(seconds(10 * 60));
+    expect(seen).toHaveBeenCalledWith("expired");
+    expect(client.signOutReason).toBe("expired");
   });
 
   it("signs out after idle_minutes without activity, and activity moves the deadline", async () => {
@@ -583,5 +799,164 @@ describe("watchSession", () => {
     expect(sessionChecks()).toBe(0);
     await vi.advanceTimersByTimeAsync(seconds(20 * 60));
     expect(client.signedOut).toBe(false);
+  });
+
+  describe("saving the deadlines", () => {
+    it("saves both deadlines on this device's clock when it starts", async () => {
+      const { saved } = await setup(signedInInfo({ idle_minutes: 60 }));
+      expect(saved).toEqual([{ endsAt: LOCAL_START + 12 * 3600_000, idleEnd: LOCAL_START + 60 * 60_000, idleMs: 60 * 60_000 }]);
+    });
+
+    it("activity saves the idle end at most once a minute", async () => {
+      const { target, saved } = await setup();
+      const first = saved.length;
+      target.dispatchEvent(new Event("pointerdown"));
+      expect(saved).toHaveLength(first + 1);
+      expect(saved.at(-1)?.idleEnd).toBe(Date.now() + 60 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000); // the first report's answer lands
+      target.dispatchEvent(new Event("pointerdown"));
+      target.dispatchEvent(new Event("keydown"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(saved).toHaveLength(first + 1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(saved).toHaveLength(first + 2); // the activity at 30 s, saved when the minute ends
+      expect(saved.at(-1)?.idleEnd).toBe(LOCAL_START + 30_000 + 60 * 60_000);
+    });
+
+    it("saves activity before its report goes out, so activity offline is kept", async () => {
+      const { target, saved } = await setup();
+      const first = saved.length;
+      vi.advanceTimersByTime(61_000);
+      target.dispatchEvent(new Event("pointerdown"));
+      expect(saved).toHaveLength(first + 1);
+    });
+
+    it("saves at once when the session's end moved earlier, without waiting for the minute", async () => {
+      const { client, saved, answer } = await setup();
+      const n = saved.length;
+      const now = LOCAL_START / 1000;
+      answer(signedInInfo({ expires_at: now + 3600 })); // was 12 hours
+      await client.current();
+      expect(saved).toHaveLength(n + 1);
+      expect(saved.at(-1)?.endsAt).toBe(LOCAL_START + 3600_000);
+    });
+
+    it("doesn't save a later or unchanged end within the minute", async () => {
+      const { client, saved } = await setup();
+      const n = saved.length;
+      await client.current();
+      expect(saved).toHaveLength(n);
+    });
+
+    it("saves nothing after the session ended", async () => {
+      const { client, target, saved } = await setup();
+      client.markSignedOut("expired");
+      const n = saved.length;
+      vi.advanceTimersByTime(61_000);
+      target.dispatchEvent(new Event("pointerdown"));
+      expect(saved).toHaveLength(n);
+    });
+  });
+});
+
+describe("a page that started offline", () => {
+  const IDLE = 60 * 60_000;
+  const seeded = { endsAt: LOCAL_START + 12 * 3600_000, idleEnd: LOCAL_START - 5 * 60_000 + IDLE, idleMs: IDLE };
+
+  function offlinePage() {
+    vi.useFakeTimers();
+    vi.setSystemTime(LOCAL_START);
+    const fn = (async () => {
+      throw new TypeError("Failed to fetch");
+    }) as typeof fetch;
+    const client = createSessionClient(fn, { store: filledStore(), locks: null, channel: null });
+    client.seedLimits(seeded);
+    const target = new EventTarget();
+    const doc = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+    const saved: { endsAt: number; idleEnd: number; idleMs: number }[] = [];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stop = watchSession(client, { target, doc, win: new EventTarget(), saveDeadlines: (d) => saved.push(d) });
+    return { client, target, saved, stop };
+  }
+
+  it("is seeded with the saved deadlines, the last activity being the saved idle end less the limit", () => {
+    const { client } = offlinePage();
+    expect(client.limits()).toMatchObject({ endsAt: seeded.endsAt, idleMs: IDLE });
+    expect(client.lastActivity).toBe(LOCAL_START - 5 * 60_000);
+  });
+
+  it("activity moves the saved idle end with no BFF answer", () => {
+    const { target, saved } = offlinePage();
+    target.dispatchEvent(new Event("pointerdown"));
+    expect(saved.at(-1)).toEqual({ endsAt: seeded.endsAt, idleEnd: LOCAL_START + IDLE, idleMs: IDLE });
+  });
+
+  it("ends as expired when it passes the saved idle end while open", async () => {
+    const { client } = offlinePage();
+    await vi.advanceTimersByTimeAsync(IDLE - 5 * 60_000 - 1);
+    expect(client.signedOut).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("ends as expired when it passes the saved absolute end while open", async () => {
+    const { client, target } = offlinePage();
+    for (let h = 0; h < 12; h++) {
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      target.dispatchEvent(new Event("pointerdown")); // keeps it from idling out
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      target.dispatchEvent(new Event("pointerdown"));
+    }
+    expect(client.signOutReason).toBe("expired");
+  });
+
+  it("a real session answer replaces the seed", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(LOCAL_START);
+    const fn = (async () => json(signedInInfo({ idle_minutes: 10 }))) as typeof fetch;
+    const client = createSessionClient(fn, { store: filledStore(), locks: null, channel: null });
+    client.seedLimits(seeded);
+    await client.current();
+    expect(client.limits()?.idleMs).toBe(10 * 60_000);
+    client.seedLimits(seeded); // a late seed doesn't undo it
+    expect(client.limits()?.idleMs).toBe(10 * 60_000);
+  });
+});
+
+describe("markSignedOut", () => {
+  const posts = () => {
+    const postMessage = vi.fn();
+    return { postMessage, ch: { postMessage, addEventListener() {} } as unknown as BroadcastChannel };
+  };
+  const client = (ch: BroadcastChannel) => createSessionClient((async () => new Response(null)) as typeof fetch, { store: filledStore(), locks: null, channel: ch });
+
+  it("tells the other tabs by default", () => {
+    const { postMessage, ch } = posts();
+    client(ch).markSignedOut("expired");
+    expect(postMessage).toHaveBeenCalledWith({ type: "signed_out", reason: "expired" });
+  });
+
+  it("tells no one with broadcast: false, for a lapse guessed from this device's clock", () => {
+    const { postMessage, ch } = posts();
+    const c = client(ch);
+    c.markSignedOut("expired", { broadcast: false });
+    expect(c.signOutReason).toBe("expired");
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("tells no one while the limits are the saved seed's, and tells them again once a real answer set them", async () => {
+    const { postMessage, ch } = posts();
+    const seeded = createSessionClient((async () => json(signedInInfo())) as typeof fetch, { store: filledStore(), locks: null, channel: ch });
+    seeded.seedLimits({ endsAt: Date.now() + 1000, idleEnd: Date.now() + 1000, idleMs: 1000 });
+    seeded.markSignedOut("expired");
+    expect(seeded.signOutReason).toBe("expired");
+    expect(postMessage).not.toHaveBeenCalled();
+
+    const second = posts();
+    const real = createSessionClient((async () => json(signedInInfo())) as typeof fetch, { store: filledStore(), locks: null, channel: second.ch });
+    real.seedLimits({ endsAt: Date.now() + 1000, idleEnd: Date.now() + 1000, idleMs: 1000 });
+    await real.current(); // the BFF answered: the limits are its own
+    real.markSignedOut("expired");
+    expect(second.postMessage).toHaveBeenCalledWith({ type: "signed_out", reason: "expired" });
   });
 });

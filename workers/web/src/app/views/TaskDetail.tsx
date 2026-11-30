@@ -6,6 +6,8 @@ import { caretFromClick, focusAt } from "../caret.ts";
 import { announcements, dropIndex, dropRelation, screenReaderInstructions, swallowClickAfterDrop, useDragSensors } from "../drag.ts";
 import { DateEntry } from "../edit-session.ts";
 import type { Edits } from "../edits.ts";
+import { looksLikeMarkdown } from "../markdown.ts";
+import { addingDatedLine, localDay } from "../note-text.ts";
 import {
   accentOf,
   canPreview,
@@ -35,11 +37,14 @@ import {
   BackIcon,
   BellIcon,
   CalendarIcon,
+  CalendarPlusIcon,
   DownloadIcon,
   FileIcon,
+  FormattedIcon,
   HomeIcon,
   LinkIcon,
   ListIcon,
+  NoteIcon,
   PencilIcon,
   RepeatIcon,
   SunIcon,
@@ -47,6 +52,7 @@ import {
   XIcon,
 } from "./icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
+import { MarkdownNote, useFormatMarkdown } from "./MarkdownNote.tsx";
 import { MAX_EVERY, PRESETS, formValid, type RepeatRule, type RepeatUnit, type Weekday, WEEKDAYS, presetRule, ruleOf, weekdayOf } from "../repeat.ts";
 import { nextItem } from "./SidebarMenu.tsx";
 import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
@@ -82,6 +88,7 @@ export function TaskDetail({
   myDay,
   stepOrder = false,
   uploads,
+  online = true,
   task,
   placeholder,
 }: {
@@ -103,6 +110,8 @@ export function TaskDetail({
   stepOrder?: boolean;
   /** The uploader, when the server takes uploads (canUploadAttachments); used only with `edits`. */
   uploads?: Uploader;
+  /** false while offline: adding, downloading and previewing files are refused (FilesCard). */
+  online?: boolean;
   task?: MirrorTask;
   placeholder?: ReactNode;
 }) {
@@ -166,6 +175,11 @@ export function TaskDetail({
   const addFiles = (files: Iterable<File>) => {
     if (!uploader) return;
     for (const f of files) {
+      if (!online) {
+        // Dropped on the pane: uploads are refused offline, not queued.
+        setRefused((prev) => [...prev, { key: ++refusedKey.current, taskId: t.id, name: f.name, reason: "offline" }]);
+        continue;
+      }
       const r = uploader.add(t.id, f);
       if ("refused" in r && r.refused !== "stopped") {
         const reason = r.refused;
@@ -332,17 +346,21 @@ export function TaskDetail({
           onAdd={uploader && addFiles}
           onDismissUpload={(sid) => uploads?.dismiss(sid)}
           onDismissRefused={(key) => setRefused((prev) => prev.filter((r) => r.key !== key))}
+          online={online}
         />
 
         {noteEditable ? (
           <NoteEditor key={t.id} text={note} onSave={(text) => edits!.setNotes(t.id, text)} />
         ) : (
-          (note !== "" || edits) && (
+          (note !== "" || edits) &&
+          (t.body?.type === "html" ? (
             <section className="card note">
               <LinkedText text={note} />
               {edits && <p className="muted small note-readonly">Edit this note in the Potem app.</p>}
             </section>
-          )
+          ) : (
+            <NoteCard text={note} />
+          ))
         )}
       </div>
       <footer className="detail-footer">
@@ -418,6 +436,9 @@ export function TaskDetail({
   );
 }
 
+/** Shown beside the disabled Add file while offline (uploads are refused, not queued). */
+export const OFFLINE_ADD = "Connect to add files.";
+
 const noSubscribe = () => () => {};
 const NO_UPLOADS: readonly Upload[] = [];
 const noUploads = () => NO_UPLOADS;
@@ -442,6 +463,7 @@ export function FilesCard({
   onAdd,
   onDismissUpload,
   onDismissRefused,
+  online = true,
 }: {
   /** The URL a file's link points to. */
   attachmentUrl: (id: string) => string;
@@ -456,6 +478,8 @@ export function FilesCard({
   onAdd?: (files: Iterable<File>) => void;
   onDismissUpload: (sid: string) => void;
   onDismissRefused: (key: number) => void;
+  /** false: adding, downloading and previewing need the network, so they are refused. */
+  online?: boolean;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   if (links.length + attachments.length + uploads.length + refused.length === 0 && !onAdd) return null;
@@ -490,14 +514,14 @@ export function FilesCard({
               download={name}
               onClick={(e) => {
                 e.preventDefault();
-                (preview ?? onOpen)(a.id, name);
+                if (online) (preview ?? onOpen)(a.id, name);
               }}
             >
               {name}
             </a>
             {size !== null && <span className="file-size">{size}</span>}
             {preview && (
-              <button type="button" className="icon-button" aria-label={`Download ${name}`} onClick={() => onOpen(a.id, name)}>
+              <button type="button" className="icon-button" aria-label={`Download ${name}`} onClick={() => online && onOpen(a.id, name)}>
                 <DownloadIcon />
               </button>
             )}
@@ -509,6 +533,7 @@ export function FilesCard({
           </p>
         );
       })}
+      {!online && attachments.length > 0 && <p className="small hint">Opening a file needs a connection.</p>}
       {/* A live region, so a screen reader hears an upload fail. */}
       <div className="uploads" aria-live="polite">
         {uploads.map((u) => (
@@ -537,9 +562,16 @@ export function FilesCard({
       </div>
       {onAdd && (
         <>
-          <button type="button" className="detail-line detail-button" onClick={() => picker.current?.click()}>
+          <button
+            type="button"
+            className="detail-line detail-button"
+            disabled={!online}
+            title={online ? undefined : OFFLINE_ADD}
+            onClick={() => picker.current?.click()}
+          >
             <FileIcon /> Add file
           </button>
+          {!online && <p className="small hint">{OFFLINE_ADD}</p>}
           <input
             ref={picker}
             type="file"
@@ -961,13 +993,15 @@ function RepeatForm({
 }
 
 /**
- * A plain-text note. It shows as text (with its links) until pressed; then a
- * text box. Leaving the box or Ctrl/Cmd-Enter saves it; Escape puts back the
+ * A text note. It shows formatted when it looks like Markdown and formatting
+ * is on (useFormatMarkdown), else as text with its links, until pressed; then
+ * a text box. Leaving the box or Ctrl/Cmd-Enter saves it; Escape puts back the
  * note as it was. Nothing is sent while typing. The save compares with the
  * note the box opened with, and unmounting with the box open saves too
- * (EditSession).
+ * (EditSession). Add Dated Line puts "- YYYY-MM-DD - " (today here) at the top,
+ * of the box's text when it is open, and leaves the cursor after it.
  */
-function NoteEditor({ text, onSave }: { text: string; onSave: (text: string) => void }) {
+export function NoteEditor({ text, onSave }: { text: string; onSave: (text: string) => void }) {
   const [editing, setEditing] = useState(false);
   const session = useEditSession(noteEdit, onSave);
   // Ctrl/Cmd-Enter and Escape end the edit, then the box unmounts and may
@@ -978,16 +1012,56 @@ function NoteEditor({ text, onSave }: { text: string; onSave: (text: string) => 
     session.finish(save, value);
   };
   const box = useRef<HTMLTextAreaElement>(null);
-  // Where the click landed in the note, so the caret goes there (null: the end).
+  // Where the cursor goes when the box opens (null: the end), and the text it opens with.
   const caret = useRef<number | null>(null);
+  const opening = useRef(text);
   useEffect(() => {
     if (editing && box.current) focusAt(box.current, caret.current);
   }, [editing]);
-  const start = (at: number | null) => {
+  // The session opens on the saved note, so a box opened with a dated line
+  // added saves it, and Escape puts back the note without it.
+  const start = (at: number | null, value = text) => {
     caret.current = at;
+    opening.current = value;
     session.open(text);
+    // A box opened with a dated line already holds an edit: count it, so it is
+    // saved if the box closes without a blur and the leave warning counts it.
+    if (value !== text) session.type(value);
     setEditing(true);
   };
+  const addDatedLine = () => {
+    const today = localDay(new Date());
+    const el = box.current;
+    if (editing && el) {
+      const added = addingDatedLine(el.value, today);
+      el.value = added.text;
+      session.type(added.text);
+      focusAt(el, added.caret);
+    } else {
+      const added = addingDatedLine(text, today);
+      start(added.caret, added.text);
+    }
+  };
+  const datedLineButton = (
+    <button
+      type="button"
+      className="icon-button note-dated-line"
+      aria-label="Add Dated Line"
+      title="Add Dated Line"
+      // Keeps the box focused, so pressing this doesn't end the edit first.
+      onMouseDown={(e) => e.preventDefault()}
+      // Reached from the box by keyboard, the box stayed open; leaving to anything but the box ends the edit.
+      onBlur={(e) => {
+        if (editing && box.current && e.relatedTarget !== box.current) finish(true, box.current.value);
+      }}
+      onClick={(e) => {
+        e.stopPropagation();
+        addDatedLine();
+      }}
+    >
+      <CalendarPlusIcon />
+    </button>
+  );
 
   if (editing) {
     return (
@@ -995,7 +1069,7 @@ function NoteEditor({ text, onSave }: { text: string; onSave: (text: string) => 
         <textarea
           className="note-input"
           aria-label="Note"
-          defaultValue={text}
+          defaultValue={opening.current}
           ref={box}
           rows={6}
           onKeyDown={(e) => {
@@ -1008,26 +1082,78 @@ function NoteEditor({ text, onSave }: { text: string; onSave: (text: string) => 
             }
           }}
           onChange={(e) => session.type(e.currentTarget.value)}
-          onBlur={(e) => finish(true, e.currentTarget.value)}
+          onBlur={(e) => {
+            // Tabbing to Add Dated Line keeps the box open; its click adds the line and refocuses.
+            if (e.relatedTarget instanceof Element && e.relatedTarget.closest(".note-dated-line")) return;
+            finish(true, e.currentTarget.value);
+          }}
         />
+        <div className="note-buttons">{datedLineButton}</div>
       </section>
     );
   }
   return (
+    <NoteCard
+      text={text}
+      onEdit={(at) => start(at)}
+      buttons={
+        <>
+          {datedLineButton}
+          <button type="button" className="icon-button" aria-label={text !== "" ? "Edit note" : "Add a note"} title="Edit" onClick={(e) => {
+            e.stopPropagation();
+            start(null);
+          }}>
+            <PencilIcon />
+          </button>
+        </>
+      }
+    />
+  );
+}
+
+/**
+ * A text note as shown, formatted (MarkdownNote) or as text (LinkedText), with
+ * the switch between them when it looks like Markdown. `onEdit` makes a click
+ * outside a link edit, with the cursor where the click landed in plain text
+ * and at the end in formatted text (where a click can't be mapped back).
+ */
+export function NoteCard({ text, onEdit, buttons }: { text: string; onEdit?: (caret: number | null) => void; buttons?: ReactNode }) {
+  const [formatOn, setFormatOn] = useFormatMarkdown();
+  const looks = looksLikeMarkdown(text);
+  const formatted = formatOn && looks;
+  return (
     <section
-      className="card note"
-      onClick={(e) => {
-        // A click on a link in the note follows it; anywhere else edits.
-        if (!(e.target instanceof Element && e.target.closest("a"))) start(caretFromClick(e.nativeEvent, e.currentTarget));
-      }}
+      className={`card note${formatted ? " formatted" : ""}`}
+      onClick={
+        onEdit &&
+        ((e) => {
+          // A click on a link or a button in the note does its own thing; anywhere else edits.
+          if (e.target instanceof Element && e.target.closest("a, button")) return;
+          onEdit(formatted ? null : caretFromClick(e.nativeEvent, e.currentTarget));
+        })
+      }
     >
-      {text !== "" ? <LinkedText text={text} /> : <span className="muted">Add a note</span>}
-      <button type="button" className="icon-button note-edit" aria-label={text !== "" ? "Edit note" : "Add a note"} onClick={(e) => {
-        e.stopPropagation();
-        start(null);
-      }}>
-        <PencilIcon />
-      </button>
+      {text === "" ? <span className="muted">Add a note</span> : formatted ? <MarkdownNote text={text} /> : <LinkedText text={text} />}
+      {(buttons || looks) && (
+        <div className="note-buttons">
+          {buttons}
+          {looks && (
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={formatted ? "Show as Plain Text" : "Show Markdown Formatted"}
+              title={formatted ? "Show as Plain Text" : "Show Markdown Formatted"}
+              aria-pressed={formatted}
+              onClick={(e) => {
+                e.stopPropagation();
+                setFormatOn(!formatted);
+              }}
+            >
+              {formatted ? <NoteIcon /> : <FormattedIcon />}
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

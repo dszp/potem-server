@@ -313,12 +313,60 @@ covers user-touched tasks).
 > Substrate call; reading order live on the two single-task surfaces (the cross-task search surfaces
 > are order-agnostic) is strictly cheaper. No schema migration.
 
-## 5. Email-to-task webhook ingress
+## 5. Email-to-task ingress (an email adapter)
 
-Migrate the existing email-to-task flow off n8n: a webhook (or Cloudflare Email
-Routing handler) that parses an inbound message and creates a task via the same
-`create_task` logic (link rules apply automatically). Lets the n8n instance be
-retired entirely once §3(b) also lands.
+Replace the n8n email-to-task flow with an email adapter: a separate Worker, as
+section 13 describes, that turns an inbound message into a task and writes only to
+the list it owns. With §3(b) done as well, the n8n instance can be retired.
+
+**What the n8n flow does today, and what goes wrong.** It puts the email in the task's
+note with the subject at the top, strips the owner's signature, and takes the task's
+title and due date from the first line or two of the message before the first blank
+line, then removes those lines from the note (a task is never named after the subject).
+It starts from the email's text part, so every link is already lost: a button becomes
+its label, and logos and social icons become `[Vendor]`, `[Facebook]` and the like.
+The quoted header (From, Date, To, Subject) takes four lines.
+
+**Inbound, one pipeline behind thin fronts.** Each front turns its input into one
+message shape (sender, subject, date, HTML, text, attachments); everything after that
+is shared:
+
+- **Cloudflare Email Routing to the adapter Worker's `email()` handler**, parsing the
+  raw MIME message (for example with `postal-mime`). Free, and inside Cloudflare. It
+  needs a domain or subdomain whose MX records point at Cloudflare, because the owner's
+  main domains receive mail through Microsoft 365. Whether a subdomain works is not yet
+  checked.
+- **A Postmark inbound webhook**, which the n8n flow uses today. Postmark posts JSON
+  with the HTML, the text, its reply-stripped text and the attachments in base64. It
+  also serves the Node host, which has no `email()` handler.
+- **AgentMail** (a hosted inbox API with webhooks) is a third candidate, not yet
+  evaluated.
+
+**The pipeline.**
+
+1. Convert the HTML part to Markdown, so links, lists and bold survive (the text part
+   only when there is no HTML).
+2. Drop links whose only content is an image (logos, the social-icon row), and images.
+3. Fold the quoted header into one line, such as `> From Vendor · Mon Nov 23 2026`.
+4. Strip the owner's signature.
+5. Take the title and the due date from the first lines, as today, and remove them.
+6. Store attachments in the blob store and attach them to the task.
+7. Create the task through the server's API with the adapter's grant, so link rules
+   apply as they do to any other new task.
+
+The notes it writes are Markdown text, which the apps show formatted (section 12, the
+web client's Markdown notes).
+
+## 5a. HTML task bodies through Graph (finding, 2026-11-30)
+
+0.22.0 lets the sync API and MCP write a body as HTML. In Graph mode, Microsoft stores
+it as text: a live test on a secondary deployment wrote HTML with `update_task` and
+with `create_task`, and both came back, and read back, as `contentType: "text"`, with
+the markup flattened (bullets to `*`, links to `text<url>`, an element's `id` lost).
+Only tasks that Outlook makes, such as flagged emails, have HTML notes. So the HTML
+write works as intended in standalone mode only. The owner no longer syncs flagged
+emails, so no client needs to edit an HTML note; if that changes, the To Do app's own
+Substrate task write (`Body` with `ContentType: "HTML"`) is the path to test.
 
 ## 6. Search ranking tuning
 
@@ -567,13 +615,12 @@ mirror with an installable PWA; then link editing (links are still read-only) an
 `src/sync` on Windows, and later on Android, with its Rust shell in `apps/tauri/` taking the BFF's
 place. `docs/DESKTOP.md` has the design and its phases.
 
-**Dated updates above an HTML note (web client, later idea from the owner).** A task whose note
-is HTML, such as a flagged email, is read-only in the web client. This adds a plain-text section
-above the HTML for dated updates and leaves the HTML itself untouched. The client sends an
-`html` body made of a marked block of escaped text followed by the original HTML, unchanged.
-Risk: the body is one field and the newest whole value wins (SYNC-API section 6), so the client
-must build it from the freshest copy of the body, and an edit made elsewhere at the same time
-can be overwritten.
+**Markdown notes and dated lines (web client, next).** As in the Mac app: a note that looks like
+Markdown shows formatted, with a remembered switch between formatted and plain text, and an Add
+Dated Line button puts `- YYYY-MM-DD - ` at the top of the note with the cursor after it. Notes
+stay text bodies. Design: `docs/superpowers/specs/2026-11-30-web-markdown-notes-design.md`. HTML
+notes stay read-only: the earlier idea of a dated block above an HTML note is dropped, because
+Graph flattens an HTML write to text (section 5a) and flagged emails are no longer synced.
 
 **Search text out of URLs (web client, later).** Today the search text is part of the page URL
 (`/search?q=…`) and of the request the page sends (`/bff/api/search?q=…`). So it stays in the
@@ -624,6 +671,9 @@ The design that case implies:
 - **One interface for every source.** A Flagged Emails adapter for another tenant is
   the To Do sync (section 14) pointed at a different tenant and limited to one list.
   Designing the To Do sync and the adapters as one interface covers both.
+
+The first adapter planned is the email adapter of section 5, which owns one inbox list
+and has no upstream to write back to.
 
 Open questions: whether adapter writes go through `POST /api/v1/sync/mutations` or a
 separate ingest route, and how a change the owner makes in the app reaches the source
@@ -686,3 +736,25 @@ database and `BLOB_DIR` (Node), Durable Objects SQLite point-in-time recovery
 - **Export and import in the web client**, in the same JSON format as the apps' export,
   so a file exported from one client can be imported into another.
 
+
+## 17. Optional AI filing (idea, not planned)
+
+Recorded 2026-11-29 from David; nothing to build yet. When a task is created or renamed,
+the server would ask a model, for example one on Cloudflare Workers AI, which list the
+task belongs in and possibly for a cleaned-up title. The server would then apply the
+answer as ordinary edits (a move, a rename). The clients would see normal changes and
+need no new code, apart from a setting at most. It stays off unless the operator turns
+it on, because every call costs money. A standalone or Node server could call a local
+URL or app instead of a hosted model.
+
+Questions to settle before building it:
+
+- **Apply or suggest.** Move and rename at once, or offer the change for the owner to
+  accept.
+- **What leaves the server.** Only the title and the list names, or the note too. The
+  task text is the owner's data, so the setting has to say exactly what is sent and
+  where.
+- **Undo.** How the owner reverses a wrong move or rename, and whether an edit the owner
+  makes afterwards stops the filing from changing that task again.
+- **Cost limits.** A daily cap on calls, and what happens to tasks created once the cap
+  is reached.

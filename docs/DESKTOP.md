@@ -210,17 +210,34 @@ interface Transport {
   themeImageUrl(id: string): string;
 }
 
+type SignOutReason = "signed_out" | "expired";
+
 interface Session {
   readonly signedOut: boolean;
-  onSignedOut(cb: () => void): () => void;
+  /** null while signed in; the reason the session ended, fixed once set. */
+  readonly signOutReason: SignOutReason | null;
+  onSignedOut(cb: (reason: SignOutReason) => void): () => void;
   /** true when requests can go out, refreshing first if due; false after the signed-out flow ran. Throws when unreachable. */
   ensureFresh(): Promise<boolean>;
   /** Runs while the app is ready (the web's idle sign-out); returns a stop function. */
   watch(): () => void;
+  /** Ends the session as "expired" without the network (a saved deadline passed). */
+  expire(): void;
   /** Starts sign-in, returning to `returnTo` (a path and query) afterwards. */
   signIn(returnTo: string): void;
-  /** Ends the session; throws, still signed in, when the server refuses. */
+  /**
+   * Ends the session with reason "signed_out" and deletes local data. With no answer from
+   * the server it still does both and leaves the sign-out pending; throws, still signed in,
+   * only when the server answers with a refusal.
+   */
   signOut(): Promise<void>;
+  /** After an expiry: deletes local data, kept edits included, and asks the server to end the session. */
+  discardSaved(): Promise<void>;
+  /** A sign-out the server hasn't heard: the next start sends it before anything else. */
+  readonly signOutPending: boolean;
+  onSignOutPending(cb: () => void): () => void;
+  /** Sends the pending sign-out; true once nothing is pending, false when it got no answer. */
+  finishSignOut(): Promise<boolean>;
 }
 
 /** Small per-install settings (theme, client_id). Not secrets. Same method names as Storage. */
@@ -236,8 +253,26 @@ interface Host {
   openSocket(): SocketLike;            // the engine's existing type
   hiddenSocketCloseMs: number | null;  // a hidden page closes its socket after this long; null keeps it open
   prefs: Prefs | null;                 // null when the platform has none
-  storage: SyncStorage;                // one the host opens; see "Storage"
+  /** Opens this account's storage once per page; rejects when there is nothing to open. See "Storage". */
+  openStorage(): Promise<OpenedStorage>;
 }
+
+interface OpenedStorage {
+  storage: SyncStorage;
+  saved: StoredAccount;          // what was on disk when it opened; empty for a new database
+  offline: boolean;              // opened from a stored key, with no network answer yet
+  keyCheck: Promise<KeyCheck>;   // the stored key and server against the network; pending while offline
+  recheck(): Promise<KeyCheck>;  // runs the check again (call it when the network returns)
+  acknowledgeWrongServer(): void; // ends the write refusal after a wrong_server switch
+  close(): Promise<void>;        // hands the database to another tab, keeping what is stored
+}
+
+type KeyCheck =
+  | { status: "unchecked"; cause?: "network" | "server" }
+  | { status: "same" }
+  | { status: "rekeyed" }     // new sign-in to the same server: outbox re-keyed, rows dropped
+  | { status: "wrong_server"; from: string; to: string; unsent: number | null; switched: boolean }
+  | { status: "failed" };
 ```
 
 **These interfaces must not depend on the shell.** They name what the page needs, not
@@ -246,14 +281,18 @@ only `src/hosts/tauri` knows that Tauri exists. The reason is the Android fallba
 Tauri on Android proves too rough, the plan is Capacitor around the same web UI, which
 means a new native layer (Kotlin in place of the Rust shell) but the same page. That is
 only cheap if `src/app` and `src/sync` reach the shell solely through `Transport`,
-`Session`, `openSocket` and `SyncStorage`, so that a `src/hosts/capacitor` could
+`Session`, `openSocket` and `SyncStorage` (opened through `Host.openStorage`), so that a `src/hosts/capacitor` could
 implement them without a change above it.
 
 `api` keeps returning a `Response`, so the call sites in `loader.ts`, `editing.ts` and
 `remote.ts` don't change. The desktop implementation builds a `Response` from the
 command's status, headers and body.
 
-Three rules about sign-out hold for every host. `host.ts` states them too.
+Three rules about sign-out hold for every host. `host.ts` states them too. The session's
+end also carries a reason: `"signed_out"` is the person's own sign-out (the button, or
+another window's), which discards unsent edits and erases the storage, and `"expired"` is
+every other end (the server's answer, a passed deadline), which keeps the stored outbox
+for the next sign-in to the same server.
 
 1. **The host clears and seals the mirror first.** Before any `onSignedOut` listener
    runs, the host has called `store.clear()` and then `store.seal()` on the
@@ -267,8 +306,8 @@ Three rules about sign-out hold for every host. `host.ts` states them too.
    session. The outbox (`isSignedOut`), the loader and `remote.ts` stop on that error
    instead of retrying.
 3. **Signed out is final for the page.** `signedOut` never goes back to false, the
-   store can't be unsealed, the outbox stays stopped and `storage.erase()` can't be
-   undone. `signIn()` must therefore end in a fresh page load; on the desktop, a fresh
+   store can't be unsealed, the outbox stays stopped and, after `"signed_out"`,
+   `storage.erase()` can't be undone. `signIn()` must therefore end in a fresh page load; on the desktop, a fresh
    app state with new instances of all of these.
 
 The two hosts differ behind the interfaces in these ways:
@@ -409,12 +448,15 @@ them, as the web client's Sign out button does.
 
 ## Storage
 
-The web mirror and outbox live in memory, so closing the window loses unsent edits. The
-offline requirement needs both on disk. The storage interface lives in `src/sync` and
-uses host-free types only; the desktop implements it with SQLite through Rust commands,
-and the web keeps an in-memory implementation behind the same interface for now.
-Whether the web moves to IndexedDB is web milestone 5's decision. (The BFF already
-returns a per-session `data_key`, unused so far, for encrypting such a web store.)
+The offline requirement needs the mirror and the outbox on disk. The storage interface
+lives in `src/sync` and uses host-free types only; the desktop implements it with SQLite
+through Rust commands. The web has implemented it since milestone 5 as an encrypted
+IndexedDB database (`src/app/idb-storage.ts`, `crypt.ts`, `open-storage.ts`): one
+database per server, `potem-<server_id>`, with every value AES-GCM encrypted under a
+non-extractable key made from the BFF's per-session `data_key`, and bound to its record
+(`<store>:<key>` is the AES-GCM additional data). It runs the same
+`describeStorageContract` suite as `memoryStorage()`. The sections below describe the
+interface both implement; "Opening storage" describes the part that moved into the host.
 
 ```ts
 // workers/web/src/sync/storage.ts (as shipped; comments shortened)
@@ -454,9 +496,37 @@ interface SyncStorage {
 }
 ```
 
-`memoryStorage()` is the shipped implementation; `storage.contract.ts` is the suite every
-implementation runs. Phase 3 adds the reminder schedule to `Commit` (below), phase 4 a
-`kind` on `StoredAccount`, and phase 2 a `close()` where its database needs one.
+`memoryStorage()` and the web's IndexedDB storage are the shipped implementations;
+`storage.contract.ts` (`describeStorageContract`) is the suite every implementation runs.
+Phase 3 adds the reminder schedule to `Commit` (below) and phase 4 a `kind` on
+`StoredAccount`. Closing a database is not on `SyncStorage`: it is
+`OpenedStorage.close()`, which the host returns from `openStorage()`.
+
+### Opening storage
+
+`Host.openStorage()` is called once per page, before anything writes. It rejects when
+there is nothing to open (no stored key and no network, signed out, or an invalid
+server id), and the app then shows its sign-in or load-failure screen. What it returns
+(`OpenedStorage`, in `host.ts`) is the storage plus what the app needs to start from it:
+
+- `saved` is what was on disk, for the app to hydrate from before it contacts the server.
+  An offline open (`offline: true`) starts from a stored key with no network answer.
+- `keyCheck` settles once the stored key and server have been checked against the
+  network: `same`; `rekeyed` (a new sign-in to the same server: the outbox moved to the
+  new key and the rows, cursor, `complete` flag and saved deadlines were dropped, so
+  `saved` is stale);
+  `wrong_server` (the database belonged to another server: it was destroyed with its
+  unsent edits, counted in `unsent`, and the new server's database opened when
+  `switched`); `unchecked` (no answer); `failed` (the old key and data are kept for the
+  next start). After an offline open it stays pending, so the page calls `recheck()`
+  when the network returns instead of awaiting it.
+- `acknowledgeWrongServer()` ends the refusal of writes that follows a `wrong_server`
+  switch. The page calls it once it has dropped everything it showed or queued from the
+  old server.
+- `close()` hands the database to another tab (the web's one-active-tab rule) after
+  every call already made, keeping what is stored.
+
+The web's key is the BFF's per-session `data_key`; it never reaches `src/sync`.
 
 The rules this interface carries:
 
@@ -469,9 +539,10 @@ The rules this interface carries:
   cursor, then applies the page to `MirrorStore` (potem-apple HANDOFF, "Change feed").
   A full sync's clear goes in the same transaction as its first page, never alone: a
   crash between a separate clear and the first page would leave an empty database. A
-  pull interrupted during a full sync resumes from the stored cursor with `complete`
-  false, and the app shows the sync as still loading rather than presenting a partial
-  list as the whole.
+  pull interrupted during a full sync leaves `complete` false. The next start does not
+  resume from the stored cursor: it begins the full sync again from a null cursor, and
+  until it finishes the app shows the sync as still loading rather than presenting a
+  partial list as the whole.
 - **A 410 discards local data and runs a full sync.** Unsent mutations survive it, as
   they do in memory today ("pending edits survive a 410 resync"). The discard is the full
   sync's first commit with `reset: true`, which deletes rows and keeps mutations; there is
@@ -481,8 +552,8 @@ The rules this interface carries:
 - **Every feed row is stored,** whatever its kind: `theme_image` and `app_settings` rows
   too, so a restart shows the same app as the session before it.
 - **One database per account,** named after `server_id` from `GET /sync/info` (SYNC-API
-  section 14.2). The host opens it and hands the app one `SyncStorage` as `Host.storage`;
-  the app never asks for a database by id. `server_id` is a UUID today
+  section 14.2). The host opens it and hands the app one `SyncStorage` through
+  `Host.openStorage()`; the app never asks for a database by id. `server_id` is a UUID today
   (`IndexCore.syncInfo`); Rust still checks the name against `[A-Za-z0-9-]{1,64}` before
   using it in a path.
 - **Unsent mutations keep their ids across restarts.** The outbox writes a mutation with
@@ -677,13 +748,17 @@ When the window gains focus, the app pulls, as the web page does on `focus`
 - **Sign-in.** The web links to `/auth/login`. The desktop shows a sign-in screen with
   the server URL field and runs the flow above.
 - **Sign-out** removes the account and its database on the desktop (above). The web
-  clears memory only.
+  deletes its database and key, and keeps a sign-out the server didn't hear pending in
+  prefs until the next start online sends it, because the browser still holds the
+  session cookie.
 - **Idle timeout.** The web signs out after `idle_minutes` without activity, because a
   browser may be shared. The desktop has no idle sign-out: the Windows lock screen
   covers an unattended machine, and the refresh token's 14-day slide bounds a forgotten
   one.
-- **Leave-page warning.** The web asks before unloading while edits are unsent
-  (`beforeunload` in `main.tsx`). In phase 1 the desktop does the same on the window's
+- **Leave-page warning.** The web asks before unloading only when leaving would lose
+  something (`warnOnLeave` in `editing.ts`): an edit box holding unsaved text, an upload
+  the server hasn't answered, or an unsent edit storage doesn't hold yet (all unsent
+  edits, on memory storage). In phase 1 the desktop does the same on the window's
   close request, because its outbox is still in memory. From phase 2 unsent edits are on
   disk, so only an edit box holding unsaved text needs handling: on Quit the app asks
   open editors to save into the outbox, which they can do because the page is still
@@ -726,12 +801,11 @@ Changed in phase 0 from the sketches this document first held:
   for the instance.
 - Every feed row is stored whatever its kind, `theme_image` and `app_settings` included.
 - `themeImageUrl` and `meta`/`setMeta` are in now. `Commit.reminders` and `DueReminder`
-  (phase 3), `StoredAccount.kind` (phase 4) and `close()` wait for the phases that
-  define them.
+  (phase 3) and `StoredAccount.kind` (phase 4) wait for the phases that define them.
 - Attachments go through the host by id: `attachmentUrl`, `saveAttachment`,
   `previewAttachment`. There is no `openAttachment`.
 - `Prefs` keeps the `Storage` method names: `getItem`, `setItem`, `removeItem`.
-- `Host.storage` is one `SyncStorage` the host opens, not `storage(serverId)`.
+- `Host.openStorage()` returns one `SyncStorage` the host opens, not `storage(serverId)`.
 - A failed mutation write doesn't block sending; the outbox reports it and sends anyway.
   A restored `initial` outbox sends without user action.
 - `Session.watch()` carries the web's idle sign-out, and `hiddenSocketCloseMs: null`

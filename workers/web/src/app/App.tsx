@@ -4,24 +4,28 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import type { MirrorStore } from "../sync/store.ts";
 import { type Loader, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
-import { type TaskView, unsavedEditsText } from "./model.ts";
+import { type TaskView, signedOutLines } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { type Editing, flushWithin } from "./editing.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
-import { EditStatus } from "./views/Notice.tsx";
+import { EditStatus, type UpdateWatch } from "./views/Notice.tsx";
 import { ImagePreview } from "./views/ImagePreview.tsx";
+import { SignInControls } from "./views/SignIn.tsx";
 import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx";
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
-import { type Host, SignedOutError } from "./host.ts";
+import type { Host } from "./host.ts";
+import { type Connectivity, networkUp } from "./offline.ts";
+import { type StartState, type StorageGate, afterHello, createStart, reconnect, retryUnfinishedStart } from "./start.ts";
 
 export interface AppDeps {
   host: Host;
@@ -29,6 +33,16 @@ export interface AppDeps {
   loader: Loader;
   editing: Editing;
   appearance: Appearance;
+  /** The check that the saved data is this server's; the first pull waits for it. */
+  gate: StorageGate;
+  /** Whether the page can reach the server: the one source for the offline line and the file limits. */
+  connectivity: Connectivity;
+  /** What the last page dropped: edits a switch to another server discarded, uploads another tab's takeover lost. null when none. */
+  droppedText: string | null;
+  /** A new version of the app waiting to take over; the host's (the page's service worker). */
+  updates: UpdateWatch;
+  /** Edits are kept in storage, so they outlive a reload; false on memory storage. */
+  storageKeepsEdits: boolean;
 }
 
 export const AppContext = createContext<AppDeps | null>(null);
@@ -39,31 +53,64 @@ function useApp(): AppDeps {
   return deps;
 }
 
-type Status = "loading" | "signed_out" | "error" | "ready";
+type State = StartState | { status: "signed_out" };
+
+/** What the page shows until its tasks are there: also main.tsx's, while storage opens. */
+export function LoadingPage() {
+  return <p className="status-page">Loading your tasks…</p>;
+}
 
 export function App() {
-  const { host, loader } = useApp();
+  const { host, loader, gate, connectivity, editing } = useApp();
   const { session } = host;
-  const [status, setStatus] = useState<Status>(session.signedOut ? "signed_out" : "loading");
+  // Saved rows show at once; start.ts reaches the network after the first render.
+  const [state, setState] = useState<State>(() =>
+    session.signedOut ? { status: "signed_out" } : loader.hydrated() ? { status: "ready", offline: false } : { status: "loading" },
+  );
+  const status = state.status;
+  const offline = state.status === "ready" && state.offline;
 
-  useEffect(() => session.onSignedOut(() => setStatus("signed_out")), [session]);
+  useEffect(() => session.onSignedOut(() => setState({ status: "signed_out" })), [session]);
 
-  const start = useCallback(async () => {
-    setStatus("loading");
-    try {
-      if (!(await session.ensureFresh())) return; // onSignedOut has set the status
-      await loader.load();
-      if (!session.signedOut) setStatus("ready");
-    } catch (e) {
-      if (e instanceof SignedOutError || session.signedOut) return;
-      console.error("loading failed", e);
-      setStatus("error");
-    }
-  }, [session, loader]);
+  const starter = useMemo(
+    () => createStart({ session, loader, gate, report: (kind) => connectivity.reportPull(kind) }, setState),
+    [session, loader, gate, connectivity],
+  );
+  const start = useCallback(() => void starter.run(), [starter]);
 
   useEffect(() => {
-    void start();
+    start();
   }, [start]);
+
+  // After a failed pull, try again when the browser says the network is back
+  // or the window gains focus. A start that never finished runs again;
+  // a live page only pulls (reconnect); waiting edits go now either way. The
+  // push socket's hello does the same for a server that was down while the
+  // browser was online, and the online event also reconnects the socket at
+  // once (live.ts), so its hello retries even when the online event came
+  // before the network carried requests.
+  const offlineRef = useRef(offline);
+  offlineRef.current = offline;
+  const connection = useSyncExternalStore(connectivity.subscribe, connectivity.state);
+  const unreachable = offline || connection !== "online";
+  useEffect(() => {
+    if (!unreachable) return;
+    const retry = () =>
+      reconnect({ startUnfinished: offlineRef.current, start, reload: () => loader.reload(), flush: () => editing.outbox.flush() });
+    window.addEventListener("online", retry);
+    window.addEventListener("focus", retry);
+    return () => {
+      window.removeEventListener("online", retry);
+      window.removeEventListener("focus", retry);
+    };
+  }, [unreachable, start, loader, editing]);
+
+  // A start that failed while the browser still says it's online gets no
+  // online event: try it again every 30 s while visible, until it finishes.
+  useEffect(() => {
+    if (!offline) return;
+    return retryUnfinishedStart(starter, document, () => offlineRef.current);
+  }, [offline, starter]);
 
   useEffect(() => {
     if (status !== "ready") return;
@@ -82,21 +129,29 @@ export function App() {
       },
       random: Math.random,
       log: (e) => console.warn("push", e),
+      onHello: () => afterHello({ startUnfinished: offlineRef.current, start, flush: () => editing.outbox.flush() }),
+      online: window,
     });
     return () => {
       stopActivity();
       stopFocus();
       stopLive();
     };
-  }, [status, host, session, loader]);
+  }, [status, host, session, loader, start, editing]);
 
   switch (status) {
     case "loading":
-      return <p className="status-page">Loading your tasks…</p>;
+      return <LoadingPage />;
     case "signed_out":
       return <SignedOut />;
     case "error":
-      return <LoadFailed onRetry={() => void start()} onSignOut={() => session.signOut()} />;
+      // Storage that can't be used on this page is tried again by a page load.
+      return (
+        <LoadFailed
+          onRetry={state.reload ? () => window.location.reload() : start}
+          onSignOut={() => session.signOut()}
+        />
+      );
     case "ready":
       return <Ready />;
   }
@@ -132,18 +187,51 @@ function LoadFailed({ onRetry, onSignOut }: { onRetry: () => void; onSignOut: ()
   );
 }
 
-function SignedOut() {
+export function SignedOut() {
   const { host, editing } = useApp();
+  const { session } = host;
   const returnTo = window.location.pathname + window.location.search;
-  // Sign-out drops edits the server hadn't received (editing.ts).
-  const unsaved = unsavedEditsText(editing.discarded());
+  // After an expiry the edits wait in storage for the next sign-in
+  // (editing.ts); Sign out here deletes them instead.
+  const [discard, setDiscard] = useState<"no" | "running" | "done" | "failed">("no");
+  const expired = session.signOutReason === "expired";
+  const lines = signedOutLines({
+    reason: session.signOutReason,
+    lapsedEdits: editing.lapsedEdits(),
+    droppedUploads: editing.droppedUploads(),
+    discarded: editing.discarded(),
+    discardedSaved: discard === "done",
+  });
   return (
     <main className="status-page">
       <h1>Potem</h1>
-      {unsaved && <p>{unsaved}</p>}
-      <button type="button" className="text-button link" onClick={() => host.session.signIn(returnTo)}>
-        Sign in
-      </button>
+      {lines.map((line) => (
+        <p key={line}>{line}</p>
+      ))}
+      <SignInControls session={session} returnTo={returnTo} />
+      {expired && discard !== "done" && (
+        <>
+          {" "}
+          <button
+            type="button"
+            className="text-button link"
+            disabled={discard === "running"}
+            onClick={() => {
+              setDiscard("running");
+              session.discardSaved().then(
+                () => setDiscard("done"),
+                (e: unknown) => {
+                  console.error("sign-out failed", e);
+                  setDiscard("failed");
+                },
+              );
+            }}
+          >
+            {discard === "running" ? "Signing out…" : "Sign out"}
+          </button>
+        </>
+      )}
+      {discard === "failed" && <p className="small">Sign-out didn't finish. Try again.</p>}
     </main>
   );
 }
@@ -160,7 +248,8 @@ function useRoute(): Route {
  * list, with a back control on each.
  */
 function Ready() {
-  const { host, store, loader, editing, appearance } = useApp();
+  const { host, store, loader, editing, appearance, droppedText, connectivity, updates, storageKeepsEdits } = useApp();
+  const online = networkUp(useSyncExternalStore(connectivity.subscribe, connectivity.state));
   const { session, transport } = host;
   const route = useRoute();
   const today = useToday(loader);
@@ -287,6 +376,7 @@ function Ready() {
             myDay={myDay}
             stepOrder={canReorderSteps(loader.info())}
             uploads={uploads}
+            online={online}
           />
         ) : (
           <TaskDetail
@@ -302,6 +392,7 @@ function Ready() {
             myDay={myDay}
             stepOrder={canReorderSteps(loader.info())}
             uploads={uploads}
+            online={online}
             onDeleted={closeTask}
           />
         ))}
@@ -314,7 +405,7 @@ function Ready() {
           onClose={() => setPreview(null)}
         />
       )}
-      <EditStatus outbox={editing.outbox} notices={editing.notices} />
+      <EditStatus outbox={editing.outbox} notices={editing.notices} connectivity={connectivity} message={droppedText} update={updates} stored={storageKeepsEdits} />
     </div>
   );
 }

@@ -13,7 +13,18 @@ const HOSTS_DIR = "workers/web/src/hosts";
 const withoutExtension = (path: string) => path.replace(/\.(tsx?|jsx?|mjs)$/, "");
 
 /** The web host. Relative to the app directory. */
-const WEB_HOST_FILES = new Set(["./api.ts", "./session.ts", "./download.ts", "./web-host.ts", "./main.tsx"]);
+const WEB_HOST_FILES = new Set([
+  "./api.ts",
+  "./session.ts",
+  "./download.ts",
+  "./web-host.ts",
+  "./main.tsx",
+  "./crypt.ts",
+  "./idb-storage.ts",
+  "./open-storage.ts",
+  "./active-tab.ts",
+  "./sw-register.ts",
+]);
 const WEB_HOST_MODULES = new Set([...WEB_HOST_FILES].map((f) => withoutExtension(`${APP_DIR}/${f.slice(2)}`)));
 
 const appFiles = import.meta.glob(
@@ -136,6 +147,8 @@ describe("host boundary checker", () => {
     },
     { label: "imports download.ts", src: `import { openAttachment } from "./download.ts";`, bad: true },
     { label: "imports web-host.ts", src: `import { createWebHost } from "./web-host.ts";`, bad: true },
+    { label: "imports crypt.ts", src: `import { seal } from "./crypt.ts";`, bad: true },
+    { label: "imports idb-storage without an extension", src: `import { openAccountDb } from "./idb-storage";`, bad: true },
     { label: "imports a host", src: `import x from "../hosts/cloudflare/worker.ts";`, bad: true },
     { label: "dynamic import of api.ts", src: `const m = await import("./api.ts");`, bad: true },
     { label: "imports api without an extension", src: `import { createBffFetch } from "./api";`, bad: true },

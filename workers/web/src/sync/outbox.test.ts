@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Mutation, MutationResult, SendResult } from "./mutation";
 import { type OutboxDeps, createOutbox } from "./outbox";
 import { type Commit, type SyncStorage, memoryStorage } from "./storage";
@@ -691,6 +691,62 @@ describe("outbox", () => {
   });
 });
 
+describe("outbox halt", () => {
+  it("halt stops the outbox and writes nothing", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    h.outbox.enqueue(edit("t1"));
+    h.outbox.enqueue(edit("t2"));
+    await settle();
+    const commitsBefore = r.commits.length;
+    const notified = vi.fn();
+    h.outbox.subscribe(notified);
+    expect(h.outbox.halt()).toBe(2);
+    expect(h.outbox.pending()).toEqual([]);
+    expect(h.outbox.unsent()).toEqual([]);
+    expect(notified).toHaveBeenCalled();
+    await h.clock.tick(120_000);
+    await h.outbox.flush();
+    expect(h.sent).toEqual([]);
+    expect(r.commits).toHaveLength(commitsBefore);
+    expect((await r.inner.load()).outbox).toHaveLength(2);
+  });
+});
+
+describe("outbox stored()", () => {
+  it("resolves once every write issued before it, halted ones included, has reached storage", async () => {
+    const inner = memoryStorage();
+    const gates: Array<() => void> = [];
+    // Each commit waits until the test lets it go, as a slow database would.
+    const storage: Pick<SyncStorage, "commit"> = {
+      commit: (c) => new Promise<void>((resolve) => gates.push(() => void inner.commit(c).then(resolve))),
+    };
+    const h = harness(undefined, { storage });
+    h.outbox.enqueue(edit("t1"));
+    h.outbox.enqueue(edit("t2"));
+    h.outbox.halt();
+    let done = false;
+    const all = h.outbox.stored().then(() => (done = true));
+    await settle();
+    expect(done).toBe(false);
+    gates.shift()!();
+    await settle();
+    expect(done).toBe(false);
+    gates.shift()!();
+    await all;
+    expect((await inner.load()).outbox.map((m) => m.mutation.id)).toEqual(["m-1", "m-2"]);
+  });
+
+  it("an edit enqueued after halt is in storage once stored() resolves", async () => {
+    const r = recording();
+    const h = harness(undefined, { storage: r.storage });
+    h.outbox.halt();
+    h.outbox.enqueue(edit("t1"));
+    await h.outbox.stored();
+    expect((await r.inner.load()).outbox.map((m) => [m.mutation.id, m.state])).toEqual([["m-1", "unsent"]]);
+  });
+});
+
 describe("outbox storage", () => {
   it("enqueue writes the mutation as unsent with its id and at", async () => {
     const r = recording();
@@ -945,5 +1001,72 @@ describe("outbox storage", () => {
     expect(h.pulls()).toBe(1);
     expect(h.outbox.pending()).toEqual([]);
     expect(await stored(r.inner)).toEqual([]);
+  });
+});
+
+describe("ready", () => {
+  it("a send run waits for ready(): nothing is sent until it resolves, and the edit is stored at once", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const ready = vi.fn(() => gate);
+    const r = recording();
+    const h = harness(undefined, { ready, storage: r.storage });
+    h.outbox.enqueue({ op: "task.update", sid: "t1", fields: { title: "a" } });
+    await h.clock.tick(300);
+    expect(ready).toHaveBeenCalled();
+    expect(h.sent).toEqual([]);
+    expect(await stored(r.inner)).toEqual([["m-1", "unsent"]]);
+    open();
+    await settle();
+    expect(h.sent).toEqual([["m-1"]]);
+  });
+
+  it("a halt while waiting for ready() sends nothing once it resolves", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const h = harness(undefined, { ready: () => gate });
+    h.outbox.enqueue({ op: "task.update", sid: "t1", fields: { title: "a" } });
+    await h.clock.tick(300);
+    h.outbox.halt();
+    open();
+    await settle();
+    expect(h.sent).toEqual([]);
+  });
+});
+
+describe("unsaved", () => {
+  it("counts unsent edits until their storage write lands, and keeps those whose write failed", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let fail = false;
+    const storage: Pick<SyncStorage, "commit"> = {
+      async commit() {
+        await held;
+        if (fail) throw new Error("quota");
+      },
+    };
+    const h = harness((b) => new Error(`offline ${b.length}`), { storage, onStorageError: () => {} });
+    h.outbox.enqueue(edit("t1"));
+    expect(h.outbox.unsaved()).toBe(1);
+    release();
+    await settle();
+    expect(h.outbox.unsaved()).toBe(0);
+    fail = true;
+    h.outbox.enqueue(edit("t2"));
+    await settle();
+    expect(h.outbox.unsaved()).toBe(1);
+  });
+
+  it("an edit that leaves the queue is no longer unsaved, and restored edits never are", async () => {
+    const storage: Pick<SyncStorage, "commit"> = { commit: () => Promise.reject(new Error("quota")) };
+    const restored = { id: "old-1", at: "2026-11-26T09:00:00.000Z", op: "task.update" as const, sid: "t9", fields: { title: "x" } };
+    const h = harness(undefined, { storage, onStorageError: () => {}, initial: [{ mutation: restored, state: "unsent" }] });
+    expect(h.outbox.unsaved()).toBe(0);
+    h.outbox.enqueue(edit("t1"));
+    await settle();
+    expect(h.outbox.unsaved()).toBe(1);
+    await h.outbox.flush();
+    expect(h.outbox.unsent()).toEqual([]);
+    expect(h.outbox.unsaved()).toBe(0);
   });
 });

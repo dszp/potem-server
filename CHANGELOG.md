@@ -7,9 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Web: a text note that looks like Markdown shows formatted (headings, lists, quotes, code, bold,
+  italic, links), as in the Mac app, with a switch to plain text that this browser remembers. Note
+  content never renders as HTML, and images show as their alt text.
+- Web: Add Dated Line puts `- YYYY-MM-DD - ` at the top of a note, with the cursor after it.
+
+### Fixed
+- Web: a long note no longer runs past the bottom of its card in the task pane.
+
+## [0.22.0] – 2026-11-30
+
+### Added
+- Sync API and MCP: a task's body can be written as HTML. `task.create` and `task.update` take
+  `body: { "type": "html", "content": … }`, and `create_task` and `update_task` take `body_type: "html"`; the server
+  sends the type to Graph, so the note stays formatted in To Do. Before, every body was written as text, so an HTML
+  note saved through the server lost its formatting. New capability `html_body`.
+
+### Fixed
+- Web client: a sign-out is complete only when the BFF confirms it (204, or 401 `signed_out`); a redirect or another
+  page's 200 now leaves it pending like a sign-out with no answer. Sign out after an expired session deletes this
+  device's data before waiting on the request. The manifest is fetched with credentials, so the app installs behind
+  Cloudflare Access.
+- Web client: Sign out marks the sign-out pending before its request goes out, so closing the tab mid-request can't
+  leave the next visit signed in; a refusal clears it. Sign out on a page whose session already expired discards what
+  the expiry kept.
+- Web client: when the network comes back, edits made offline go out within seconds instead of after a backoff of
+  up to 30 s. The browser's online event reconnects the push socket at once (retrying at 1, 2, 4 s if the network
+  isn't carrying requests yet), and the server's hello, a regained focus and the online event each send waiting
+  edits.
+
 ## [0.21.2] – 2026-11-29
 
 ### Added
+- Web client: it now starts from saved data and keeps working offline. Tasks, lists and unsent edits are
+  stored in the browser in an encrypted IndexedDB database (one per server, sealed with a key made from the
+  session; the stored key can't be exported, though page script reads the key in the session answer while
+  the session is live). Reloading shows the saved tasks before the server answers, and an edit made offline
+  is kept and sent when the connection returns, with an offline line and a count of waiting edits. Signing
+  out deletes the database and its key, also when offline (the sign-out is then sent the next time the page
+  starts online); a session that merely expires keeps the unsent edits until the next sign-in to the same
+  server, or until Sign out on the expired screen, and signing in to a different server discards them. An
+  offline start past the saved session deadlines shows no tasks until the session answers. Only one tab is active at a time ("Potem is open in another tab",
+  with Use here to move to this one), and the app installs as a PWA whose service worker serves the app
+  shell with no network and never handles sign-in or API requests.
 - **The server logs each sync mutation.** `POST /api/v1/sync/mutations` writes one `mutation`
   log line per mutation with its `op`, `mutation_id`, `sid`, `status` and `error`, so what a
   client sent can be read back from the Workers logs. It logs no field values and not who
