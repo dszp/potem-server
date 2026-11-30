@@ -30,7 +30,8 @@ export type MdBlock =
 // The Apple app's Markdown.looks patterns (cases in note-fixtures.json), made
 // linear: [ \t]* for \s* (which crossed line breaks, rescanning every blank
 // line from each line start), and a link label that stops at "[" (else each "["
-// rescans to the line's end). Both match the same notes.
+// rescans to the line's end), and a url that stops at brackets and parens
+// (else "[a](" repeated backtracks from every "["). They match the same notes.
 const LOOKS = [
   /^#{1,6} \S/m, // heading
   /^[ \t]*[-*+] \S/m, // bullet
@@ -39,7 +40,7 @@ const LOOKS = [
   /^```/m, // code fence
   /\*\*[^*\n]+\*\*/, // bold
   /`[^`\n]+`/, // inline code
-  /\[[^[\]\n]+\]\([^)\s]+\)/, // link
+  /\[[^[\]\n]+\]\([^()[\]\s]+\)/, // link (the url stops at brackets and parens, as linkAt's does)
 ];
 
 /** Whether a note uses Markdown enough to be worth formatting. Plain notes stay plain. */
@@ -197,6 +198,7 @@ const WORD = /[\p{L}\p{N}]/u;
 const SPACE = /\s/;
 const MAX_URL = 2048;
 const MAX_NEST = 8;
+const MAX_TICKS = 16;
 
 /**
  * One line's inline content. A single left-to-right pass; each search for a
@@ -237,6 +239,13 @@ function inline(s: string, inLink: boolean, nest: number): MdInline[] {
     if (c === "`") {
       let n = 1;
       while (s[i + n] === "`") n++;
+      // A run longer than any fence people type is text: each run length costs
+      // one search of the line, so lengths are bounded to keep that linear.
+      if (n > MAX_TICKS) {
+        plain += "`".repeat(n);
+        i += n;
+        continue;
+      }
       const fence = "`".repeat(n);
       const close = find(fence, i + n, () => codeClose(s, i + n, fence));
       if (close !== -1) {

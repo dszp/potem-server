@@ -1024,6 +1024,9 @@ export function NoteEditor({ text, onSave }: { text: string; onSave: (text: stri
     caret.current = at;
     opening.current = value;
     session.open(text);
+    // A box opened with a dated line already holds an edit: count it, so it is
+    // saved if the box closes without a blur and the leave warning counts it.
+    if (value !== text) session.type(value);
     setEditing(true);
   };
   const addDatedLine = () => {
@@ -1042,11 +1045,15 @@ export function NoteEditor({ text, onSave }: { text: string; onSave: (text: stri
   const datedLineButton = (
     <button
       type="button"
-      className="icon-button"
+      className="icon-button note-dated-line"
       aria-label="Add Dated Line"
       title="Add Dated Line"
       // Keeps the box focused, so pressing this doesn't end the edit first.
       onMouseDown={(e) => e.preventDefault()}
+      // Reached from the box by keyboard, the box stayed open; leaving to anything but the box ends the edit.
+      onBlur={(e) => {
+        if (editing && box.current && e.relatedTarget !== box.current) finish(true, box.current.value);
+      }}
       onClick={(e) => {
         e.stopPropagation();
         addDatedLine();
@@ -1075,7 +1082,11 @@ export function NoteEditor({ text, onSave }: { text: string; onSave: (text: stri
             }
           }}
           onChange={(e) => session.type(e.currentTarget.value)}
-          onBlur={(e) => finish(true, e.currentTarget.value)}
+          onBlur={(e) => {
+            // Tabbing to Add Dated Line keeps the box open; its click adds the line and refocuses.
+            if (e.relatedTarget instanceof Element && e.relatedTarget.closest(".note-dated-line")) return;
+            finish(true, e.currentTarget.value);
+          }}
         />
         <div className="note-buttons">{datedLineButton}</div>
       </section>

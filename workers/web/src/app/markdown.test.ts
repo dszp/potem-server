@@ -130,6 +130,12 @@ describe("parseMarkdown inline", () => {
     expect(inline("a * b and snake_case_name")).toEqual([text("a * b and snake_case_name")]);
   });
 
+  it("reads a run of more than 16 backticks as text", () => {
+    const run = "`".repeat(17);
+    // Not at the start of a line, where three backticks open a fence.
+    expect(inline(`a ${run}x${run}`)).toEqual([text(`a ${run}x${run}`)]);
+  });
+
   it("reads inline code, with nothing parsed inside", () => {
     expect(inline("run `a **b**` now")).toEqual([text("run "), { kind: "code", text: "a **b**" }, text(" now")]);
   });
@@ -186,6 +192,8 @@ describe("parseMarkdown cost", () => {
     ["deep quotes", () => parseMarkdown("> ".repeat(10_000) + "deep")],
     ["a heading of whitespace", () => parseMarkdown("# " + " \t".repeat(50_000) + "x")],
     ["looks: many [", () => looksLikeMarkdown("[".repeat(100_000))],
+    ["looks: [a]( repeated", () => looksLikeMarkdown("[a](".repeat(50_000))],
+    ["backtick runs of every length", () => parseMarkdown(Array.from({ length: 500 }, (_, k) => "a" + "`".repeat(k + 1)).join(""))],
     ["looks: many line breaks", () => looksLikeMarkdown("\n".repeat(100_000) + "x")],
     ["looks: many spaces", () => looksLikeMarkdown(" ".repeat(100_000) + "x")],
   ];
