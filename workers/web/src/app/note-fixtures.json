@@ -1,0 +1,30 @@
+{
+  "_comment": "Cases shared with the Apple app's Markdown.looks and NoteText.addingDatedLine, so a note reads and edits the same in both.",
+  "datedLine": [
+    { "name": "empty note", "note": "", "today": "2026-11-30", "text": "- 2026-11-30 - ", "caret": 15 },
+    { "name": "existing note", "note": "Old", "today": "2026-11-30", "text": "- 2026-11-30 - \n\nOld", "caret": 15 },
+    { "name": "leading line breaks dropped", "note": "\n\r\nOld", "today": "2026-11-30", "text": "- 2026-11-30 - \n\nOld", "caret": 15 },
+    { "name": "earlier dated line", "note": "- 2026-11-29 - x\n\nBody", "today": "2026-11-30", "text": "- 2026-11-30 - \n\n- 2026-11-29 - x\n\nBody", "caret": 15 }
+  ],
+  "looks": [
+    { "text": "# Heading", "looks": true },
+    { "text": "###### Six", "looks": true },
+    { "text": "- a", "looks": true },
+    { "text": "  * a", "looks": true },
+    { "text": "+ a", "looks": true },
+    { "text": "1. a", "looks": true },
+    { "text": "2) a", "looks": true },
+    { "text": "> quote", "looks": true },
+    { "text": "```\ncode\n```", "looks": true },
+    { "text": "a **b** c", "looks": true },
+    { "text": "a `b` c", "looks": true },
+    { "text": "[a](https://x.example)", "looks": true },
+    { "text": "intro\n- item", "looks": true },
+    { "text": "plain\ntext", "looks": false },
+    { "text": "#nospace", "looks": false },
+    { "text": "-nospace", "looks": false },
+    { "text": "**\n**", "looks": false },
+    { "text": "a * b", "looks": false },
+    { "text": "", "looks": false }
+  ]
+}
