@@ -25,7 +25,7 @@ import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 import type { Host } from "./host.ts";
 import { type Connectivity, networkUp } from "./offline.ts";
-import { type StartState, type StorageGate, createStart, reconnect, retryUnfinishedStart } from "./start.ts";
+import { type StartState, type StorageGate, afterHello, createStart, reconnect, retryUnfinishedStart } from "./start.ts";
 
 export interface AppDeps {
   host: Host;
@@ -61,7 +61,7 @@ export function LoadingPage() {
 }
 
 export function App() {
-  const { host, loader, gate, connectivity } = useApp();
+  const { host, loader, gate, connectivity, editing } = useApp();
   const { session } = host;
   // Saved rows show at once; start.ts reaches the network after the first render.
   const [state, setState] = useState<State>(() =>
@@ -84,22 +84,26 @@ export function App() {
 
   // After a failed pull, try again when the browser says the network is back
   // or the window gains focus. A start that never finished runs again;
-  // a live page only pulls (reconnect). The push socket's hello does the
-  // same for a server that was down while the browser was online.
+  // a live page only pulls (reconnect); waiting edits go now either way. The
+  // push socket's hello does the same for a server that was down while the
+  // browser was online, and the online event also reconnects the socket at
+  // once (live.ts), so its hello retries even when the online event came
+  // before the network carried requests.
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
   const connection = useSyncExternalStore(connectivity.subscribe, connectivity.state);
   const unreachable = offline || connection !== "online";
   useEffect(() => {
     if (!unreachable) return;
-    const retry = () => reconnect({ startUnfinished: offlineRef.current, start, reload: () => loader.reload() });
+    const retry = () =>
+      reconnect({ startUnfinished: offlineRef.current, start, reload: () => loader.reload(), flush: () => editing.outbox.flush() });
     window.addEventListener("online", retry);
     window.addEventListener("focus", retry);
     return () => {
       window.removeEventListener("online", retry);
       window.removeEventListener("focus", retry);
     };
-  }, [unreachable, start, loader]);
+  }, [unreachable, start, loader, editing]);
 
   // A start that failed while the browser still says it's online gets no
   // online event: try it again every 30 s while visible, until it finishes.
@@ -125,16 +129,15 @@ export function App() {
       },
       random: Math.random,
       log: (e) => console.warn("push", e),
-      onHello: () => {
-        if (offlineRef.current) start();
-      },
+      onHello: () => afterHello({ startUnfinished: offlineRef.current, start, flush: () => editing.outbox.flush() }),
+      online: window,
     });
     return () => {
       stopActivity();
       stopFocus();
       stopLive();
     };
-  }, [status, host, session, loader, start]);
+  }, [status, host, session, loader, start, editing]);
 
   switch (status) {
     case "loading":

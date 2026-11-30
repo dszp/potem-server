@@ -264,6 +264,51 @@ describe("push client", () => {
     expect(h.clock.waiting()).toEqual([1000]);
   });
 
+  describe("retryNow", () => {
+    it("connects at once during a backoff, and starts the backoff again from 1 s", async () => {
+      const h = harness();
+      h.push.start();
+      for (let i = 0; i < 6; i++) await failAndReconnect(h);
+      h.last().opened();
+      h.last().closed(1006);
+      expect(h.clock.waiting()).toEqual([30_000]);
+      h.push.retryNow();
+      expect(h.sockets).toHaveLength(8);
+      expect(h.clock.waiting()).toEqual([10_000]); // only the liveness watchdog
+      h.last().closed(1006);
+      expect(h.clock.waiting()).toEqual([1000]);
+    });
+
+    it("does nothing while a socket is connecting or open, or after stop", async () => {
+      const h = harness();
+      h.push.start();
+      h.push.retryNow(); // connecting
+      expect(h.sockets).toHaveLength(1);
+      h.last().opened();
+      h.last().hello();
+      h.push.retryNow(); // open
+      expect(h.sockets).toHaveLength(1);
+      h.push.stop();
+      h.push.retryNow();
+      expect(h.sockets).toHaveLength(1);
+      expect(h.clock.waiting()).toEqual([]);
+    });
+
+    it("does nothing while a session check runs", async () => {
+      const h = harness();
+      let answer!: (a: "ok") => void;
+      h.answerChecks(() => new Promise((r) => (answer = r)));
+      h.push.start();
+      h.last().opened();
+      h.last().closed(4001);
+      h.push.retryNow();
+      expect(h.sockets).toHaveLength(1);
+      answer("ok");
+      await settle();
+      expect(h.sockets).toHaveLength(2);
+    });
+  });
+
   describe("liveness", () => {
     it("closes with 4000 and backs off when the transport doesn't open within 10 s", async () => {
       const h = harness();
