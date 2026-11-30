@@ -56,6 +56,7 @@ const CAPABILITIES = {
   attachment_upload: true,
   attachment_cache: false,
   theme_images: false,
+  html_body: true,
   push: "none",
   source: "graph",
 };

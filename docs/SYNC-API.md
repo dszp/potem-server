@@ -914,6 +914,13 @@ reference (`list_id`, `task_id`) on anything but a create or `task.move`, makes 
 mutation `rejected` with `unknown_fields:<names>`. The server finds the parent of an
 existing step or link from its `sid`.
 
+A task's `body` is written in the feed's shape, `{ "type": "text" | "html", "content": … }`,
+or as a plain string, which is text. `null` clears it. The server sends the type to Graph
+as the body's `contentType`, so an HTML body stays HTML in To Do. Any other `type` is
+`rejected` with `invalid_field:body`. A text write replaces an HTML body with that text,
+so a client that edits part of an HTML note sends the whole note back as `html`. Needs
+`capabilities.html_body`; an older server rejects an HTML body.
+
 Steps nobody has dragged have no order value (`order: null` in the feed), and the app
 shows them oldest first, below any ordered steps. Before a `step.reorder`, the server
 gives every other unordered step of that task an order value in that shown order, so
@@ -1735,7 +1742,7 @@ to build now:
                       "list_appearance": true, "list_appearance_write": true,
                       "attachment_download": true, "attachment_upload": true,
                       "attachment_cache": true, "theme_images": true,
-                      "push": "websocket",
+                      "html_body": true, "push": "websocket",
                       "source": "graph" },
     "link_rules_rev": "9f2c4e01a7b3d5e6",
     "timezone": "America/New_York"
@@ -1753,7 +1760,8 @@ to build now:
   Exchange Online scope has no My Day, no step order and no list appearance
   (`my_day_due_today`: `myday.reorder` takes open tasks due today and `myday.remove`
   takes `postponed_day`, section 5.2; `list_appearance`: sidebar groups, order and theme in the feed, section 10.4;
-  `list_appearance_write`: changing them, section 5.2), and a deployment whose
+  `list_appearance_write`: changing them, section 5.2; `html_body`: `task.create` and
+  `task.update` take a body of type `html`, section 5.2), and a deployment whose
   Microsoft account can't receive Graph change notifications has slower push. The
   app hides or degrades features per account instead of assuming every server is the
   same.

@@ -238,11 +238,18 @@ export async function runSyncMutationRouteChecks(
     patchesBefore,
   ]);
 
-  // A field the API can't take as given is rejected, not sent.
-  const [badField] = await batch("html body", [
-    { id: "m-html", at: at(1_000), op: "task.update", sid: TASK, fields: { body: { type: "html", content: "<b>x</b>" } } },
+  // An HTML body goes to Graph as HTML.
+  const [html] = await batch("html body", [
+    { id: "m-html", at: at(30_000), op: "task.update", sid: TASK, fields: { body: { type: "html", content: "<b>x</b>" } } },
   ]);
-  expect(["html body", badField.status, badField.error]).toEqual(["html body", "rejected", "invalid_field:body"]);
+  const htmlPatch = graphCalls.filter((c) => c.method === "PATCH" && c.url === `${G}/L1/tasks/GT1`).at(-1)!;
+  expect(["html body", html.status, htmlPatch.body]).toEqual(["html body", "applied", { body: { content: "<b>x</b>", contentType: "html" } }]);
+
+  // A field the API can't take as given is rejected, not sent.
+  const [badField] = await batch("rtf body", [
+    { id: "m-rtf", at: at(25_000), op: "task.update", sid: TASK, fields: { body: { type: "rtf", content: "x" } } },
+  ]);
+  expect(["rtf body", badField.status, badField.error]).toEqual(["rtf body", "rejected", "invalid_field:body"]);
 
   // A step and a link, created then edited at once: each is addressable by
   // its sid as soon as its create is applied.

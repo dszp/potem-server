@@ -86,6 +86,12 @@ describe("standalone mode MCP (node)", () => {
     const updated = await call("update_task", { list: "Errands", task_id: taskId, title: "Buy stamps and envelopes", status: "completed" });
     expect(updated).toMatchObject({ isError: false, result: { ok: true, task: { id: taskId, title: "Buy stamps and envelopes", status: "completed" } } });
     expect(core.syncTask(taskId)?.data).toMatchObject({ title: "Buy stamps and envelopes", status: "completed" });
+    const html = await call("update_task", { list: "Errands", task_id: taskId, body: "<p>Post <b>office</b></p>", body_type: "html" });
+    expect(html).toMatchObject({ isError: false, result: { ok: true, task: { body: { content: "<p>Post <b>office</b></p>", contentType: "html" } } } });
+    expect(core.syncTask(taskId)?.data).toMatchObject({ body: { type: "html", content: "<p>Post <b>office</b></p>" } });
+    // The search index holds the plain text, not the markup.
+    expect((await call("search_tasks", { query: "office" })).result).toMatchObject({ ok: true, count: 1 });
+    expect((await call("search_tasks", { query: "b" })).result).toMatchObject({ ok: true, count: 0 });
     expect(fetched).toEqual([]);
   });
 

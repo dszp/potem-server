@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Sync API and MCP: a task's body can be written as HTML. `task.create` and `task.update` take
+  `body: { "type": "html", "content": … }`, and `create_task` and `update_task` take `body_type: "html"`; the server
+  sends the type to Graph, so the note stays formatted in To Do. Before, every body was written as text, so an HTML
+  note saved through the server lost its formatting. New capability `html_body`.
+
 ### Fixed
 - Web client: a sign-out is complete only when the BFF confirms it (204, or 401 `signed_out`); a redirect or another
   page's 200 now leaves it pending like a sign-out with no answer. Sign out after an expired session deletes this

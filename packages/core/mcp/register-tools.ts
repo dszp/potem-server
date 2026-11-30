@@ -1064,7 +1064,11 @@ class ToDoTools implements TokenProvider {
           body: z
             .string()
             .optional()
-            .describe("Task body/notes as plain text. Sent to Graph as contentType 'text'."),
+            .describe("Task body/notes. Plain text unless body_type is 'html'."),
+          body_type: z
+            .enum(["text", "html"])
+            .optional()
+            .describe("The body's content type, sent to Graph as contentType. Defaults to 'text'. With 'html', To Do shows the body as formatted HTML."),
           due: z
             .string()
             .optional()
@@ -1122,7 +1126,11 @@ class ToDoTools implements TokenProvider {
           body: z
             .string()
             .optional()
-            .describe("New body/notes as plain text. Sent as contentType 'text'."),
+            .describe("New body/notes, replacing the whole body. Plain text unless body_type is 'html'."),
+          body_type: z
+            .enum(["text", "html"])
+            .optional()
+            .describe("The new body's content type, sent to Graph as contentType. Defaults to 'text', which turns an HTML body into plain text: pass 'html' to keep it HTML. Ignored without body."),
           due: z
             .string()
             .nullable()

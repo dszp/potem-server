@@ -11,6 +11,7 @@ import { toGraphDate, toGraphDateTime, zonedWallTimeToUtc } from "../util/dates"
 import type { PatternedRecurrence } from "../graph/types";
 import { nextOccurrence } from "../standalone/recurrence";
 import { bareDate } from "./change-feed";
+import { stripHtml } from "../util/html";
 
 // What a client may set on a task: the update input without its addressing.
 export type TaskFields = Omit<UpdateTaskInput, "list_id" | "task_id" | "if_match">;
@@ -133,9 +134,12 @@ function taskColumns(
   };
   if (fields.title !== undefined) cols.title = fields.title;
   if (fields.body !== undefined) {
+    // Stored as the Graph mapper stores a body: its type, and the plain text
+    // the search index reads.
+    const type = fields.body_type ?? "text";
     cols.body_content = fields.body;
-    cols.body_type = "text";
-    cols.body_plain = fields.body;
+    cols.body_type = type;
+    cols.body_plain = stripHtml(fields.body, type);
   }
   for (const [field, col, convert] of [
     ["due", "due_at", toGraphDate],
