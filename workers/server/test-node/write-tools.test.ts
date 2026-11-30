@@ -110,6 +110,25 @@ describe("task write tools", () => {
     expect(h.tasks()).toEqual([{ id: "T1", list_id: "L1", title: "Call Acme" }]);
   });
 
+  it("create_task and update_task send an HTML body as HTML", async () => {
+    const h = await harness({
+      routes: [
+        on("POST", `${G}/L1/tasks`, (b) => json(task("T1", b as Record<string, unknown>), 201)),
+        on("PATCH", `${G}/L1/tasks/T1`, (b) => json(task("T1", b as Record<string, unknown>))),
+        on("GET", `${G}/L1/tasks/T1?%24expand=linkedResources`, () => json(task("T1", { linkedResources: [] }))),
+      ],
+    });
+    await h.call("create_task", { list: "L1", title: "Mail", body: "<p>hi</p>", body_type: "html" });
+    await h.call("update_task", { list: "L1", task_id: "T1", body: "<p>bye</p>", body_type: "html" });
+    await h.call("update_task", { list: "L1", task_id: "T1", body: "plain" });
+    const bodies = h.calls.filter((c) => c.method !== "GET").map((c) => (c.body as Record<string, unknown>).body);
+    expect(bodies).toEqual([
+      { content: "<p>hi</p>", contentType: "html" },
+      { content: "<p>bye</p>", contentType: "html" },
+      { content: "plain", contentType: "text" },
+    ]);
+  });
+
   it("create_task maps a missing list and a bad date", async () => {
     const h = await harness({ routes: [on("POST", `${G}/NOPE/tasks`, notFound)] });
     expect(await h.call("create_task", { list: "NOPE", title: "x" })).toMatchSnapshot();

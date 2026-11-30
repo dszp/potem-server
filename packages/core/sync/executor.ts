@@ -676,7 +676,7 @@ export function taskFields(fields: Record<string, unknown>): TaskFields {
   const out: TaskFields = {};
   const has = (k: string) => fields[k] !== undefined;
   if (has("title")) out.title = requiredText(fields, "title");
-  if (has("body")) out.body = bodyText(fields.body);
+  if (has("body")) Object.assign(out, body(fields.body));
   if (has("status")) out.status = oneOf(fields, "status", STATUS);
   if (has("importance")) out.importance = oneOf(fields, "importance", IMPORTANCE);
   if (has("completed_at")) {
@@ -745,15 +745,17 @@ function createFields(t: TaskFields) {
   };
 }
 
-// The feed sends { type, content }; a plain string is accepted too. The ops
-// write the body as text, so an HTML body is refused rather than stored with
-// its markup showing.
-function bodyText(v: unknown): string {
-  if (v === null) return "";
-  if (typeof v === "string") return v;
+// The feed sends { type, content }; a plain string is text. An HTML body keeps
+// its type, so Graph stores it as HTML rather than showing its markup.
+function body(v: unknown): Pick<TaskFields, "body" | "body_type"> {
+  if (v === null) return { body: "" };
+  if (typeof v === "string") return { body: v };
   if (v && typeof v === "object" && !Array.isArray(v)) {
     const { type, content } = v as Record<string, unknown>;
-    if (typeof content === "string" && (type === undefined || type === "text")) return content;
+    if (typeof content === "string") {
+      if (type === undefined || type === "text") return { body: content };
+      if (type === "html") return { body: content, body_type: "html" };
+    }
   }
   return invalid("body");
 }

@@ -2634,6 +2634,7 @@ export class IndexCore implements TokenProvider {
       attachment_upload: boolean;
       attachment_cache: boolean;
       theme_images: boolean;
+      html_body: boolean;
       push: "none" | "websocket";
       source: SyncSource;
     };
@@ -2683,6 +2684,10 @@ export class IndexCore implements TokenProvider {
         // shares, so the index sees the same one the routes use.
         attachment_cache: !!this.#env.BLOBS,
         theme_images: !!this.#env.BLOBS,
+        // task.create and task.update take an HTML body (section 5.2). A flag
+        // so an app sends one only to a server that keeps it HTML; an older
+        // one rejects it.
+        html_body: true,
         push: "websocket",
         source,
       },

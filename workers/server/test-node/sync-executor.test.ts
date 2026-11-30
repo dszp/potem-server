@@ -142,8 +142,13 @@ describe("taskFields translates the feed's shapes to the ops' input", () => {
     });
   });
 
+  it("takes an HTML body and keeps its type", () => {
+    expect(taskFields({ body: { type: "html", content: "<b>x</b>" } })).toEqual({ body: "<b>x</b>", body_type: "html" });
+  });
+
   it.each([
-    ["an HTML body", { body: { type: "html", content: "<b>x</b>" } }, "body"],
+    ["a body of another type", { body: { type: "rtf", content: "x" } }, "body"],
+    ["a body without content", { body: { type: "html" } }, "body"],
     ["an unknown status", { status: "done" }, "status"],
     ["a due date with a time", { due: "2026-11-25T09:00" }, "due"],
     ["an unparseable completed_at", { completed_at: "yesterday" }, "completed_at"],
