@@ -21,6 +21,13 @@ describe("parseMarkdown blocks", () => {
     ]);
   });
 
+  it("drops a heading's closing #s, but not a # inside a word", () => {
+    expect(parseMarkdown("## Title ##\n# C#")).toEqual([
+      { kind: "heading", level: 2, inline: [text("Title")] },
+      { kind: "heading", level: 1, inline: [text("C#")] },
+    ]);
+  });
+
   it("does not read #word as a heading", () => {
     expect(parseMarkdown("#nospace")).toEqual([para(text("#nospace"))]);
   });
@@ -176,6 +183,11 @@ describe("parseMarkdown cost", () => {
     parseMarkdown("[a](x".repeat(20_000));
     parseMarkdown("*a ".repeat(30_000));
     parseMarkdown("> ".repeat(10_000) + "deep");
+    parseMarkdown("# " + " \t".repeat(50_000) + "x");
+    parseMarkdown("[".repeat(20_000) + "](" + "x".repeat(2_000));
+    looksLikeMarkdown("[".repeat(100_000));
+    looksLikeMarkdown("\n".repeat(100_000) + "x");
+    looksLikeMarkdown(" ".repeat(100_000) + "x");
     expect(performance.now() - started).toBeLessThan(500);
   });
 });

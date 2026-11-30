@@ -27,16 +27,19 @@ export type MdBlock =
   | { kind: "quote"; blocks: MdBlock[] }
   | { kind: "rule" };
 
-// The Apple app's Markdown.looks patterns, verbatim (cases in note-fixtures.json).
+// The Apple app's Markdown.looks patterns (cases in note-fixtures.json), made
+// linear: [ \t]* for \s* (which crossed line breaks, rescanning every blank
+// line from each line start), and a link label that stops at "[" (else each "["
+// rescans to the line's end). Both match the same notes.
 const LOOKS = [
   /^#{1,6} \S/m, // heading
-  /^\s*[-*+] \S/m, // bullet
-  /^\s*\d+[.)] \S/m, // numbered item
+  /^[ \t]*[-*+] \S/m, // bullet
+  /^[ \t]*\d+[.)] \S/m, // numbered item
   /^> /m, // quote
   /^```/m, // code fence
   /\*\*[^*\n]+\*\*/, // bold
   /`[^`\n]+`/, // inline code
-  /\[[^\]\n]+\]\([^)\s]+\)/, // link
+  /\[[^[\]\n]+\]\([^)\s]+\)/, // link
 ];
 
 /** Whether a note uses Markdown enough to be worth formatting. Plain notes stay plain. */
@@ -54,7 +57,7 @@ export function parseMarkdown(text: string): MdBlock[] {
 
 const FENCE = /^ {0,3}```/;
 const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
-const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
+const HEADING = /^ {0,3}(#{1,6})[ \t]+/;
 const QUOTE = /^ {0,3}> ?/;
 const ITEM = /^( *)([-*+]|\d{1,9}[.)])[ \t]+(?=\S)/;
 // Quotes inside quotes, lists inside lists: deeper than this reads as text.
@@ -92,7 +95,8 @@ function blocks(lines: string[], depth: number): MdBlock[] {
       }
       const h = HEADING.exec(line);
       if (h) {
-        out.push({ kind: "heading", level: h[1]!.length as 1 | 2 | 3 | 4 | 5 | 6, inline: inlineLines([h[2]!]) });
+        const level = h[1]!.length as 1 | 2 | 3 | 4 | 5 | 6;
+        out.push({ kind: "heading", level, inline: inlineLines([headingText(line.slice(h[0].length))]) });
         i++;
         continue;
       }
@@ -114,6 +118,15 @@ function blocks(lines: string[], depth: number): MdBlock[] {
     out.push({ kind: "paragraph", inline: inlineLines(para) });
   }
   return out;
+}
+
+/** A heading's text without its optional closing "#"s, stripped by walking back (no backtracking regex). */
+function headingText(rest: string): string {
+  const t = rest.trimEnd();
+  let end = t.length;
+  while (end > 0 && t[end - 1] === "#") end--;
+  if (end === 0) return "";
+  return end < t.length && /[ \t]/.test(t[end - 1]!) ? t.slice(0, end).trimEnd() : t;
 }
 
 const ordered = (marker: string) => /\d/.test(marker[0]!);
@@ -211,6 +224,8 @@ function inline(s: string, inLink: boolean, nest: number): MdInline[] {
   };
 
   let nextBracket = 0;
+  // linkAt depends only on where the label ends, so openers sharing that "]" share its answer.
+  let lastLink: { labelEnd: number; link: ReturnType<typeof linkAt> } | null = null;
   let i = 0;
   while (i < s.length) {
     const c = s[i]!;
@@ -260,7 +275,8 @@ function inline(s: string, inLink: boolean, nest: number): MdInline[] {
       const open = image ? i + 1 : i;
       // The next "]" is cached: openers only move right, so each search starts past the last.
       if (nextBracket !== -1 && nextBracket <= open) nextBracket = s.indexOf("]", open + 1);
-      const link = nextBracket === -1 ? null : linkAt(s, open, nextBracket);
+      if (nextBracket !== -1 && lastLink?.labelEnd !== nextBracket) lastLink = { labelEnd: nextBracket, link: linkAt(s, nextBracket) };
+      const link = nextBracket === -1 ? null : lastLink!.link;
       if (link) {
         flush();
         const href = safeHref(link.url);
@@ -307,11 +323,11 @@ function emphasisClose(s: string, from: number, delim: string): number {
 }
 
 /**
- * The link whose label opens at s[open] ('[') and ends at the first "]" after
- * it (labelEnd): "[label](url)" with no whitespace, brackets or angle brackets
+ * The link whose label ends at labelEnd, the first "]" after its "[":
+ * "[label](url)" with no whitespace, brackets or angle brackets
  * in the url and balanced parentheses, or null.
  */
-function linkAt(s: string, open: number, labelEnd: number): { labelEnd: number; url: string; end: number } | null {
+function linkAt(s: string, labelEnd: number): { labelEnd: number; url: string; end: number } | null {
   if (s[labelEnd + 1] !== "(") return null;
   let depth = 1;
   const start = labelEnd + 2;
