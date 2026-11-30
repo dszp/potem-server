@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] – 2026-11-30
+
 ### Added
 - Sync API and MCP: a task's body can be written as HTML. `task.create` and `task.update` take
   `body: { "type": "html", "content": … }`, and `create_task` and `update_task` take `body_type: "html"`; the server
@@ -21,7 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web client: Sign out marks the sign-out pending before its request goes out, so closing the tab mid-request can't
   leave the next visit signed in; a refusal clears it. Sign out on a page whose session already expired discards what
   the expiry kept.
-
 - Web client: when the network comes back, edits made offline go out within seconds instead of after a backoff of
   up to 30 s. The browser's online event reconnects the push socket at once (retrying at 1, 2, 4 s if the network
   isn't carrying requests yet), and the server's hello, a regained focus and the online event each send waiting
