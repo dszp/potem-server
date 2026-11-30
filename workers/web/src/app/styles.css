@@ -679,8 +679,28 @@ button.task-star:hover { color: var(--accent-default); }
 
 .note { position: relative; cursor: text; }
 .note.editing { padding: 0; }
-.note-edit { position: absolute; top: 8px; right: 8px; color: var(--text-3); font-size: 15px; }
-.note-edit:hover { color: var(--text); }
+/* Edit, Add Dated Line and the formatted/plain switch, top right; the text keeps clear of them. */
+.note-buttons { position: absolute; top: 8px; right: 8px; display: flex; gap: 10px; color: var(--text-3); font-size: 15px; }
+.note-buttons .icon-button:hover { color: var(--text); }
+.note:not(.editing) { padding-right: 84px; }
+.note.editing .note-input { padding-right: 40px; }
+/* A formatted note: blocks, not preformatted text (line breaks are <br>). */
+.note.formatted { white-space: normal; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown p, .markdown ul, .markdown ol, .markdown pre, .markdown blockquote { margin: 0 0 8px; }
+.markdown li > p { margin: 0; }
+.markdown ul, .markdown ol { padding-left: 22px; }
+.markdown li + li { margin-top: 2px; }
+.markdown .md-h { font-weight: 600; margin: 12px 0 6px; }
+.markdown .md-h1 { font-size: 1.3em; }
+.markdown .md-h2 { font-size: 1.15em; }
+.markdown .md-h3 { font-size: 1.05em; }
+.markdown code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; background: var(--separator); border-radius: 4px; padding: 0 3px; }
+.markdown pre { white-space: pre-wrap; background: var(--separator); border-radius: 6px; padding: 8px 10px; }
+.markdown pre code { background: none; padding: 0; }
+.markdown blockquote { border-left: 3px solid var(--separator); padding-left: 10px; color: var(--text-2); }
+.markdown hr { border: 0; border-top: 1px solid var(--separator); margin: 10px 0; }
 .note-input {
   display: block;
   width: 100%;

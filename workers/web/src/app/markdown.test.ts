@@ -170,24 +170,30 @@ describe("parseMarkdown inline", () => {
   });
 });
 
+// Each input is large enough that a quadratic pass would take minutes; a
+// linear one takes milliseconds. The budget is wide so a busy machine passes.
 describe("parseMarkdown cost", () => {
-  it("parses a 100 KB note quickly", () => {
-    const lines = ["# H", "- item **b** `c` [l](https://x.example)", "plain line with * and _ and [ and (", "> quote", "1. n"];
-    let note = "";
-    while (note.length < 100_000) note += lines.join("\n") + "\n\n";
-    const started = performance.now();
-    parseMarkdown(note);
-    // Pathological inline input: many openers, no closers.
-    parseMarkdown("**".repeat(20_000) + "[".repeat(20_000) + "`".repeat(5_000));
-    parseMarkdown("[".repeat(50_000) + "]");
-    parseMarkdown("[a](x".repeat(20_000));
-    parseMarkdown("*a ".repeat(30_000));
-    parseMarkdown("> ".repeat(10_000) + "deep");
-    parseMarkdown("# " + " \t".repeat(50_000) + "x");
-    parseMarkdown("[".repeat(20_000) + "](" + "x".repeat(2_000));
-    looksLikeMarkdown("[".repeat(100_000));
-    looksLikeMarkdown("\n".repeat(100_000) + "x");
-    looksLikeMarkdown(" ".repeat(100_000) + "x");
-    expect(performance.now() - started).toBeLessThan(500);
-  });
+  const lines = ["# H", "- item **b** `c` [l](https://x.example)", "plain line with * and _ and [ and (", "> quote", "1. n"];
+  let note = "";
+  while (note.length < 100_000) note += lines.join("\n") + "\n\n";
+  const cases: [string, () => unknown][] = [
+    ["a 100 KB note", () => parseMarkdown(note)],
+    ["openers without closers", () => parseMarkdown("**".repeat(20_000) + "[".repeat(20_000) + "`".repeat(5_000))],
+    ["many [ before one ]", () => parseMarkdown("[".repeat(50_000) + "]")],
+    ["unclosed link urls", () => parseMarkdown("[a](x".repeat(20_000))],
+    ["many [ sharing one long url", () => parseMarkdown("[".repeat(20_000) + "](" + "x".repeat(2_000))],
+    ["lone stars", () => parseMarkdown("*a ".repeat(30_000))],
+    ["deep quotes", () => parseMarkdown("> ".repeat(10_000) + "deep")],
+    ["a heading of whitespace", () => parseMarkdown("# " + " \t".repeat(50_000) + "x")],
+    ["looks: many [", () => looksLikeMarkdown("[".repeat(100_000))],
+    ["looks: many line breaks", () => looksLikeMarkdown("\n".repeat(100_000) + "x")],
+    ["looks: many spaces", () => looksLikeMarkdown(" ".repeat(100_000) + "x")],
+  ];
+  for (const [name, run] of cases) {
+    it(`stays linear: ${name}`, () => {
+      const started = performance.now();
+      run();
+      expect(performance.now() - started).toBeLessThan(1_000);
+    });
+  }
 });

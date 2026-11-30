@@ -225,7 +225,7 @@ function inline(s: string, inLink: boolean, nest: number): MdInline[] {
 
   let nextBracket = 0;
   // linkAt depends only on where the label ends, so openers sharing that "]" share its answer.
-  let lastLink: { labelEnd: number; link: ReturnType<typeof linkAt> } | null = null;
+  let lastLink = null as { labelEnd: number; link: ReturnType<typeof linkAt> } | null;
   let i = 0;
   while (i < s.length) {
     const c = s[i]!;
