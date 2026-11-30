@@ -131,6 +131,14 @@ function showcase(today: string): FeedChange[] {
       body: { type: "text", content: "First line\nSecond line <b>stays as typed</b>\n\nhttps://example.com/after-a-blank" },
       due: day(5),
     }),
+    task("showcase-md", key(55), {
+      title: "A Markdown note with dated lines",
+      body: {
+        type: "text",
+        content:
+          "- 2024-12-31 - Sent the **renewal** form\n- 2024-12-30 - Called, waiting on a quote\n\n## Details\nOrder via [the portal](https://example.com/portal), then:\n1. Upload the `PDF`\n2. Confirm\n\n> Quoted from the email\n\n<script>alert(1)</script> stays text.",
+      },
+    }),
     task("showcase-4", key(56), {
       title: "Finished example",
       status: "completed",
