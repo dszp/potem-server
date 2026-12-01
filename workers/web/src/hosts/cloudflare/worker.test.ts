@@ -217,7 +217,15 @@ describe("upstream", () => {
 });
 
 describe("app icon", () => {
-  const ICON_PATHS = ["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"];
+  const ICON_PATHS = [
+    "/favicon.svg",
+    "/favicon.ico",
+    "/apple-touch-icon.png",
+    "/icon-192.png",
+    "/icon-512.png",
+    "/icon-maskable-512.png",
+    "/manifest.webmanifest",
+  ];
 
   it("serves the blue icons as they are when WEB_ICON is absent or blue", async () => {
     for (const over of [{}, { WEB_ICON: "blue" }]) {
@@ -236,6 +244,12 @@ describe("app icon", () => {
     expect(assets.calls.map((r) => new URL(r.url).pathname)).toEqual(
       ICON_PATHS.map((p) => `/icons/teal${p}`),
     );
+  });
+
+  it("serves the teal manifest as application/manifest+json", async () => {
+    const { env } = fakeEnv({ WEB_ICON: "teal" });
+    const res = await call(env, `${WEB}/manifest.webmanifest`);
+    expect(res.headers.get("content-type")).toBe("application/manifest+json");
   });
 
   it("leaves other paths alone for WEB_ICON teal", async () => {

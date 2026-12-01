@@ -10,6 +10,7 @@ import type { ReorderPosition } from "../position";
 import { orderToMs } from "../reorder";
 import { err, ok, type ToolResult } from "../result";
 import { applyStandalone, rowToSubstrateTask } from "./common";
+import { normalizeOrder } from "../../util/order-format";
 
 async function inList(ctx: OpsContext, list_id: string, task_id: string): Promise<boolean> {
   return (await ctx.index.getTaskRow(task_id))?.list_id === list_id;
@@ -83,7 +84,7 @@ export function reorderMyDayTask(
     if (position.kind === "set") {
       if (orderToMs(position.order) === null) return err("invalid_order", { order: position.order, hint: "Use an ISO 8601 timestamp." });
       if (!(await write(task_id, position.order))) return err("task_not_found", { list_id, task_id });
-      return ok({ list_id, task_id, day: day.value, task: await storedTask(ctx, task_id), committed_order: position.order, respaced: 0 });
+      return ok({ list_id, task_id, day: day.value, task: await storedTask(ctx, task_id), committed_order: normalizeOrder(position.order), respaced: 0 });
     }
     const today = todayInTimeZone(ctx.env.TIMEZONE);
     const { rows } = await ctx.index.queryMyDayReorderSet(day.value, ctx.env.TIMEZONE, day.value === today);
@@ -104,6 +105,6 @@ export function reorderMyDayTask(
     for (const n of plan.respace) await write(n.task_id, secondsToCommittedOrder(n.seconds));
     const newOrder = secondsToCommittedOrder(plan.seconds);
     if (!(await write(task_id, newOrder))) return err("task_not_found", { list_id, task_id });
-    return ok({ list_id, task_id, day: day.value, task: await storedTask(ctx, task_id), committed_order: newOrder, respaced: plan.respace.length });
+    return ok({ list_id, task_id, day: day.value, task: await storedTask(ctx, task_id), committed_order: normalizeOrder(newOrder), respaced: plan.respace.length });
   });
 }

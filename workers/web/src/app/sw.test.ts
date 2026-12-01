@@ -274,7 +274,13 @@ describe("sw.js fetch", () => {
 });
 
 describe("sw.js shell files", () => {
-  const SHELL_FILES = ["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"];
+  // The build's list (vite.config.ts) and the worker's own must name the same files.
+  const listIn = (source: string, name: string): string[] => {
+    const m = new RegExp(`${name} = (?:new Set\\()?(\\[[^\\]]*\\])`).exec(source);
+    if (!m) throw new Error(`${name} not found`);
+    return JSON.parse(m[1]) as string[];
+  };
+  const SHELL_FILES = listIn(readFileSync(new URL("../../vite.config.ts", import.meta.url), "utf8"), "PUBLIC_SHELL_FILES");
 
   it("serves each from the cache when the network rejects, so an offline start keeps the saved theme", async () => {
     let offline = false;
@@ -306,8 +312,9 @@ describe("sw.js shell files", () => {
     expect(res.status).toBe(503);
   });
 
-  it("names every shell file the build adds beside the bundle", () => {
-    for (const f of SHELL_FILES) expect(SOURCE, f).toContain(`"${f}"`);
+  it("names every shell file the build adds beside the bundle, and no other", () => {
+    expect(SHELL_FILES).toContain("/icon-maskable-512.png");
+    expect([...listIn(SOURCE, "PUBLIC_FILES")].sort()).toEqual([...SHELL_FILES].sort());
   });
 
   it("rethrows when the network rejects and nothing is cached", async () => {

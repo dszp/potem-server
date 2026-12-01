@@ -85,6 +85,25 @@ async function harness(opts: { myDay?: boolean; routes: Route[]; vars?: Record<s
   return { env, core, db, calls, call, tasks, sid };
 }
 
+// Every order value a reply carries is in the stored form (UTC, seven
+// fractional digits, docs/SYNC-API.md section 4.10), whatever Substrate sent.
+const ORDER_FORM = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z$/;
+function orderValues(v: unknown, path = "$", out: Array<[string, string]> = []): Array<[string, string]> {
+  if (Array.isArray(v)) v.forEach((x, i) => orderValues(x, `${path}[${i}]`, out));
+  else if (v && typeof v === "object") {
+    for (const [k, x] of Object.entries(v)) {
+      if (/order/i.test(k) && typeof x === "string") out.push([`${path}.${k}`, x]);
+      else orderValues(x, `${path}.${k}`, out);
+    }
+  }
+  return out;
+}
+function expectOrderForm(reply: { result: Record<string, unknown> }): void {
+  const values = orderValues(reply.result);
+  expect(values.length, "reply carries no order value").toBeGreaterThan(0);
+  for (const [path, value] of values) expect(value, path).toMatch(ORDER_FORM);
+}
+
 const on = (method: string, url: string, res: (body: unknown) => Response): Route => (m, u, b) =>
   m === method && u === url ? res(b) : undefined;
 
@@ -452,7 +471,9 @@ describe("My Day and manual-order write tools", () => {
       ],
     });
     h.core.upsertTask(task("T1") as never, "L1");
-    expect(await h.call("add_to_my_day", { task_id: "T1" })).toMatchSnapshot();
+    const added = await h.call("add_to_my_day", { task_id: "T1" });
+    expectOrderForm(added);
+    expect(added).toMatchSnapshot();
     expect(h.core.getMyDayFields("T1")).toMatchSnapshot();
     expect(await h.call("add_to_my_day", { task_id: "T1", date: "24-11-2026" })).toMatchSnapshot();
     expect(await h.call("remove_from_my_day", { task_id: "T1", list: "L1" })).toMatchSnapshot();
@@ -483,7 +504,9 @@ describe("My Day and manual-order write tools", () => {
         on("PATCH", `${S}/taskfolders/L1/tasks/T1`, (b) => json({ Id: "T1", Subject: "t", ...(b as object) })),
       ],
     });
-    expect(await h.call("reorder_task", { task_id: "T1", list: "L1", position: "top" })).toMatchSnapshot();
+    const top = await h.call("reorder_task", { task_id: "T1", list: "L1", position: "top" });
+    expectOrderForm(top);
+    expect(top).toMatchSnapshot();
     expect(await h.call("reorder_task", { task_id: "T1", list: "L1", position: "after", reference_task_id: "T3" })).toMatchSnapshot();
     expect(await h.call("reorder_task", { task_id: "T1", list: "L1", position: "before", reference_task_id: "T9" })).toMatchSnapshot();
     expect(await h.call("reorder_task", { task_id: "T1", list: "L1", position: "index" })).toMatchSnapshot();
@@ -506,7 +529,9 @@ describe("My Day and manual-order write tools", () => {
         on("PATCH", `${S}/tasks/T1/subtasks/s3`, (b) => json({ Id: "s3", ...(b as object) })),
       ],
     });
-    expect(await h.call("reorder_checklist_item", { task_id: "T1", list: "L1", item_id: "s3", position: "before", reference_item_id: "s2" })).toMatchSnapshot();
+    const moved = await h.call("reorder_checklist_item", { task_id: "T1", list: "L1", item_id: "s3", position: "before", reference_item_id: "s2" });
+    expectOrderForm(moved);
+    expect(moved).toMatchSnapshot();
     expect(await h.call("reorder_checklist_item", { task_id: "T1", list: "L1", item_id: "s3", position: "after", reference_item_id: "zz" })).toMatchSnapshot();
     expect(h.calls).toMatchSnapshot();
   });
@@ -573,7 +598,9 @@ describe("My Day and manual-order write tools", () => {
       h.core.upsertTask(task(id) as never, "L1");
       h.core.updateMyDayFields(id, { committed_day: "2026-11-24", committed_order: order });
     }
-    expect(await h.call("reorder_my_day_task", { task_id: "T1", position: "before", reference_task_id: "T3", date: "2026-11-24" })).toMatchSnapshot();
+    const before = await h.call("reorder_my_day_task", { task_id: "T1", position: "before", reference_task_id: "T3", date: "2026-11-24" });
+    expectOrderForm(before);
+    expect(before).toMatchSnapshot();
     expect(h.core.getMyDayFields("T1")).toMatchSnapshot();
     expect(await h.call("reorder_my_day_task", { task_id: "T9", list: "L1", position: "top", date: "2026-11-24" })).toMatchSnapshot();
     expect(await h.call("reorder_my_day_task", { task_id: "T1", position: "set", committed_order: "2026-11-30T00:00:00.000Z", date: "2026-11-24" })).toMatchSnapshot();

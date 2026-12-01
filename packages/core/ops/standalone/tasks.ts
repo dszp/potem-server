@@ -13,6 +13,7 @@ import { computeOrder, orderValues, type ReorderPosition } from "../position";
 import { err, ok, type ToolResult } from "../result";
 import type { CreateTaskInput, LinkRulesOutcome, MoveTaskOutcome, UpdateTaskInput } from "../tasks";
 import { applyStandalone, mintSid, rowToSubstrateTask } from "./common";
+import { normalizeOrder } from "../../util/order-format";
 
 const DATE_FIELDS = new Set(["due", "start", "reminder", "completed_date"]);
 const DATE_HINT =
@@ -176,6 +177,6 @@ export function reorderTask(
     const r = await applyStandalone(ctx, { op: "task.order", task: task_id, order: computed.value });
     if (!r.ok) return err("task_not_found", { list_id, task_id });
     const row = await ctx.index.getTaskRow(task_id);
-    return ok({ list_id, task_id, task: rowToSubstrateTask(row!), order_datetime: computed.value });
+    return ok({ list_id, task_id, task: rowToSubstrateTask(row!), order_datetime: normalizeOrder(computed.value) });
   });
 }

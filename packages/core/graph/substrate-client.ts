@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { log } from "../log";
 import { type ClaimsChallengeSink, parseClaimsChallenge, ReauthRequiredError } from "../auth/reauth";
+import { normalizeOrderOrNull } from "../util/order-format";
 
 // Microsoft To Do "My Day" — thin client for the undocumented Substrate endpoint
 // (https://substrate.office.com/todob2/api/v1/). My Day membership is driven by
@@ -213,8 +214,8 @@ export function projectSubstrateTaskDetails(t: SubstrateTask): SubstrateTaskDeta
     body_preview: bodyPreview(t.Body),
     created_date: t.CreatedDateTime ?? null,
     last_modified_date: t.LastModifiedDateTime ?? null,
-    order_datetime: t.OrderDateTime ?? null,
-    committed_order: t.CommittedOrder ?? null,
+    order_datetime: normalizeOrderOrNull(t.OrderDateTime ?? null),
+    committed_order: normalizeOrderOrNull(t.CommittedOrder ?? null),
   };
 }
 

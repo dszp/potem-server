@@ -7,11 +7,11 @@ import { fileURLToPath } from "node:url";
 
 // Files from public/ the service worker keeps beside the build's own: the
 // build doesn't emit them, so the list names them.
-const PUBLIC_SHELL_FILES = ["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"];
+const PUBLIC_SHELL_FILES = ["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/manifest.webmanifest"];
 
 // Not listed (a teal deployment serves them under the blue names), but hashed:
 // a change to them alone must still give the worker new bytes.
-const TEAL_ICON_FILES = ["/icons/teal/favicon.svg", "/icons/teal/favicon.ico", "/icons/teal/apple-touch-icon.png", "/icons/teal/icon-192.png", "/icons/teal/icon-512.png"];
+const TEAL_ICON_FILES = ["/icons/teal/favicon.svg", "/icons/teal/favicon.ico", "/icons/teal/apple-touch-icon.png", "/icons/teal/icon-192.png", "/icons/teal/icon-512.png", "/icons/teal/icon-maskable-512.png", "/icons/teal/manifest.webmanifest"];
 
 // Writes sw-assets.json, the list public/sw.js caches at install, and stamps
 // the worker with a hash of the listed files' bytes. The stamp changes sw.js
