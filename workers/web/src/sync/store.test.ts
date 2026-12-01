@@ -350,4 +350,11 @@ describe("MirrorStore pending edits", () => {
     expect(s.themeImages()).toEqual([]);
     expect(s.appSettings()).toBeNull();
   });
+
+  it("sealed says whether seal() has run", () => {
+    const s = new MirrorStore();
+    expect(s.sealed).toBe(false);
+    s.seal();
+    expect(s.sealed).toBe(true);
+  });
 });

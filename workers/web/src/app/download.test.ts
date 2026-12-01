@@ -39,7 +39,7 @@ describe("openAttachment", () => {
 });
 
 describe("saveMadeFile", () => {
-  it("saves the contents through a Blob URL under the name, and revokes the URL a minute later", async () => {
+  it("saves the parts, joined, through a Blob URL under the name, and revokes the URL a minute later", async () => {
     const blobs: Blob[] = [];
     const urls = {
       createObjectURL: vi.fn((b: Blob) => (blobs.push(b), "blob:https://web.example.com/1")),
@@ -47,7 +47,7 @@ describe("saveMadeFile", () => {
     };
     const save = vi.fn();
     const timers: Array<{ fn: () => void; ms: number }> = [];
-    saveMadeFile(save, urls, (fn, ms) => timers.push({ fn, ms }))("Potem Tasks 2026-11-28.json", '{"a":1}', "application/json");
+    saveMadeFile(save, urls, (fn, ms) => timers.push({ fn, ms }))("Potem Tasks 2026-11-28.json", ['{"a":', "1}"], "application/json");
     expect(save).toHaveBeenCalledWith("blob:https://web.example.com/1", "Potem Tasks 2026-11-28.json");
     expect(blobs[0]!.type).toBe("application/json");
     expect(await blobs[0]!.text()).toBe('{"a":1}');

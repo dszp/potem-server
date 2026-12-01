@@ -29,8 +29,11 @@ export interface TaskArchive {
   lists: { sid: string; data: FeedList }[];
   tasks: { sid: string; data: FeedTask }[];
   smart_lists: Partial<Record<SmartList, unknown>>;
-  /** `jpeg` is the picture's bytes in base64; absent when they couldn't be read. */
-  pictures: { id: string; info: FeedThemeImage; jpeg?: string }[];
+  /**
+   * `jpeg`, the picture's bytes in base64, is absent here: archiveParts writes
+   * it into the file, and leaves it out for a picture whose bytes couldn't be read.
+   */
+  pictures: { id: string; info: FeedThemeImage }[];
 }
 
 /** What the export reads: the store's views, pending edits applied. */
@@ -41,8 +44,12 @@ export interface ArchiveOptions {
   /** The app's name and version, such as "Potem Web". */
   app: string;
   source: ArchiveSource;
-  /** A theme image's bytes as base64, or null when they couldn't be read. */
-  jpeg: (id: string) => string | null;
+}
+
+export interface BuiltArchive {
+  archive: TaskArchive;
+  /** Tasks with no list, left out because the export has no default list to put them in. */
+  tasksLeftOut: number;
 }
 
 // The Apple decoder requires a string for a step's title and an attachment's
@@ -56,9 +63,14 @@ function decodable(t: Omit<FeedTask, "id">): Omit<FeedTask, "id"> {
   };
 }
 
-export function buildArchive(content: ArchiveContent, opts: ArchiveOptions): TaskArchive {
+export function buildArchive(content: ArchiveContent, opts: ArchiveOptions): BuiltArchive {
   const groups = content.groups();
   const lists = content.lists();
+  // The Apple decoder requires a task's list_id. A task without one goes into
+  // the default list, as a task.create without a list does; with no default
+  // list in the export it is left out and counted.
+  const defaultList = lists.find(isDefault)?.id ?? null;
+  let tasksLeftOut = 0;
   const keys = filledSortKeys(groups, lists, opts.now);
   const strip = <T extends { id: string }>({ id: _id, ...rest }: T): Omit<T, "id"> => rest;
 
@@ -67,7 +79,12 @@ export function buildArchive(content: ArchiveContent, opts: ArchiveOptions): Tas
   // by `order`.
   const tasks = content
     .tasks()
-    .map((t, i) => ({ t, i }))
+    .filter((t) => {
+      if (t.list_id !== null || defaultList !== null) return true;
+      tasksLeftOut += 1;
+      return false;
+    })
+    .map((t, i) => ({ t: t.list_id === null ? { ...t, list_id: defaultList } : t, i }))
     .sort((a, b) => {
       const x = a.t.created_at, y = b.t.created_at;
       if (x === y) return a.i - b.i;
@@ -77,7 +94,7 @@ export function buildArchive(content: ArchiveContent, opts: ArchiveOptions): Tas
     })
     .map(({ t }) => ({ sid: t.id, data: decodable(strip(t)) }));
 
-  return {
+  const archive: TaskArchive = {
     format: ARCHIVE_FORMAT,
     version: ARCHIVE_VERSION,
     exported_at: opts.now.toISOString(),
@@ -92,11 +109,31 @@ export function buildArchive(content: ArchiveContent, opts: ArchiveOptions): Tas
     }),
     tasks,
     smart_lists: { ...(content.appSettings()?.smart_lists ?? {}) },
-    pictures: content.themeImages().map((p) => {
-      const jpeg = opts.jpeg(p.id);
-      return jpeg === null ? { id: p.id, info: strip(p) } : { id: p.id, info: strip(p), jpeg };
-    }),
+    pictures: content.themeImages().map((p) => ({ id: p.id, info: strip(p) })),
   };
+  return { archive, tasksLeftOut };
+}
+
+/**
+ * The file's bytes as parts whose concatenation is the archive's compact JSON,
+ * each picture with its `jpeg` (base64, or left out when `jpeg` gives null).
+ * Each base64 string is a part of its own, so the largest values are never
+ * copied into one string with the rest of the file. Base64 needs no JSON
+ * escaping, so it goes between the quotes as it is.
+ */
+export function archiveParts(archive: TaskArchive, jpeg: (id: string) => string | null): string[] {
+  const { pictures, ...rest } = archive;
+  const head = JSON.stringify(rest);
+  const parts = [`${head.slice(0, -1)},"pictures":[`];
+  pictures.forEach((p, i) => {
+    const sep = i === 0 ? "" : ",";
+    const bytes = jpeg(p.id);
+    const fields = `{"id":${JSON.stringify(p.id)},"info":${JSON.stringify(p.info)}`;
+    if (bytes === null) parts.push(`${sep}${fields}}`);
+    else parts.push(`${sep}${fields},"jpeg":"`, bytes, `"}`);
+  });
+  parts.push("]}");
+  return parts;
 }
 
 const SECOND = 10_000_000n;

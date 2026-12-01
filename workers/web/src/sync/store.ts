@@ -137,6 +137,11 @@ export class MirrorStore {
    * it. There is no unseal: signing in again is a navigation to /auth/login,
    * which loads a fresh page with a fresh store.
    */
+  /** true once seal() has run: the session ended, or the tab handed its data to another. */
+  get sealed(): boolean {
+    return this.#sealed;
+  }
+
   seal(): void {
     this.#sealed = true;
     this.#notify(this.#dropOverlay());

@@ -141,6 +141,16 @@ describe("createWebHost", () => {
     expect(new Headers(fake.fetch.mock.calls[1]![1].headers).get("content-type")).toBe("application/octet-stream");
   });
 
+  it("readThemeImage GETs /bff/api/theme-images/<encoded id> under the long timeout, not the 30 s one", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const { host, fake } = setup();
+    await host.transport.readThemeImage("a/b");
+    expect(fake.fetch.mock.calls[0]![0]).toBe("/bff/api/theme-images/a%2Fb");
+    expect(fake.fetch.mock.calls[0]![1]?.method).toBeUndefined();
+    expect(timeout).toHaveBeenCalledWith(UPLOAD_TIMEOUT_MS);
+    expect(timeout).not.toHaveBeenCalledWith(REQUEST_TIMEOUT_MS);
+  });
+
   it("attachmentUrl is /bff/api/attachments/<encoded id>, themeImageUrl /bff/api/theme-images/<encoded id>", () => {
     const { host } = setup();
     expect(host.transport.attachmentUrl("a/b c")).toBe("/bff/api/attachments/a%2Fb%20c");

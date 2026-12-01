@@ -688,7 +688,10 @@ export function fakeBff(): Plugin {
         return;
       case "GET /bff/api/sync/changes": {
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get("limit") ?? 500) | 0));
-        return send(res, 200, pageOf(feed(), url.searchParams.get("cursor"), limit));
+        // scope=all (the export) gets every row the "server" holds, the old
+        // completed tasks included; the page's own pulls use the active feed.
+        const rows = url.searchParams.get("scope") === "all" ? (feed(), [...cached!.everything]) : feed();
+        return send(res, 200, pageOf(rows, url.searchParams.get("cursor"), limit));
       }
     }
     if (req.method === "GET" && url.pathname === "/bff/api/search") {

@@ -53,9 +53,9 @@ export function saveMadeFile(
   save: SaveFile,
   urls: ObjectUrls,
   later: (fn: () => void, ms: number) => unknown,
-): (name: string, contents: string, type: string) => void {
-  return (name, contents, type) => {
-    const href = urls.createObjectURL(new Blob([contents], { type }));
+): (name: string, parts: BlobPart[], type: string) => void {
+  return (name, parts, type) => {
+    const href = urls.createObjectURL(new Blob(parts, { type }));
     save(href, name);
     later(() => urls.revokeObjectURL(href), 60_000);
   };

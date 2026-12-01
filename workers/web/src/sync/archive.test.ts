@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildArchive, type ArchiveOptions } from "./archive";
+import { archiveParts, buildArchive, type ArchiveOptions } from "./archive";
 import type { FeedAppSettings, FeedChange, FeedList, FeedTask, FeedThemeImage } from "./feed";
 import type { Mutation, Op } from "./mutation";
 import { MirrorStore } from "./store";
@@ -64,11 +64,12 @@ const mut = (op: Op, sid: string, fields?: Record<string, unknown>): Mutation =>
 });
 
 const NOW = new Date("2026-11-28T08:05:32.033Z");
-const OPTS: ArchiveOptions = { now: NOW, app: "Potem Web", source: { kind: "server" }, jpeg: () => null };
+const OPTS: ArchiveOptions = { now: NOW, app: "Potem Web", source: { kind: "server" } };
+const build = (s: MirrorStore, o: ArchiveOptions = OPTS) => buildArchive(s, o).archive;
 
 describe("buildArchive", () => {
   it("writes the potem-tasks header, with exported_at in UTC with milliseconds", () => {
-    const a = buildArchive(new MirrorStore(), OPTS);
+    const a = build(new MirrorStore(), OPTS);
     expect(a).toEqual({
       format: "potem-tasks",
       version: 1,
@@ -85,7 +86,7 @@ describe("buildArchive", () => {
   });
 
   it("passes server and source through", () => {
-    const a = buildArchive(new MirrorStore(), { ...OPTS, source: { kind: "server", server: "https://todo.example.com" } });
+    const a = build(new MirrorStore(), { ...OPTS, source: { kind: "server", server: "https://todo.example.com" } });
     expect(a.source).toEqual({ kind: "server", server: "https://todo.example.com" });
   });
 
@@ -94,7 +95,7 @@ describe("buildArchive", () => {
     const attachments = [{ id: "a1", name: "Plan.pdf", size: 1234, content_type: "application/pdf" }];
     const steps = [{ id: "s1", title: "Step", checked: false, checked_at: null, created_at: "2026-11-01T10:00:00Z", order: "2026-11-03T00:00:00.0000000Z" }];
     s.applyPage([list("L1", { name: "Errands" }), task("t1", { title: "Buy milk", attachments, steps })]);
-    const a = buildArchive(s, OPTS);
+    const a = build(s, OPTS);
     expect(a.lists).toEqual([{ sid: "L1", data: listData({ name: "Errands" }) }]);
     expect(a.tasks).toEqual([{ sid: "t1", data: taskData({ title: "Buy milk", attachments, steps }) }]);
   });
@@ -106,7 +107,7 @@ describe("buildArchive", () => {
     const steps = [{ id: "s1", title: null, checked: false, checked_at: null, created_at: null, order: null }];
     const attachments = [{ id: "a1", name: null, size: null, content_type: null }];
     s.applyPage([list("L1", { name: null }), task("t1", { steps, attachments })]);
-    const a = buildArchive(s, OPTS);
+    const a = build(s, OPTS);
     expect(a.lists[0].data.name).toBe("");
     expect(a.tasks[0].data.steps[0].title).toBe("");
     expect(a.tasks[0].data.attachments[0].name).toBe("");
@@ -116,7 +117,7 @@ describe("buildArchive", () => {
   it("writes groups as sid, name and sort_key", () => {
     const s = new MirrorStore();
     s.applyPage([group("g1", "Home", "2026-10-05T00:00:00.0000000Z")]);
-    expect(buildArchive(s, OPTS).groups).toEqual([{ sid: "g1", name: "Home", sort_key: "2026-10-05T00:00:00.0000000Z" }]);
+    expect(build(s, OPTS).groups).toEqual([{ sid: "g1", name: "Home", sort_key: "2026-10-05T00:00:00.0000000Z" }]);
   });
 
   it("includes pending edits: what the person sees, not only what the server has", () => {
@@ -130,7 +131,7 @@ describe("buildArchive", () => {
       ],
       { today: "2026-11-28", defaultListId: "L1" },
     );
-    const a = buildArchive(s, OPTS);
+    const a = build(s, OPTS);
     expect(a.lists.map((l) => l.sid)).toEqual(["L1"]);
     expect(a.tasks.map((t) => [t.sid, t.data.title])).toEqual([
       ["t1", "After"],
@@ -145,27 +146,43 @@ describe("buildArchive", () => {
       task("t1", { created_at: "2026-11-01T00:00:00Z" }),
       task("t0", { created_at: null }),
     ]);
-    expect(buildArchive(s, OPTS).tasks.map((t) => t.sid)).toEqual(["t0", "t1", "t2"]);
+    expect(build(s, OPTS).tasks.map((t) => t.sid)).toEqual(["t0", "t1", "t2"]);
   });
 
   it("takes the smart lists' themes from app settings, keyed by name", () => {
     const s = new MirrorStore();
     s.applyPage([{ kind: "app_settings", id: "set1", seq: ++seq, deleted: false, data: SETTINGS }]);
-    expect(buildArchive(s, OPTS).smart_lists).toEqual(SETTINGS.smart_lists);
+    expect(build(s, OPTS).smart_lists).toEqual(SETTINGS.smart_lists);
   });
 
-  it("gives each theme image its info and, when its bytes were read, the base64 jpeg", () => {
+  it("lists each theme image with its info; the bytes go in when the file is written", () => {
     const s = new MirrorStore();
     s.applyPage([
       { kind: "theme_image", id: "img1", seq: ++seq, deleted: false, data: IMAGE },
       { kind: "theme_image", id: "img2", seq: ++seq, deleted: false, data: IMAGE },
     ]);
-    const a = buildArchive(s, { ...OPTS, jpeg: (id) => (id === "img1" ? "AAEC" : null) });
-    expect(a.pictures).toEqual([
-      { id: "img1", info: IMAGE, jpeg: "AAEC" },
+    expect(build(s).pictures).toEqual([
+      { id: "img1", info: IMAGE },
       { id: "img2", info: IMAGE },
     ]);
-    expect("jpeg" in a.pictures[1]!).toBe(false);
+  });
+
+  // TaskData requires list_id: a task without one would make the Apple decoder refuse the whole file.
+  it("puts a task with no list into the default list", () => {
+    const s = new MirrorStore();
+    s.applyPage([list("D", { wellknown: "defaultList", sort_key: null }), task("t1", { list_id: null })]);
+    const { archive, tasksLeftOut } = buildArchive(s, OPTS);
+    expect(archive.tasks.map((t) => [t.sid, t.data.list_id])).toEqual([["t1", "D"]]);
+    expect(tasksLeftOut).toBe(0);
+    expect(s.tasks()[0]!.list_id).toBeNull();
+  });
+
+  it("leaves out a task with no list when there is no default list, and counts it", () => {
+    const s = new MirrorStore();
+    s.applyPage([list("L1"), task("t1", { list_id: null }), task("t2")]);
+    const { archive, tasksLeftOut } = buildArchive(s, OPTS);
+    expect(archive.tasks.map((t) => t.sid)).toEqual(["t2"]);
+    expect(tasksLeftOut).toBe(1);
   });
 
   it("keeps every sort key when every list and group has one", () => {
@@ -176,7 +193,7 @@ describe("buildArchive", () => {
       group("g1", "G", "2026-10-02T00:00:00.0000000Z"),
       list("L2", { group_id: "g1", sort_key: "2026-10-03T00:00:00.0000000Z" }),
     ]);
-    const a = buildArchive(s, OPTS);
+    const a = build(s, OPTS);
     expect(a.lists.map((l) => [l.sid, l.data.sort_key])).toEqual([
       ["D", null],
       ["L1", "2026-10-01T00:00:00.0000000Z"],
@@ -200,7 +217,7 @@ describe("buildArchive", () => {
       // Reference lists are another; this one is keyless.
       list("R1", { name: "Archive", sync: "reference", sort_key: null }),
     ]);
-    const a = buildArchive(s, OPTS);
+    const a = build(s, OPTS);
     const key = (sid: string) => {
       const l = a.lists.find((x) => x.sid === sid);
       return l !== undefined ? l.data.sort_key : a.groups.find((g) => g.sid === sid)?.sort_key;
@@ -222,14 +239,46 @@ describe("buildArchive", () => {
   it("doesn't change the store's own records when it fills keys", () => {
     const s = new MirrorStore();
     s.applyPage([list("La", { sort_key: null })]);
-    buildArchive(s, OPTS);
+    build(s, OPTS);
     expect(s.lists()[0]!.sort_key).toBeNull();
   });
 
   it("survives a JSON round trip unchanged", () => {
     const s = new MirrorStore();
     s.applyPage([list("L1"), task("t1"), { kind: "theme_image", id: "img1", seq: ++seq, deleted: false, data: IMAGE }]);
-    const a = buildArchive(s, OPTS);
+    const a = build(s);
     expect(JSON.parse(JSON.stringify(a))).toEqual(a);
+  });
+});
+
+describe("archiveParts", () => {
+  const withImages = () => {
+    const s = new MirrorStore();
+    s.applyPage([
+      list("L1", { name: 'Quote " and \\ backslash' }),
+      task("t1", { title: "Line\nbreak \u2028" }),
+      { kind: "theme_image", id: "img1", seq: ++seq, deleted: false, data: IMAGE },
+      { kind: "theme_image", id: "img2", seq: ++seq, deleted: false, data: IMAGE },
+    ]);
+    return build(s);
+  };
+
+  it("writes JSON that means the same as the archive, with each read picture's base64 as jpeg", () => {
+    const a = withImages();
+    const parts = archiveParts(a, (id) => (id === "img1" ? "AAEC" : null));
+    const parsed = JSON.parse(parts.join("")) as typeof a;
+    expect(parsed).toEqual({ ...a, pictures: [{ id: "img1", info: IMAGE, jpeg: "AAEC" }, { id: "img2", info: IMAGE }] });
+    expect("jpeg" in parsed.pictures[1]!).toBe(false);
+  });
+
+  it("gives each picture's base64 a part of its own", () => {
+    const parts = archiveParts(withImages(), (id) => (id === "img1" ? "QUJD".repeat(1000) : "WFla"));
+    expect(parts).toContain("QUJD".repeat(1000));
+    expect(parts).toContain("WFla");
+  });
+
+  it("writes an archive without pictures", () => {
+    const a = build(new MirrorStore());
+    expect(JSON.parse(archiveParts(a, () => null).join(""))).toEqual(a);
   });
 });

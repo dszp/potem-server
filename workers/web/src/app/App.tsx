@@ -14,7 +14,8 @@ import { watchLive } from "./live.ts";
 import { type TaskView, signedOutLines } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { type Editing, flushWithin } from "./editing.ts";
-import { exportAllTasks } from "./export.ts";
+import { exportAllTasks, exportNotice } from "./export.ts";
+import { defaultListId } from "./edits.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus, type UpdateWatch } from "./views/Notice.tsx";
@@ -288,16 +289,29 @@ function Ready() {
       .finally(() => setSigningOut(false));
   };
   const [exporting, setExporting] = useState(false);
-  const [exportFailed, setExportFailed] = useState(false);
+  const [exportLine, setExportLine] = useState<string | null>(null);
   const exportTasks = () => {
-    setExportFailed(false);
+    setExportLine(null);
     setExporting(true);
-    exportAllTasks({ store, api: transport.api, saveFile: (...a) => host.saveFile(...a) })
+    // The pending edits and their context are read here, synchronously; the
+    // export reads nothing else from this page.
+    exportAllTasks({
+      api: transport.api,
+      readThemeImage: (id) => transport.readThemeImage(id),
+      saveFile: (...a) => host.saveFile(...a),
+      session,
+      online,
+      pending: editing.outbox.pending(),
+      context: { today: loader.today(), defaultListId: defaultListId(store) ?? "" },
+      // The store is sealed when the session ends and when another tab's Use here takes the data.
+      stillCurrent: () => !session.signedOut && !store.sealed,
+    })
+      .then((r) => setExportLine(exportNotice(r)))
       .catch((e: unknown) => {
         // A session that ended meanwhile shows the signed-out screen instead.
         if (session.signedOut) return;
         console.error("export failed", e);
-        setExportFailed(true);
+        setExportLine(exportNotice("failed"));
       })
       .finally(() => setExporting(false));
   };
@@ -342,7 +356,7 @@ function Ready() {
             <button type="button" className="export-all" onClick={exportTasks} disabled={exporting}>
               {exporting ? "Exporting…" : "Export All Tasks"}
             </button>
-            {exportFailed && <p className="small">Export didn't finish. Try again.</p>}
+            {exportLine !== null && <p className="small">{exportLine}</p>}
             <div className="side-footer-row">
               <button type="button" className="sign-out" onClick={signOut} disabled={signingOut}>
                 {signingOut ? "Signing out…" : "Sign out"}
