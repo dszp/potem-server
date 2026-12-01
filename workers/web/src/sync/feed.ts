@@ -1,1 +1,1 @@
-export type { FeedChange, FeedPage, FeedStep, FeedTask, FeedList, FeedListGroup, FeedScope, SmartList } from "@potem/core/index/feed-types";
+export type { FeedAppSettings, FeedChange, FeedPage, FeedStep, FeedTask, FeedList, FeedListGroup, FeedScope, FeedThemeImage, SmartList } from "@potem/core/index/feed-types";

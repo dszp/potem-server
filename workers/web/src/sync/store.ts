@@ -1,4 +1,4 @@
-import type { FeedChange, FeedList, FeedListGroup, FeedTask } from "./feed";
+import type { FeedAppSettings, FeedChange, FeedList, FeedListGroup, FeedTask, FeedThemeImage } from "./feed";
 import type { Mutation } from "./mutation";
 import { applyOptimistic, type PendingContext } from "./overlay";
 import { overlayLists, type ListView } from "./overlay-lists";
@@ -8,6 +8,7 @@ import { groupByTask, STAND_IN_OPS, standIns } from "./replay";
 export type MirrorTask = FeedTask & { id: string };
 export type MirrorList = FeedList & { id: string };
 export type MirrorGroup = FeedListGroup & { id: string };
+export type MirrorThemeImage = FeedThemeImage & { id: string };
 
 const NONE: ReadonlySet<string> = new Set();
 
@@ -30,6 +31,11 @@ export class MirrorStore {
   #tasks = new Map<string, MirrorTask>();
   #lists = new Map<string, MirrorList>();
   #groups = new Map<string, MirrorGroup>();
+  // Kept for the export (archive.ts) only: no view shows them, so a change to
+  // them notifies nothing. The web app sends no theme_image or settings op,
+  // so they have no overlay.
+  #themeImages = new Map<string, MirrorThemeImage>();
+  #appSettings = new Map<string, FeedAppSettings>();
   #baseArr: readonly MirrorTask[] | null = null;
   #taskArr: readonly MirrorTask[] | null = null;
   #listArr: readonly MirrorList[] | null = null;
@@ -86,9 +92,14 @@ export class MirrorStore {
             listsChanged = true;
           }
           break;
-        // theme_image and app_settings are accepted and ignored: the spike UI
-        // doesn't render them yet, so they neither change state nor notify.
-        default:
+        // Kept, but no view renders them, so they notify nothing.
+        case "theme_image":
+          if (c.deleted) this.#themeImages.delete(c.id);
+          else this.#themeImages.set(c.id, { id: c.id, ...c.data });
+          break;
+        case "app_settings":
+          if (c.deleted) this.#appSettings.delete(c.id);
+          else this.#appSettings.set(c.id, c.data);
           break;
       }
     }
@@ -144,6 +155,8 @@ export class MirrorStore {
     this.#tasks.clear();
     this.#lists.clear();
     this.#groups.clear();
+    this.#themeImages.clear();
+    this.#appSettings.clear();
     this.#view.clear();
     this.#edits = new Map();
     this.#baseArr = this.#taskArr = this.#listArr = this.#groupArr = this.#childIndex = null;
@@ -189,6 +202,15 @@ export class MirrorStore {
   }
   baseGroups(): readonly MirrorGroup[] {
     return (this.#groupArr ??= [...this.#groups.values()]);
+  }
+
+  /** Every theme image (SYNC-API 4.9) as the server last sent it. */
+  themeImages(): readonly MirrorThemeImage[] {
+    return [...this.#themeImages.values()];
+  }
+  /** The account's app settings (the smart lists' themes); null when the feed has sent none. There is one per account. */
+  appSettings(): FeedAppSettings | null {
+    return this.#appSettings.values().next().value ?? null;
   }
 
   subscribe(key: StoreKey, cb: () => void): () => void {

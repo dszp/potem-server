@@ -145,8 +145,28 @@ function showcase(today: string): FeedChange[] {
       completed_at: today,
       my_day: { committed_day: today, committed_order: "2024-12-31T00:00:00.0000000Z", postponed_day: null },
     }),
+    // Theme pictures and smart-list themes, which only Export All Tasks reads:
+    // GET theme-images/<id> serves the first's bytes and answers 404 for the
+    // second, so an export shows both a picture with its bytes and one without.
+    ...[SHOWCASE_PICTURE, "0123456789abcdef0123456789abcdef"].map((id): FeedChange => ({
+      kind: "theme_image", id, seq: ++seq, deleted: false,
+      data: { content_type: "image/jpeg", size: SHOWCASE_PICTURE_BYTES.length, width: 4, height: 3, brightness: 0.5, created_at: `${day(-3)}T15:04:05.000Z` },
+    })),
+    {
+      kind: "app_settings", id: "showcase-settings", seq: ++seq, deleted: false,
+      data: {
+        smart_lists: {
+          my_day: { color: "dark_teal", image_id: SHOWCASE_PICTURE, image_style: null },
+          important: null, planned: null, all: null, completed: null,
+        },
+      },
+    },
   ];
 }
+
+/** The showcase's theme picture: its id (a content hash's form) and made-up bytes. */
+const SHOWCASE_PICTURE = "fedcba9876543210fedcba9876543210";
+const SHOWCASE_PICTURE_BYTES = Buffer.from("not really a jpeg, made-up bytes for the dev server");
 
 /**
  * Completed tasks older than the active scope: the server finds them
@@ -692,6 +712,12 @@ export function fakeBff(): Plugin {
         "x-content-type-options": "nosniff",
       });
       res.end(hit.bytes);
+      return;
+    }
+    if (req.method === "GET" && url.pathname.startsWith("/bff/api/theme-images/")) {
+      if (url.pathname !== `/bff/api/theme-images/${SHOWCASE_PICTURE}`) return send(res, 404, { error: "not_found" });
+      res.writeHead(200, { "content-type": "image/jpeg", "content-length": String(SHOWCASE_PICTURE_BYTES.length) });
+      res.end(SHOWCASE_PICTURE_BYTES);
       return;
     }
     const one = req.method === "GET" ? /^\/bff\/api\/tasks\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname) : null;

@@ -4,7 +4,7 @@
 
 import type { MirrorStore } from "../sync/store.ts";
 import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
-import { openAttachment, saveWithAnchor } from "./download.ts";
+import { openAttachment, saveMadeFile, saveWithAnchor } from "./download.ts";
 import type { Host, OpenedStorage, Prefs } from "./host.ts";
 import { serverIdOf } from "./loader.ts";
 import { DEADLINES_META, type Deadlines, parseDeadlines } from "./offline.ts";
@@ -292,6 +292,7 @@ export function createWebHost(env: WebHostEnv): Host {
     openSocket: () => new win.WebSocket(new URL("/bff/socket", win.location.href).href.replace(/^http/, "ws")),
     hiddenSocketCloseMs: HIDDEN_SOCKET_CLOSE_MS,
     prefs,
+    saveFile: (name, contents, type) => saveMadeFile(save, win.URL, (fn, ms) => win.setTimeout(fn, ms))(name, contents, type),
     openStorage: () => (opening ??= openStorage()),
   };
 }

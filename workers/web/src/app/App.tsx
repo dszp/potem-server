@@ -14,6 +14,7 @@ import { watchLive } from "./live.ts";
 import { type TaskView, signedOutLines } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { type Editing, flushWithin } from "./editing.ts";
+import { exportAllTasks } from "./export.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus, type UpdateWatch } from "./views/Notice.tsx";
@@ -286,6 +287,20 @@ function Ready() {
       })
       .finally(() => setSigningOut(false));
   };
+  const [exporting, setExporting] = useState(false);
+  const [exportFailed, setExportFailed] = useState(false);
+  const exportTasks = () => {
+    setExportFailed(false);
+    setExporting(true);
+    exportAllTasks({ store, api: transport.api, saveFile: (...a) => host.saveFile(...a) })
+      .catch((e: unknown) => {
+        // A session that ended meanwhile shows the signed-out screen instead.
+        if (session.signedOut) return;
+        console.error("export failed", e);
+        setExportFailed(true);
+      })
+      .finally(() => setExporting(false));
+  };
   const onOpenAttachment = (id: string, name: string) => {
     void transport.saveAttachment(id, name);
   };
@@ -324,6 +339,10 @@ function Ready() {
         }}
         footer={
           <>
+            <button type="button" className="export-all" onClick={exportTasks} disabled={exporting}>
+              {exporting ? "Exporting…" : "Export All Tasks"}
+            </button>
+            {exportFailed && <p className="small">Export didn't finish. Try again.</p>}
             <div className="side-footer-row">
               <button type="button" className="sign-out" onClick={signOut} disabled={signingOut}>
                 {signingOut ? "Signing out…" : "Sign out"}

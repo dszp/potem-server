@@ -149,6 +149,8 @@ export interface Host {
   hiddenSocketCloseMs: number | null;
   /** null when the platform has none. */
   prefs: Prefs | null;
+  /** Saves `contents` as a file named `name`, of media type `type`, where the person chooses or the platform's downloads go. */
+  saveFile(name: string, contents: string, type: string): void;
   /**
    * Opens this account's storage; call it once per page, before anything
    * writes. Rejects when there is nothing to open (no stored key and no
