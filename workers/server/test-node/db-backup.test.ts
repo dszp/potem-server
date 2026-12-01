@@ -152,6 +152,14 @@ describe("dailyDatabaseBackup", () => {
     expect(backups()).toEqual(["mstodo-20261201T030405Z.sqlite"]);
   });
 
+  it("never deletes the copy it just wrote, even when an older-named copy is newer by the clock", async () => {
+    mkdirSync(join(dir, "backups"));
+    writeFileSync(join(dir, "backups", "mstodo-20301201T000000Z.sqlite"), "made while the clock ran ahead");
+    const run = dailyDatabaseBackup({ db, dbPath: join(dir, "mstodo.sqlite"), dir: join(dir, "backups"), keep: 1, state: memoryState(), now: () => T0 });
+    await run();
+    expect(backups()).toEqual(["mstodo-20261201T030405Z.sqlite"]);
+  });
+
   it("leaves a directory that happens to match a copy's name alone", async () => {
     mkdirSync(join(dir, "backups", "mstodo-20200101T000000Z.sqlite"), { recursive: true });
     const error = vi.spyOn(log, "error");

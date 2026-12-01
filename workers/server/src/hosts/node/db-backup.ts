@@ -32,7 +32,13 @@ const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, "").re
  */
 export function prepareBackupDir(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+  try {
+    chmodSync(dir, 0o700);
+  } catch (e) {
+    // A directory the server can write but doesn't own (a shared mount) can't
+    // be tightened; the write probe below decides whether it is usable.
+    log.warn("backup_dir_mode_unchanged", { error: e instanceof Error ? e.message : String(e) });
+  }
   const probe = join(dir, `.write-probe-${process.pid}`);
   writeFileSync(probe, "");
   rmSync(probe, { force: true });
@@ -79,8 +85,11 @@ export function dailyDatabaseBackup(deps: {
       prepareForRestore(tmp);
       const file = tmp.slice(0, -".tmp".length);
       renameSync(tmp, file);
-      const copies = files(ours).sort();
-      const removed = copies.slice(0, Math.max(0, copies.length - deps.keep));
+      // Oldest name first; the copy just written always stays, even when a copy
+      // made while the clock ran ahead sorts after it.
+      const others = files(ours).filter((f) => f !== basename(file)).sort();
+      const copies = [...others, basename(file)];
+      const removed = others.slice(0, Math.max(0, copies.length - deps.keep));
       for (const f of removed) rmSync(join(deps.dir, f), { force: true });
       log.info("db_backup_done", { file: basename(file), kept: copies.length - removed.length, removed: removed.length });
     } catch (e) {
