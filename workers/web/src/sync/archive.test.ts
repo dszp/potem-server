@@ -99,6 +99,20 @@ describe("buildArchive", () => {
     expect(a.tasks).toEqual([{ sid: "t1", data: taskData({ title: "Buy milk", attachments, steps }) }]);
   });
 
+  // The Apple decoder requires a string for these three; the feed allows null.
+  // One null would make the whole file fail to import, so it is written as "".
+  it("writes a null list name, step title or attachment name as an empty string", () => {
+    const s = new MirrorStore();
+    const steps = [{ id: "s1", title: null, checked: false, checked_at: null, created_at: null, order: null }];
+    const attachments = [{ id: "a1", name: null, size: null, content_type: null }];
+    s.applyPage([list("L1", { name: null }), task("t1", { steps, attachments })]);
+    const a = buildArchive(s, OPTS);
+    expect(a.lists[0].data.name).toBe("");
+    expect(a.tasks[0].data.steps[0].title).toBe("");
+    expect(a.tasks[0].data.attachments[0].name).toBe("");
+    expect(s.tasks()[0].steps[0].title).toBeNull();
+  });
+
   it("writes groups as sid, name and sort_key", () => {
     const s = new MirrorStore();
     s.applyPage([group("g1", "Home", "2026-10-05T00:00:00.0000000Z")]);

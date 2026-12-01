@@ -45,6 +45,17 @@ export interface ArchiveOptions {
   jpeg: (id: string) => string | null;
 }
 
+// The Apple decoder requires a string for a step's title and an attachment's
+// name, where the feed allows null; one null would make the whole file fail to
+// import, so it is written as "". Copies: the store's records are left as they are.
+function decodable(t: Omit<FeedTask, "id">): Omit<FeedTask, "id"> {
+  return {
+    ...t,
+    steps: t.steps.map((st) => ({ ...st, title: st.title ?? "" })),
+    attachments: t.attachments.map((at) => ({ ...at, name: at.name ?? "" })),
+  };
+}
+
 export function buildArchive(content: ArchiveContent, opts: ArchiveOptions): TaskArchive {
   const groups = content.groups();
   const lists = content.lists();
@@ -64,7 +75,7 @@ export function buildArchive(content: ArchiveContent, opts: ArchiveOptions): Tas
       if (y === null) return 1;
       return Date.parse(x) - Date.parse(y) || a.i - b.i;
     })
-    .map(({ t }) => ({ sid: t.id, data: strip(t) }));
+    .map(({ t }) => ({ sid: t.id, data: decodable(strip(t)) }));
 
   return {
     format: ARCHIVE_FORMAT,
@@ -75,7 +86,10 @@ export function buildArchive(content: ArchiveContent, opts: ArchiveOptions): Tas
     // A group's name is never null from a server; "" keeps the decoder's
     // required string if one were.
     groups: groups.map((g) => ({ sid: g.id, name: g.name ?? "", sort_key: keys.get(g.id) ?? g.sort_key })),
-    lists: lists.map((l) => ({ sid: l.id, data: keys.has(l.id) ? { ...strip(l), sort_key: keys.get(l.id)! } : strip(l) })),
+    lists: lists.map((l) => {
+      const data = { ...strip(l), name: l.name ?? "" };
+      return { sid: l.id, data: keys.has(l.id) ? { ...data, sort_key: keys.get(l.id)! } : data };
+    }),
     tasks,
     smart_lists: { ...(content.appSettings()?.smart_lists ?? {}) },
     pictures: content.themeImages().map((p) => {
