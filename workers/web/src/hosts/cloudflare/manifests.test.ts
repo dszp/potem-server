@@ -30,4 +30,19 @@ describe("web app manifests", () => {
     const { theme_color: _t, ...teal } = manifest("public/icons/teal");
     expect(teal).toEqual(blue);
   });
+
+  // The Worker swaps these paths to the teal set (ICON_FILES in worker.ts); the
+  // build must hash every teal file, or a change to one alone gives the service
+  // worker no new bytes and installs keep the old copy offline.
+  it("the build hashes every file the Worker serves from the teal set", () => {
+    const source = (path: string) => readFileSync(new URL(`../../../${path}`, import.meta.url), "utf8");
+    const list = (text: string, name: string) => {
+      const m = new RegExp(`${name} = (?:new Set\\()?(\\[[^\\]]*\\])`).exec(text);
+      if (!m) throw new Error(`${name} not found`);
+      return JSON.parse(m[1].replace(/,\s*\]$/, "]")) as string[];
+    };
+    const swapped = list(source("src/hosts/cloudflare/worker.ts"), "ICON_FILES");
+    const hashed = list(source("vite.config.ts"), "TEAL_ICON_FILES");
+    expect([...hashed].sort()).toEqual(swapped.map((p) => `/icons/teal${p}`).sort());
+  });
 });

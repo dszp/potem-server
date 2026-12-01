@@ -11,7 +11,7 @@ const PUBLIC_SHELL_FILES = ["/theme.js", "/favicon.svg", "/favicon.ico", "/apple
 
 // Not listed (a teal deployment serves them under the blue names), but hashed:
 // a change to them alone must still give the worker new bytes.
-const TEAL_ICON_FILES = ["/icons/teal/favicon.svg", "/icons/teal/favicon.ico", "/icons/teal/apple-touch-icon.png", "/icons/teal/icon-192.png", "/icons/teal/icon-512.png"];
+const TEAL_ICON_FILES = ["/icons/teal/favicon.svg", "/icons/teal/favicon.ico", "/icons/teal/apple-touch-icon.png", "/icons/teal/icon-192.png", "/icons/teal/icon-512.png", "/icons/teal/icon-maskable-512.png", "/icons/teal/manifest.webmanifest"];
 
 // Writes sw-assets.json, the list public/sw.js caches at install, and stamps
 // the worker with a hash of the listed files' bytes. The stamp changes sw.js

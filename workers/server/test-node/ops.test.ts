@@ -18,7 +18,6 @@ import { createList } from "@potem/core/ops/lists";
 import { createStep } from "@potem/core/ops/steps";
 import { reorderMyDayTask, todayInTimeZone } from "@potem/core/ops/my-day";
 import { syncExecutor } from "@potem/core/sync/executor";
-import { normalizeOrder } from "@potem/core/util/order-format";
 
 const G = "https://graph.microsoft.com/v1.0/me/todo/lists";
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -305,7 +304,7 @@ describe("reorderMyDayTask at To Do's one-second precision", () => {
   it("re-spaces upward when that side needs fewer writes", async () => {
     const { h, patches, order } = seeded(tied);
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "M", position: { kind: "after", reference_id: "A" } });
-    expect(r).toMatchObject({ ok: true, value: { committed_order: normalizeOrder(sec(50)) } });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T05:58:50.0000000Z` } });
     expect(patches).toEqual([["A", { CommittedOrder: sec(51) }], ["M", { CommittedOrder: sec(50) }]]);
     expect(order()).toEqual(["A", "M", "B", "C", "D", "E"]);
   });
@@ -337,7 +336,7 @@ describe("reorderMyDayTask at To Do's one-second precision", () => {
   it("writes a whole-second midpoint when there is room", async () => {
     const { h, patches } = seeded([["X", 13], ["Y", 10], ["M", 1]]);
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "M", position: { kind: "after", reference_id: "X" } });
-    expect(r).toMatchObject({ ok: true, value: { committed_order: normalizeOrder(sec(11)) } });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T05:58:11.0000000Z` } });
     expect(patches).toEqual([["M", { CommittedOrder: sec(11) }]]);
   });
 
