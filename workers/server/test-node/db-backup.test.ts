@@ -1,9 +1,10 @@
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { dailyDatabaseBackup } from "../src/hosts/node/db-backup";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { dailyDatabaseBackup, prepareBackupDir } from "../src/hosts/node/db-backup";
+import { log } from "@potem/core/log";
 import { backupKeep, InvalidConfigError } from "../src/hosts/node/env";
 import { openDatabase } from "../src/hosts/node/sqlite-db";
 import type { StateStore } from "@potem/core/ports";
@@ -100,12 +101,84 @@ describe("dailyDatabaseBackup", () => {
     expect(readdirSync(dir)).not.toContain("backups");
   });
 
-  it("logs a failure and tries again tomorrow, not every heartbeat", async () => {
+  it("logs a failure, leaves no partial copy, and tries again in an hour", async () => {
     const state = memoryState();
     let now = T0;
+    const error = vi.spyOn(log, "error");
     writeFileSync(join(dir, "backups"), "a file where the directory should be");
     const run = dailyDatabaseBackup({ db, dbPath: join(dir, "mstodo.sqlite"), dir: join(dir, "backups"), keep: 7, state, now: () => now });
     await expect(run()).resolves.toBeUndefined();
-    expect(await state.get("backup:last_ms")).toBe(T0);
+    expect(error.mock.calls.map(([event]) => event)).toEqual(["db_backup_failed"]);
+    error.mockRestore();
+    rmSync(join(dir, "backups"));
+    now += 3_600_000 - 1;
+    await run();
+    expect(readdirSync(dir)).not.toContain("backups");
+    now += 1;
+    await run();
+    expect(backups()).toEqual(["mstodo-20261201T040405Z.sqlite"]);
+  });
+
+  it("removes the temporary file a killed copy left, and never counts it as a copy", async () => {
+    mkdirSync(join(dir, "backups"));
+    writeFileSync(join(dir, "backups", "mstodo-20261130T030405Z.sqlite.tmp"), "partial");
+    writeFileSync(join(dir, "backups", "mstodo-20261130T030405Z.sqlite.tmp-journal"), "partial");
+    const run = dailyDatabaseBackup({ db, dbPath: join(dir, "mstodo.sqlite"), dir: join(dir, "backups"), keep: 7, state: memoryState(), now: () => T0 });
+    await run();
+    expect(backups()).toEqual(["mstodo-20261201T030405Z.sqlite"]);
+  });
+
+  it("makes each copy start a new cursor epoch, so clients run a full sync after a restore", async () => {
+    db.exec("CREATE TABLE sync_meta (id INTEGER PRIMARY KEY CHECK (id = 1), epoch TEXT NOT NULL); INSERT INTO sync_meta VALUES (1, 'original');");
+    db.exec("CREATE TABLE instance_lock (id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, heartbeat_at INTEGER NOT NULL); INSERT INTO instance_lock VALUES (1, 'me', 1);");
+    const run = dailyDatabaseBackup({ db, dbPath: join(dir, "mstodo.sqlite"), dir: join(dir, "backups"), keep: 7, state: memoryState(), now: () => T0 });
+    await run();
+    const path = join(dir, "backups", "mstodo-20261201T030405Z.sqlite");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    const copy = new DatabaseSync(path, { readOnly: true });
+    const { epoch } = copy.prepare("SELECT epoch FROM sync_meta").get() as { epoch: string };
+    expect(epoch).not.toBe("original");
+    expect(epoch).toMatch(/^[0-9a-f]{16}$/);
+    expect(copy.prepare("SELECT count(*) AS n FROM instance_lock").get()).toEqual({ n: 0 });
+    copy.close();
+    expect(db.prepare("SELECT epoch FROM sync_meta").get()).toEqual({ epoch: "original" });
+  });
+
+  it("makes a copy when the clock was set back", async () => {
+    const state = memoryState();
+    await state.put("backup:last_ms", T0 + 10 * DAY);
+    const run = dailyDatabaseBackup({ db, dbPath: join(dir, "mstodo.sqlite"), dir: join(dir, "backups"), keep: 7, state, now: () => T0 });
+    await run();
+    expect(backups()).toEqual(["mstodo-20261201T030405Z.sqlite"]);
+  });
+
+  it("leaves a directory that happens to match a copy's name alone", async () => {
+    mkdirSync(join(dir, "backups", "mstodo-20200101T000000Z.sqlite"), { recursive: true });
+    const error = vi.spyOn(log, "error");
+    const run = dailyDatabaseBackup({ db, dbPath: join(dir, "mstodo.sqlite"), dir: join(dir, "backups"), keep: 1, state: memoryState(), now: () => T0 });
+    await run();
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
+    expect(backups()).toEqual(["mstodo-20200101T000000Z.sqlite", "mstodo-20261201T030405Z.sqlite"]);
+  });
+});
+
+describe("prepareBackupDir", () => {
+  it("creates the directory owner-only and tightens an existing one", () => {
+    const root = mkdtempSync(join(tmpdir(), "potem-backup-"));
+    prepareBackupDir(join(root, "a", "b"));
+    expect(statSync(join(root, "a", "b")).mode & 0o777).toBe(0o700);
+    mkdirSync(join(root, "open"), { mode: 0o755 });
+    prepareBackupDir(join(root, "open"));
+    expect(statSync(join(root, "open")).mode & 0o777).toBe(0o700);
+    expect(readdirSync(join(root, "open"))).toEqual([]);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("throws when the path can't be a writable directory", () => {
+    const root = mkdtempSync(join(tmpdir(), "potem-backup-"));
+    writeFileSync(join(root, "file"), "x");
+    expect(() => prepareBackupDir(join(root, "file"))).toThrow();
+    rmSync(root, { recursive: true, force: true });
   });
 });

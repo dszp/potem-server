@@ -65,7 +65,7 @@ These variables are optional:
 | `SYNC_SOURCE` | `graph` | Where tasks live: `graph` (Microsoft To Do, the database is a cache) or `standalone` (the database is the only copy). See [Standalone mode](#standalone-mode). |
 | `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In standalone mode these files are the only copy of an attachment, so back it up with the database. Graph mode now caches attachments here too. The directory is tightened to `0700` at startup. A daily sweep removes files no attachment or theme image refers to. |
 | `BACKUP_KEEP` | `7` in standalone mode, `0` in Graph mode | How many daily copies of the database to keep. `0` turns the daily backup off. A whole number from 0 to 365. See [Back up the database](#back-up-the-database). |
-| `BACKUP_DIR` | `backups` beside `MSTODO_DB` | Directory for the daily copies. Created on the first backup, with mode `0700`. |
+| `BACKUP_DIR` | `backups` beside `MSTODO_DB` | Directory for the daily copies. When backups are on, the server creates it at startup, tightens an existing one to mode `0700`, and refuses to start if it can't write there. |
 | `PORT` | `8787` | The HTTP port the server listens on. |
 | `HOST` | `127.0.0.1` | The address the server binds. The container image sets `0.0.0.0` so the published port reaches it; Compose still publishes the port on `127.0.0.1` only. |
 
@@ -250,13 +250,26 @@ database, written with SQLite's `VACUUM INTO` while the server runs.
 
 This is on by default in standalone mode (7 copies) and off in Graph mode, where Microsoft To Do
 holds the tasks. The log shows `db_backup_on` at startup, `db_backup_done` for each copy, and
-`db_backup_failed` when a copy can't be written; a failed copy is tried again the next day.
+`db_backup_failed` when a copy can't be written; a failed copy is tried again an hour later.
+A copy is written under a temporary name (`….sqlite.tmp`) and renamed when it is complete, so
+an interrupted copy is never counted as one; the next run deletes it.
 
 The copies are on the same disk as the database, so they protect against mistakes and a damaged
 database, not a lost disk. Copy `BACKUP_DIR` somewhere else on a schedule.
 
-To restore a copy, stop the server, replace `mstodo.sqlite` with the copy, delete any
-`mstodo.sqlite-wal` and `mstodo.sqlite-shm` files, and start the server.
+To restore a copy:
+
+1. Stop the server.
+2. Copy (don't move) the backup over `mstodo.sqlite`, and delete any `mstodo.sqlite-wal` and
+   `mstodo.sqlite-shm` files.
+3. Make sure the server's user owns the file and can read it. In the container image that is the
+   `node` user.
+4. Start the server.
+
+Each copy carries a new sync epoch, so every app and browser runs a full sync against the
+restored database instead of keeping changes made after the copy. A restore also brings back
+the MCP client grants as they were: if you ran `revoke_all_connections` after the copy was
+made, run it again.
 
 ### Copies you make yourself
 
