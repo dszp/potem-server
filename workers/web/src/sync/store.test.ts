@@ -327,4 +327,34 @@ describe("MirrorStore pending edits", () => {
     s.setPending([mut("task.create", "n1", { title: "New" })], CTX);
     expect(s.task("n1")).toBeUndefined();
   });
+
+  it("keeps theme images and app settings, for the export", () => {
+    const s = new MirrorStore();
+    const image = { content_type: "image/jpeg", size: 10, width: 4, height: 3, brightness: 0.5, created_at: "2026-11-01T10:00:00.000Z" };
+    const settings = { smart_lists: { my_day: { color: "dark_blue", image_id: "img1", image_style: null }, important: null, planned: null, all: null, completed: null } };
+    const seen = watch(s, KEYS);
+    s.applyPage([
+      { kind: "theme_image", id: "img1", seq: ++seq, deleted: false, data: image },
+      { kind: "theme_image", id: "img2", seq: ++seq, deleted: false, data: image },
+      { kind: "app_settings", id: "set1", seq: ++seq, deleted: false, data: settings },
+    ]);
+    // Nothing on screen shows them, so nothing is notified.
+    expect(seen()).toEqual([]);
+    expect(s.themeImages()).toEqual([{ id: "img1", ...image }, { id: "img2", ...image }]);
+    expect(s.appSettings()).toEqual(settings);
+    s.applyPage([{ kind: "theme_image", id: "img2", seq: ++seq, deleted: true }, { kind: "app_settings", id: "set1", seq: ++seq, deleted: true }]);
+    expect(s.themeImages().map((i) => i.id)).toEqual(["img1"]);
+    expect(s.appSettings()).toBeNull();
+    s.applyPage([{ kind: "app_settings", id: "set1", seq: ++seq, deleted: false, data: settings }]);
+    s.clear();
+    expect(s.themeImages()).toEqual([]);
+    expect(s.appSettings()).toBeNull();
+  });
+
+  it("sealed says whether seal() has run", () => {
+    const s = new MirrorStore();
+    expect(s.sealed).toBe(false);
+    s.seal();
+    expect(s.sealed).toBe(true);
+  });
 });

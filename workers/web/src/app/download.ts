@@ -37,3 +37,26 @@ export function saveWithAnchor(doc: Document): SaveFile {
     a.click();
   };
 }
+
+/** The page's object URLs (`URL.createObjectURL`), for a file made in the page. */
+export interface ObjectUrls {
+  createObjectURL(obj: Blob): string;
+  revokeObjectURL(url: string): void;
+}
+
+/**
+ * Saves text made in the page (the export) as a file: a Blob URL handed to
+ * `save`. The URL is revoked a minute later rather than at once, because a
+ * browser may still be reading it when the click returns.
+ */
+export function saveMadeFile(
+  save: SaveFile,
+  urls: ObjectUrls,
+  later: (fn: () => void, ms: number) => unknown,
+): (name: string, parts: BlobPart[], type: string) => void {
+  return (name, parts, type) => {
+    const href = urls.createObjectURL(new Blob(parts, { type }));
+    save(href, name);
+    later(() => urls.revokeObjectURL(href), 60_000);
+  };
+}

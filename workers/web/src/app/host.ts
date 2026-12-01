@@ -71,6 +71,11 @@ export interface Transport {
   previewAttachment(id: string): Promise<string | null>;
   /** The URL an <img> or CSS background uses for a theme image (SYNC-API 4.9). */
   themeImageUrl(id: string): string;
+  /**
+   * GET theme-images/{id}: the picture's bytes, under a time limit long enough
+   * for a 15 MiB file (api's 30 s isn't). Signs out as `api` does.
+   */
+  readThemeImage(id: string): Promise<Response>;
 }
 
 /**
@@ -149,6 +154,8 @@ export interface Host {
   hiddenSocketCloseMs: number | null;
   /** null when the platform has none. */
   prefs: Prefs | null;
+  /** Saves `parts`, joined, as a file named `name`, of media type `type`, where the person chooses or the platform's downloads go. */
+  saveFile(name: string, parts: BlobPart[], type: string): void;
   /**
    * Opens this account's storage; call it once per page, before anything
    * writes. Rejects when there is nothing to open (no stored key and no

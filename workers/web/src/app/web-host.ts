@@ -4,7 +4,7 @@
 
 import type { MirrorStore } from "../sync/store.ts";
 import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
-import { openAttachment, saveWithAnchor } from "./download.ts";
+import { openAttachment, saveMadeFile, saveWithAnchor } from "./download.ts";
 import type { Host, OpenedStorage, Prefs } from "./host.ts";
 import { serverIdOf } from "./loader.ts";
 import { DEADLINES_META, type Deadlines, parseDeadlines } from "./offline.ts";
@@ -33,9 +33,9 @@ export function createWebHost(env: WebHostEnv): Host {
   const fetchFn = withTimeout((input, init) => win.fetch(input, init));
   const client = createSessionClient(fetchFn, { store: env.store });
   const bff = createBffFetch(fetchFn, client);
-  // Uploads get their own BffFetch with a longer timeout: 30 s is too short to
-  // send 25 MiB on a slow link.
-  const uploadBff = createBffFetch(
+  // Uploads, and the export's picture reads, get their own BffFetch with a
+  // longer timeout: 30 s is too short to move 25 MiB on a slow link.
+  const longBff = createBffFetch(
     withTimeout((input, init) => win.fetch(input, init), UPLOAD_TIMEOUT_MS),
     client,
   );
@@ -249,7 +249,7 @@ export function createWebHost(env: WebHostEnv): Host {
   return {
     transport: {
       api: bff,
-      uploadAttachment: (req) => sendUpload(uploadBff, req),
+      uploadAttachment: (req) => sendUpload(longBff, req),
       attachmentUrl,
       saveAttachment: (id, name) => openAttachment(client, attachmentUrl(id), name, save),
       async previewAttachment(id) {
@@ -264,6 +264,7 @@ export function createWebHost(env: WebHostEnv): Host {
         return ok ? attachmentUrl(id) : null;
       },
       themeImageUrl: (id) => `/bff/api/theme-images/${encodeURIComponent(id)}`,
+      readThemeImage: (id) => longBff(`theme-images/${encodeURIComponent(id)}`),
     },
     session: {
       get signedOut() {
@@ -292,6 +293,7 @@ export function createWebHost(env: WebHostEnv): Host {
     openSocket: () => new win.WebSocket(new URL("/bff/socket", win.location.href).href.replace(/^http/, "ws")),
     hiddenSocketCloseMs: HIDDEN_SOCKET_CLOSE_MS,
     prefs,
+    saveFile: (name, parts, type) => saveMadeFile(save, win.URL, (fn, ms) => win.setTimeout(fn, ms))(name, parts, type),
     openStorage: () => (opening ??= openStorage()),
   };
 }

@@ -8,6 +8,7 @@
 import type { Mutation, Op, SendResult } from "../sync/mutation.ts";
 import { type Cancel, type Outbox, createOutbox } from "../sync/outbox.ts";
 import type { StoredMutation, SyncStorage } from "../sync/storage.ts";
+import type { PendingContext } from "../sync/overlay.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { type Edits, createEdits, defaultListId } from "./edits.ts";
 import { type Loader, canArrangeLists, myDayDueToday } from "./loader.ts";
@@ -109,6 +110,8 @@ export interface Editing {
   notices: Notices;
   /** Gives the store today's date again; the app calls it when its today changes (midnight, a wake). */
   refreshContext(): void;
+  /** The PendingContext the store was last given; the export replays pending edits with the same one. */
+  pendingContext(): PendingContext;
   /** How many edits and uploads the end of the session left unsent; null while signed in. */
   discarded(): number | null;
   /** true when the session expired with unsent edits: they stay stored and send after the next sign-in. */
@@ -412,6 +415,7 @@ export function createEditing(deps: EditingDeps): Editing {
     }),
     notices,
     refreshContext,
+    pendingContext: () => ({ today: today ?? loader.today(), defaultListId: defaultList }),
     discarded: () => discarded,
     lapsed: () => lapsedEdits > 0,
     lapsedEdits: () => lapsedEdits,

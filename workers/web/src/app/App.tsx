@@ -14,6 +14,7 @@ import { watchLive } from "./live.ts";
 import { type TaskView, signedOutLines } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { type Editing, flushWithin } from "./editing.ts";
+import { exportAllTasks, exportNotice } from "./export.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus, type UpdateWatch } from "./views/Notice.tsx";
@@ -286,6 +287,33 @@ function Ready() {
       })
       .finally(() => setSigningOut(false));
   };
+  const [exporting, setExporting] = useState(false);
+  const [exportLine, setExportLine] = useState<string | null>(null);
+  const exportTasks = () => {
+    setExportLine(null);
+    setExporting(true);
+    // The pending edits and their context are read here, synchronously; the
+    // export reads nothing else from this page.
+    exportAllTasks({
+      api: transport.api,
+      readThemeImage: (id) => transport.readThemeImage(id),
+      saveFile: (...a) => host.saveFile(...a),
+      session,
+      online,
+      pending: editing.outbox.pending(),
+      context: editing.pendingContext(),
+      // The store is sealed when the session ends and when another tab's Use here takes the data.
+      stillCurrent: () => !session.signedOut && !store.sealed,
+    })
+      .then((r) => setExportLine(exportNotice(r)))
+      .catch((e: unknown) => {
+        // A session that ended meanwhile shows the signed-out screen instead.
+        if (session.signedOut) return;
+        console.error("export failed", e);
+        setExportLine(exportNotice("failed"));
+      })
+      .finally(() => setExporting(false));
+  };
   const onOpenAttachment = (id: string, name: string) => {
     void transport.saveAttachment(id, name);
   };
@@ -324,6 +352,10 @@ function Ready() {
         }}
         footer={
           <>
+            <button type="button" className="export-all" onClick={exportTasks} disabled={exporting}>
+              {exporting ? "Exporting…" : "Export All Tasks"}
+            </button>
+            {exportLine !== null && <p className="small">{exportLine}</p>}
             <div className="side-footer-row">
               <button type="button" className="sign-out" onClick={signOut} disabled={signingOut}>
                 {signingOut ? "Signing out…" : "Sign out"}

@@ -377,7 +377,8 @@ button { font: inherit; color: inherit; }
   padding: 8px 16px;
   background: inherit;
 }
-.sign-out {
+.sign-out,
+.export-all {
   border: 0;
   background: none;
   color: var(--accent-default);

@@ -44,8 +44,11 @@ async function readBody(res: Response): Promise<unknown> {
   }
 }
 
-/** Active scope: open tasks and recent completions. 1000 is the feed's largest page. */
-const CHANGES = "sync/changes?scope=active&limit=1000";
+/**
+ * The feed request (SYNC-API 4.5). The page keeps the active scope (open tasks
+ * and recent completions); the export pulls all. 1000 is the feed's largest page.
+ */
+const changesPath = (scope: "active" | "all") => `sync/changes?scope=${scope}&limit=1000`;
 const FOCUS_INTERVAL_MS = 30_000;
 
 export interface ServerInfo {
@@ -134,10 +137,11 @@ export function todayIn(timeZone: string, now: Date): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 }
 
-/** The FetchPage pullAll uses: the active-scope feed, mapping a cursor 410 to its 410 result. */
-export function changesFetchPage(api: ApiFetch, session: Pick<Session, "signedOut">): FetchPage {
+/** The FetchPage pullAll uses: the feed in `scope` (active unless said), mapping a cursor 410 to its 410 result. */
+export function changesFetchPage(api: ApiFetch, session: Pick<Session, "signedOut">, scope: "active" | "all" = "active"): FetchPage {
+  const path = changesPath(scope);
   return async (cursor) => {
-    const res = await ask(api, cursor === null ? CHANGES : `${CHANGES}&${new URLSearchParams({ cursor })}`);
+    const res = await ask(api, cursor === null ? path : `${path}&${new URLSearchParams({ cursor })}`);
     if (res.ok) {
       const page = (await readBody(res)) as FeedPage;
       // The transport checked when the headers arrived; the session can end while

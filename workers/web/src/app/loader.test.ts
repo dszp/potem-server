@@ -60,6 +60,14 @@ describe("todayIn", () => {
 });
 
 describe("changesFetchPage", () => {
+  it("asks for every task under scope all", async () => {
+    const p = { cursor: "c1", has_more: false, changes: [], backfill: { remaining: 0 } };
+    const { fn, paths } = stub(() => json(p));
+    await changesFetchPage(fn, LIVE, "all")(null);
+    await changesFetchPage(fn, LIVE, "all")("c1");
+    expect(paths).toEqual(["sync/changes?scope=all&limit=1000", "sync/changes?scope=all&limit=1000&cursor=c1"]);
+  });
+
   it("asks for scope=active&limit=1000, adding the cursor when there is one", async () => {
     const { fn, paths } = stub(() => json(page([], "7")));
     const fetchPage = changesFetchPage(fn, LIVE);

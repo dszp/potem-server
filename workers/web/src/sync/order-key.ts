@@ -22,7 +22,7 @@ export function instantKey(s: string): bigint | null {
 }
 
 /** Ticks as the server writes them: `2026-05-19T16:42:59.6090000Z`. */
-function format(t: bigint): string {
+export function formatKey(t: bigint): string {
   const r = ((t % SECOND) + SECOND) % SECOND; // floor, so instants before 1970 format too
   const seconds = Number((t - r) / SECOND);
   return `${new Date(seconds * 1000).toISOString().slice(0, 19)}.${r.toString().padStart(7, "0")}Z`;
@@ -37,10 +37,10 @@ export function orderBetween(above: string | null, below: string | null, now: Da
   const a = above === null ? null : instantKey(above);
   const b = below === null ? null : instantKey(below);
   const n = BigInt(now.getTime()) * 10_000n;
-  if (a !== null && b !== null) return format(b + (a - b) / 2n);
-  if (a !== null) return format(a - SECOND);
-  if (b !== null) return format(b + SECOND > n ? b + SECOND : n);
-  return format(n);
+  if (a !== null && b !== null) return formatKey(b + (a - b) / 2n);
+  if (a !== null) return formatKey(a - SECOND);
+  if (b !== null) return formatKey(b + SECOND > n ? b + SECOND : n);
+  return formatKey(n);
 }
 
 /** Latest first; a missing or unreadable key last; 0 when tied. */
