@@ -730,9 +730,11 @@ makes no backup of its own. Today the protection is the operator's backups of th
 database and `BLOB_DIR` (Node), Durable Objects SQLite point-in-time recovery
 (Cloudflare), and the apps' export and import. Two additions to consider:
 
-- **A daily database backup on the server.** Not critical. On Node, `VACUUM INTO` a
-  timestamped file beside the database, keeping the last few; on Cloudflare, or as a
-  second copy, a copy to the R2 bucket.
+- **A daily database backup on the server.** Done for the Node host (2026-12-01): a daily
+  `VACUUM INTO` a dated file in `BACKUP_DIR`, keeping `BACKUP_KEEP` copies, on by default in
+  standalone mode (`workers/server/src/hosts/node/db-backup.ts`). Not done for Cloudflare,
+  whose Durable Object storage has 30-day point-in-time recovery; a copy to the R2 bucket
+  would add a second copy outside the Durable Object, if one is ever wanted.
 - **Export and import in the web client**, in the same JSON format as the apps' export,
   so a file exported from one client can be imported into another.
 

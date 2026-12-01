@@ -232,7 +232,7 @@ describe("reorderMyDayTask with tasks due today", () => {
   it("moves an uncommitted task due today, writing only CommittedOrder", async () => {
     const { h, patches } = seeded();
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "D2", position: { kind: "after", reference_id: "C1" } });
-    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T09:30:00Z` } });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T09:30:00.0000000Z` } });
     expect(patches).toEqual([{ CommittedOrder: `${today}T09:30:00Z` }]);
     expect(h.core.getMyDayFields("D2")).toEqual({ committed_day: null, committed_order: `${today}T09:30:00.0000000Z` });
   });
@@ -304,7 +304,7 @@ describe("reorderMyDayTask at To Do's one-second precision", () => {
   it("re-spaces upward when that side needs fewer writes", async () => {
     const { h, patches, order } = seeded(tied);
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "M", position: { kind: "after", reference_id: "A" } });
-    expect(r).toMatchObject({ ok: true, value: { committed_order: sec(50) } });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T05:58:50.0000000Z` } });
     expect(patches).toEqual([["A", { CommittedOrder: sec(51) }], ["M", { CommittedOrder: sec(50) }]]);
     expect(order()).toEqual(["A", "M", "B", "C", "D", "E"]);
   });
@@ -336,7 +336,7 @@ describe("reorderMyDayTask at To Do's one-second precision", () => {
   it("writes a whole-second midpoint when there is room", async () => {
     const { h, patches } = seeded([["X", 13], ["Y", 10], ["M", 1]]);
     const r = await reorderMyDayTask(h.ctx(), { list_id: "L1", task_id: "M", position: { kind: "after", reference_id: "X" } });
-    expect(r).toMatchObject({ ok: true, value: { committed_order: sec(11) } });
+    expect(r).toMatchObject({ ok: true, value: { committed_order: `${today}T05:58:11.0000000Z` } });
     expect(patches).toEqual([["M", { CommittedOrder: sec(11) }]]);
   });
 

@@ -15,9 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web: Export All Tasks (in the sidebar, above Sign out) saves every list, group and task, completed
   ones of any age included, with unsent edits and theme pictures, as `Potem Tasks YYYY-MM-DD.json`, in
   the Apple apps' export format, so their Import Tasks can read it. It needs a connection.
+- Node host: a daily copy of the database in `BACKUP_DIR` (default `backups` beside the
+  database), keeping the newest `BACKUP_KEEP` (default 7 in standalone mode, 0 in Graph mode).
+  `standalone_mode_no_backup` is now logged only when `BACKUP_KEEP` is 0.
 
 ### Fixed
 - Web: a long note no longer runs past the bottom of its card in the task pane.
+- Web: an install from a development deployment (teal icons) now uses its own manifest, so its window
+  colour is teal rather than production's blue. Both manifests list a maskable icon, so Android and
+  Chrome fill the icon's shape instead of shrinking it onto a white background.
+- MCP: `reorder_task`, `reorder_checklist_item`, `reorder_my_day_task`, the My Day tools,
+  `list_tasks_by_manual_order`, `list_checklist_items` and `get_task` with `include_checklist_order`
+  report order values in the stored form (UTC, seven fractional digits) instead of whatever form
+  Substrate or the computation produced (`…:00Z`, `…:00.000Z`).
 
 ## [0.22.0] – 2026-11-30
 

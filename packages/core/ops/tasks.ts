@@ -14,6 +14,7 @@ import { committedDatePart, todayInTimeZone } from "./my-day";
 import { computeOrder, orderValues, type ReorderPosition } from "./position";
 import { err, ok, type ToolResult } from "./result";
 import * as standalone from "./standalone/tasks";
+import { normalizeOrder } from "../util/order-format";
 
 // task.create / task.update / task.delete / task.move / task.reorder
 // (docs/SYNC-API.md section 5.2).
@@ -805,6 +806,6 @@ export function reorderTask(
     await bestEffort("index_update_order_failed", { task_id }, () =>
       ctx.index.updateMyDayFields(task_id, { order_datetime: computed.value }),
     );
-    return ok({ list_id, task_id, task, order_datetime: computed.value });
+    return ok({ list_id, task_id, task, order_datetime: normalizeOrder(computed.value) });
   });
 }

@@ -6,6 +6,7 @@ import { computeOrder, orderValues, type ReorderPosition } from "./position";
 import { msToOrder, ORDER_NUDGE_MS, orderToMs } from "./reorder";
 import { err, ok, type ToolResult } from "./result";
 import * as standalone from "./standalone/steps";
+import { normalizeOrder, normalizeOrderOrNull } from "../util/order-format";
 
 // step.create / step.update / step.delete / step.reorder (docs/SYNC-API.md
 // section 5.2). A step is a Graph checklistItem; its manual order is
@@ -163,11 +164,11 @@ export function reorderStep(
       .map((s) => ({
         item_id: s.Id ?? null,
         display_name: s.Subject ?? null,
-        order_datetime: s.Id === item_id ? newOrder : (s.OrderDateTime ?? null),
+        order_datetime: normalizeOrderOrNull(s.Id === item_id ? newOrder : (s.OrderDateTime ?? null)),
         is_checked: s.IsCompleted ?? null,
       }))
       .sort((a, b) => compareOrderDateTimeDesc(a.order_datetime, b.order_datetime));
-    return ok({ list_id, task_id, item_id, order_datetime: newOrder, ordered_items });
+    return ok({ list_id, task_id, item_id, order_datetime: normalizeOrder(newOrder), ordered_items });
   });
 }
 
