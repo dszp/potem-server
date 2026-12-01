@@ -15,7 +15,6 @@ import { type TaskView, signedOutLines } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
 import { type Editing, flushWithin } from "./editing.ts";
 import { exportAllTasks, exportNotice } from "./export.ts";
-import { defaultListId } from "./edits.ts";
 import { useToday } from "./use-today.ts";
 import { SearchDetail, SearchPane } from "./views/Search.tsx";
 import { EditStatus, type UpdateWatch } from "./views/Notice.tsx";
@@ -302,7 +301,7 @@ function Ready() {
       session,
       online,
       pending: editing.outbox.pending(),
-      context: { today: loader.today(), defaultListId: defaultListId(store) ?? "" },
+      context: editing.pendingContext(),
       // The store is sealed when the session ends and when another tab's Use here takes the data.
       stillCurrent: () => !session.signedOut && !store.sealed,
     })

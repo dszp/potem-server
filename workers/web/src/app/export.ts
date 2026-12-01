@@ -14,7 +14,7 @@ import type { PendingContext } from "../sync/overlay.ts";
 import { pullAll } from "../sync/pull.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import { MirrorStore } from "../sync/store.ts";
-import { type ApiFetch, type Host, NetworkError, type Session, SignedOutError, type Transport } from "./host.ts";
+import { type ApiFetch, type Host, type Session, SignedOutError, type Transport } from "./host.ts";
 import { changesFetchPage } from "./loader.ts";
 import { localDay } from "./note-text.ts";
 
@@ -56,17 +56,16 @@ export async function exportAllTasks(deps: ExportDeps): Promise<ExportResult> {
 
   const store = new MirrorStore();
   store.setPending(pending, context);
-  try {
-    await pullAll(changesFetchPage(deps.api, deps.session, "all"), store, DISCARD, null);
-  } catch (e) {
-    if (e instanceof NetworkError) return { status: "offline" };
-    throw e;
-  }
+  // Online at the start: a pull with no answer from here on (a dropped
+  // connection, the 30 s timeout) is a failure to try again, not "offline".
+  await pullAll(changesFetchPage(deps.api, deps.session, "all"), store, DISCARD, null);
 
   const jpegs = new Map<string, string>();
   let unreadPictures = 0;
   // One at a time: a few pictures at most, each up to 15 MiB.
   for (const { id } of store.themeImages()) {
+    // Each read can take minutes; stop once the file can't be saved anyway.
+    if (!deps.stillCurrent()) throw new Error("export: this tab is no longer the active one");
     const b64 = await readPicture(deps.readThemeImage, id);
     if (b64 === null) unreadPictures += 1;
     else jpegs.set(id, b64);

@@ -131,17 +131,17 @@ export class MirrorStore {
     this.#notify(dirty);
   }
 
+  /** true once seal() has run: the session ended, or the tab handed its data to another. */
+  get sealed(): boolean {
+    return this.#sealed;
+  }
+
   /**
    * Refuses every later page; clear() still works. The page seals the store
    * when the session ends, so a response that lands afterwards can't refill
    * it. There is no unseal: signing in again is a navigation to /auth/login,
    * which loads a fresh page with a fresh store.
    */
-  /** true once seal() has run: the session ended, or the tab handed its data to another. */
-  get sealed(): boolean {
-    return this.#sealed;
-  }
-
   seal(): void {
     this.#sealed = true;
     this.#notify(this.#dropOverlay());

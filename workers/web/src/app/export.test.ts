@@ -116,13 +116,31 @@ describe("exportAllTasks", () => {
     expect(await exportAllTasks(deps)).toEqual({ status: "saved", unreadPictures: 0, tasksLeftOut: 1 });
   });
 
-  it("answers offline when the pull gets no answer", async () => {
+  // Online at the start, so a pull with no answer (a dropped connection or the
+  // 30 s timeout) is a failure to retry, not "Connect to export".
+  it("fails, saving nothing, when the pull gets no answer after starting online", async () => {
     const { deps, saveFile } = setup([], {
       api: async () => {
         throw new NetworkError(new TypeError("Failed to fetch"));
       },
     });
-    expect(await exportAllTasks(deps)).toEqual({ status: "offline" });
+    await expect(exportAllTasks(deps)).rejects.toBeInstanceOf(NetworkError);
+    expect(saveFile).not.toHaveBeenCalled();
+  });
+
+  it("stops reading pictures once the tab is no longer the active one", async () => {
+    let current = true;
+    const reads: string[] = [];
+    const { deps, saveFile } = setup([page([image("a"), image("b")], "1", false)], {
+      readThemeImage: async (id: string) => {
+        reads.push(id);
+        current = false;
+        return new Response(new Uint8Array([1]));
+      },
+      stillCurrent: () => current,
+    });
+    await expect(exportAllTasks(deps)).rejects.toThrow();
+    expect(reads).toEqual(["a"]);
     expect(saveFile).not.toHaveBeenCalled();
   });
 
