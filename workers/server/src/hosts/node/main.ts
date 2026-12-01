@@ -3,6 +3,7 @@ import { log } from "@potem/core/log";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dailyBlobSweep } from "./blob-sweep";
+import { dailyDatabaseBackup } from "./db-backup";
 import { fsBlobStore } from "./fs-blobs";
 import { openDatabase } from "./sqlite-db";
 import { prepareNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
@@ -28,6 +29,9 @@ const dbPath = process.env.MSTODO_DB ?? "/data/mstodo.sqlite";
 // directory beside the database unless BLOB_DIR names another, created 0700
 // now so a bad path stops the start; the umask above keeps its files 0600.
 const blobDir = process.env.BLOB_DIR || join(dirname(dbPath), "blobs");
+// Daily copies of the database (db-backup.ts): BACKUP_DIR, or a directory
+// beside the database. Created on the first backup, 0700.
+const backupDir = process.env.BACKUP_DIR || join(dirname(dbPath), "backups");
 mkdirSync(blobDir, { recursive: true, mode: 0o700 });
 chmodSync(blobDir, 0o700); // an existing directory is tightened too
 const port = Number(process.env.PORT ?? 8787);
@@ -79,14 +83,17 @@ try {
   db.close();
   configError(e);
 }
-const { env, core, state, push } = built;
+const { env, core, state, push, backupKeep } = built;
 
 sweepKv(db);
 const sweepBlobsDaily = dailyBlobSweep({ blobs: env.BLOBS, index: env.ownerIndex(), state });
+const backupDaily = dailyDatabaseBackup({ db, dbPath, dir: backupDir, keep: backupKeep, state });
+if (backupKeep > 0) log.info("db_backup_on", { dir: backupDir, keep: backupKeep });
 const scheduler = startScheduler(core, state, {
-  maintenance: () => {
+  maintenance: async () => {
     sweepKv(db);
-    return sweepBlobsDaily();
+    await backupDaily();
+    await sweepBlobsDaily();
   },
 });
 const handler = createHandler(env, { publicOrigin });

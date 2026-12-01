@@ -1904,15 +1904,14 @@ Three consequences for the design:
 - **Reverse proxies must pass WebSocket upgrades.** A Node deployment behind nginx,
   Caddy or Traefik needs the upgrade headers forwarded for `/api/v1/sync/socket`.
   `NODE-HOSTING.md` gets the snippet when push ships.
-- **Backups become the operator's job once the server is primary storage.** The
-  server makes no backup of its own. On Cloudflare, Durable Objects SQLite
-  point-in-time recovery is the platform's recovery for the index; the R2 bucket is
-  the operator's to protect. A Node deployment has whatever the operator sets up: a
-  Node server in `SYNC_SOURCE=standalone` depends on backups of the database and `BLOB_DIR`
-  (`NODE-HOSTING.md`), and it logs `standalone_mode_no_backup` at startup to say so. The
-  apps' export and import is the other protection. A built-in daily backup is under
-  consideration (ROADMAP section 16). In Graph mode none of this matters, since
-  Microsoft holds the data.
+- **Backups become the operator's job once the server is primary storage.** On
+  Cloudflare, Durable Objects SQLite point-in-time recovery is the platform's recovery
+  for the index; the R2 bucket is the operator's to protect. A Node server in
+  `SYNC_SOURCE=standalone` keeps daily copies of its database beside it (`BACKUP_KEEP`,
+  default 7; `NODE-HOSTING.md`), which the operator copies elsewhere along with
+  `BLOB_DIR`; with `BACKUP_KEEP=0` it logs `standalone_mode_no_backup` at startup. The
+  apps' export and import is the other protection. In Graph mode none of this matters,
+  since Microsoft holds the data.
 
 ---
 

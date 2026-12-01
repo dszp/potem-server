@@ -357,15 +357,27 @@ describe("standalone mode: the Microsoft machinery is off (node)", () => {
 
 describe("standalone mode: startup (node)", () => {
   const vars = { TIMEZONE: "UTC", MS_TENANT_ID: "t", MS_CLIENT_ID: "c", MS_CLIENT_SECRET: "test-secret", OWNER_EMAIL: "test-owner@example.com" };
-  it("a standalone server warns at startup that the server does not back up its data", async () => {
+  it("a standalone server backs up its database daily by default, keeping 7 copies", async () => {
     const warn = vi.spyOn(log, "warn");
-    await prepareNodeEnv(openDatabase(":memory:"), { ...vars, SYNC_SOURCE: "standalone" });
+    const built = await prepareNodeEnv(openDatabase(":memory:"), { ...vars, SYNC_SOURCE: "standalone" });
+    expect(built.backupKeep).toBe(7);
+    expect(warn.mock.calls.filter(([event]) => event === "standalone_mode_no_backup")).toHaveLength(0);
+    warn.mockRestore();
+  });
+  it("a standalone server with BACKUP_KEEP=0 warns at startup that the server does not back up its data", async () => {
+    const warn = vi.spyOn(log, "warn");
+    const built = await prepareNodeEnv(openDatabase(":memory:"), { ...vars, SYNC_SOURCE: "standalone", BACKUP_KEEP: "0" });
+    expect(built.backupKeep).toBe(0);
     expect(warn.mock.calls.filter(([event]) => event === "standalone_mode_no_backup")).toHaveLength(1);
     warn.mockRestore();
   });
-  it("a Graph server does not", async () => {
+  it("refuses a BACKUP_KEEP that isn't a whole number from 0 to 365", async () => {
+    await expect(prepareNodeEnv(openDatabase(":memory:"), { ...vars, BACKUP_KEEP: "many" })).rejects.toMatchObject({ key: "BACKUP_KEEP" });
+  });
+  it("a Graph server does not back up or warn, unless BACKUP_KEEP asks", async () => {
+    expect((await prepareNodeEnv(openDatabase(":memory:"), { ...vars, BACKUP_KEEP: "3" })).backupKeep).toBe(3);
     const warn = vi.spyOn(log, "warn");
-    await prepareNodeEnv(openDatabase(":memory:"), vars);
+    expect((await prepareNodeEnv(openDatabase(":memory:"), vars)).backupKeep).toBe(0);
     expect(warn.mock.calls.filter(([event]) => event === "standalone_mode_no_backup")).toHaveLength(0);
     warn.mockRestore();
   });

@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   italic, links), as in the Mac app, with a switch to plain text that this browser remembers. Note
   content never renders as HTML, and images show as their alt text.
 - Web: Add Dated Line puts `- YYYY-MM-DD - ` at the top of a note, with the cursor after it.
+- Node host: a daily copy of the database in `BACKUP_DIR` (default `backups` beside the
+  database), keeping the newest `BACKUP_KEEP` (default 7 in standalone mode, 0 in Graph mode).
+  `standalone_mode_no_backup` is now logged only when `BACKUP_KEEP` is 0.
 
 ### Fixed
 - Web: a long note no longer runs past the bottom of its card in the task pane.

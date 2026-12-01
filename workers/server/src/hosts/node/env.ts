@@ -113,13 +113,27 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
 export async function prepareNodeEnv(db: DatabaseSync, vars: Record<string, string | undefined>, blobs?: BlobStore) {
   const built = buildNodeEnv(db, vars, blobs);
   const { stored } = await built.core.syncSource();
-  // In standalone mode this server holds the only copy of the tasks, and it makes
-  // no backup of its own (ROADMAP section 16). Said once per start, where an
-  // operator reading the logs will see it.
-  if (stored === "standalone") {
+  // In standalone mode this server holds the only copy of the tasks. It keeps
+  // daily copies of the database (db-backup.ts) unless BACKUP_KEEP is 0; then
+  // it says, once per start where an operator reading the logs will see it,
+  // that it makes no backup of its own.
+  const keep = backupKeep(vars.BACKUP_KEEP, stored);
+  if (stored === "standalone" && keep === 0) {
     log.warn("standalone_mode_no_backup", {
       message: "This server keeps the only copy of its tasks and does not back them up. Back up the database file and BLOB_DIR.",
     });
   }
-  return built;
+  return { ...built, backupKeep: keep };
+}
+
+const DEFAULT_KEEP_STANDALONE = 7;
+const MAX_KEEP = 365;
+
+/** How many daily copies to keep: BACKUP_KEEP, else 7 in standalone mode and 0 (off) with Microsoft To Do. */
+export function backupKeep(value: string | undefined, source: "graph" | "standalone"): number {
+  if (value === undefined || value === "") return source === "standalone" ? DEFAULT_KEEP_STANDALONE : 0;
+  if (!/^\d{1,3}$/.test(value) || Number(value) > MAX_KEEP) {
+    throw new InvalidConfigError("BACKUP_KEEP", `a whole number from 0 to ${MAX_KEEP}`);
+  }
+  return Number(value);
 }
