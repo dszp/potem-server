@@ -10,6 +10,7 @@ import { err, ok, type ToolResult } from "../result";
 import type { OrderedStep, StepResult } from "../steps";
 import { applyStandalone, mintSid } from "./common";
 import { rowToItem, type StepRow } from "./reads";
+import { normalizeOrder, normalizeOrderOrNull } from "../../util/order-format";
 
 
 const stepsOf = async (ctx: OpsContext, task_id: string) => (await ctx.index.getChecklistItems(task_id)) as StepRow[];
@@ -120,10 +121,10 @@ export function reorderStep(
       .map((s) => ({
         item_id: s.item_id,
         display_name: s.display_name,
-        order_datetime: s.item_id === item_id ? newOrder : (s.order_datetime ?? null),
+        order_datetime: normalizeOrderOrNull(s.item_id === item_id ? newOrder : (s.order_datetime ?? null)),
         is_checked: !!s.is_checked,
       }))
       .sort((a, b) => compareOrderDateTimeDesc(a.order_datetime, b.order_datetime));
-    return ok({ list_id, task_id, item_id, order_datetime: newOrder, ordered_items });
+    return ok({ list_id, task_id, item_id, order_datetime: normalizeOrder(newOrder), ordered_items });
   });
 }

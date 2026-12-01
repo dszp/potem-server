@@ -72,6 +72,7 @@ import { createList, deleteList, updateList } from "../ops/lists";
 import { createStep, deleteStep, reorderStep, updateStep } from "../ops/steps";
 import { createLink, deleteLink, updateLink } from "../ops/links";
 import { addToMyDay, committedDatePart, removeFromMyDay, reorderMyDayTask, todayInTimeZone } from "../ops/my-day";
+import { normalizeOrder, normalizeOrderOrNull } from "../util/order-format";
 
 const LISTS_URL = "https://graph.microsoft.com/v1.0/me/todo/lists";
 
@@ -418,7 +419,7 @@ function reorderMyDayResponse(args: {
           ...projectSubstrateTaskDetails(task),
           committed_day: committedDatePart(task.CommittedDay),
           // Echo the value we PATCHed if the response omits it.
-          committed_order: task.CommittedOrder ?? newOrder,
+          committed_order: normalizeOrder(task.CommittedOrder ?? newOrder),
         }),
       },
     ],
@@ -3491,7 +3492,7 @@ class ToDoTools implements TokenProvider {
               title: task.Subject ?? null,
               ...projectSubstrateTaskDetails(task),
               // Echo the value we PATCHed if the response omits it.
-              order_datetime: task.OrderDateTime ?? newOrder,
+              order_datetime: normalizeOrder(task.OrderDateTime ?? newOrder),
             }),
           );
         }),
@@ -3833,7 +3834,7 @@ class ToDoTools implements TokenProvider {
       // block ~40s on a throttled mailbox.
       const subtasks = await sub.listSubtasks(listId, taskId, { fast: true });
       const map = new Map<string, string | null>();
-      for (const s of subtasks) if (s.Id) map.set(s.Id, s.OrderDateTime ?? null);
+      for (const s of subtasks) if (s.Id) map.set(s.Id, normalizeOrderOrNull(s.OrderDateTime ?? null));
       return map;
     } catch (e) {
       log.warn("checklist_order_unavailable", { taskId, error: String(e) });

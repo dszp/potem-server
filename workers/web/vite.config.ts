@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 // Files from public/ the service worker keeps beside the build's own: the
 // build doesn't emit them, so the list names them.
-const PUBLIC_SHELL_FILES = ["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"];
+const PUBLIC_SHELL_FILES = ["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/manifest.webmanifest"];
 
 // Not listed (a teal deployment serves them under the blue names), but hashed:
 // a change to them alone must still give the worker new bytes.

@@ -21,7 +21,7 @@ const fetchPath = (path) => (path === SHELL ? "/" : path);
 // lists the same ones). They are served network first and from the cache only
 // when the network rejects, so an offline start still has the saved theme,
 // icons and manifest while an online one always sees the current copy.
-const PUBLIC_FILES = new Set(["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"]);
+const PUBLIC_FILES = new Set(["/theme.js", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/manifest.webmanifest"]);
 
 /** Whether a response may be kept: a plain 200 that did not arrive by redirect. */
 const storable = (res) => res.status === 200 && !res.redirected && res.type !== "opaqueredirect";

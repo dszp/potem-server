@@ -62,8 +62,17 @@ type Checked = { ok: true; cfg: BffConfig; icon: Icon; fetchFn: Fetch } | { ok: 
 // The icon files at the site root are the blue set; a teal deployment serves
 // the same names from public/icons/teal/, so index.html and the sidebar logo
 // never need to know which deployment they are on.
-// The manifest's icon-192.png and icon-512.png are in the set for the same reason.
-const ICON_FILES = new Set(["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"]);
+// The manifest and the icons it lists are in the set for the same reason: the
+// teal manifest carries the teal theme colour.
+const ICON_FILES = new Set([
+  "/favicon.svg",
+  "/favicon.ico",
+  "/apple-touch-icon.png",
+  "/icon-192.png",
+  "/icon-512.png",
+  "/icon-maskable-512.png",
+  "/manifest.webmanifest",
+]);
 
 // The service worker script and the list of files it caches must be revalidated
 // on every load, or a deploy waits on the browser's HTTP cache before the page
@@ -196,7 +205,7 @@ export async function handleRequest(req: Request, env: Env, sockets: SocketRunti
   if (icon === "teal" && ICON_FILES.has(url.pathname)) {
     const teal = new URL(url);
     teal.pathname = `/icons/teal${url.pathname}`;
-    return withSecurityHeaders(await env.ASSETS.fetch(new Request(teal, req)), cfg, url.pathname);
+    return withSecurityHeaders(withAssetHeaders(await env.ASSETS.fetch(new Request(teal, req)), url.pathname), cfg, url.pathname);
   }
   return withSecurityHeaders(withAssetHeaders(await env.ASSETS.fetch(req), url.pathname), cfg, url.pathname);
 }

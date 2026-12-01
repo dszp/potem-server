@@ -225,8 +225,8 @@ describe("projectSubstrateTaskDetails (shared My Day detail projection)", () => 
       body_preview: "Call vendor re: invoice",
       created_date: "2026-05-20T12:00:00Z",
       last_modified_date: "2026-05-27T08:30:00Z",
-      order_datetime: "2026-05-27T14:03:00Z",
-      committed_order: "2026-05-27T15:10:00Z",
+      order_datetime: "2026-05-27T14:03:00.0000000Z",
+      committed_order: "2026-05-27T15:10:00.0000000Z",
     });
   });
 
@@ -236,7 +236,7 @@ describe("projectSubstrateTaskDetails (shared My Day detail projection)", () => 
       Subject: "s",
       CommittedOrder: "2026-05-27T04:11:49Z",
     });
-    expect(projectSubstrateTaskDetails(t).committed_order).toBe("2026-05-27T04:11:49Z");
+    expect(projectSubstrateTaskDetails(t).committed_order).toBe("2026-05-27T04:11:49.0000000Z");
   });
 
   it("committed_order is null when CommittedOrder is absent", () => {

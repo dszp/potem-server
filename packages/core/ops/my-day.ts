@@ -5,6 +5,7 @@ import type { ReorderPosition } from "./position";
 import { orderToMs } from "./reorder";
 import { err, ok, type ToolResult } from "./result";
 import * as standalone from "./standalone/my-day";
+import { normalizeOrder } from "../util/order-format";
 
 // myday.add / myday.remove / myday.reorder (docs/SYNC-API.md section 5.2). My
 // Day is invisible to Graph: membership is the Substrate task's CommittedDay
@@ -126,7 +127,7 @@ export function reorderMyDayTask(
       if (orderToMs(position.order) === null) return err("invalid_order", { order: position.order, hint: "Use an ISO 8601 timestamp." });
       const sub = await ctx.substrate();
       const task = await writeCommittedOrder(ctx, sub, list_id, task_id, position.order);
-      return ok({ list_id, task_id, day: day.value, task, committed_order: position.order, respaced: 0 });
+      return ok({ list_id, task_id, day: day.value, task, committed_order: normalizeOrder(position.order), respaced: 0 });
     }
     const today = todayInTimeZone(ctx.env.TIMEZONE);
     const { rows } = await ctx.index.queryMyDayReorderSet(day.value, ctx.env.TIMEZONE, day.value === today);
@@ -148,7 +149,7 @@ export function reorderMyDayTask(
     for (const n of plan.respace) await writeCommittedOrder(ctx, sub, n.list_id, n.task_id, secondsToCommittedOrder(n.seconds));
     const newOrder = secondsToCommittedOrder(plan.seconds);
     const task = await writeCommittedOrder(ctx, sub, list_id, task_id, newOrder);
-    return ok({ list_id, task_id, day: day.value, task, committed_order: newOrder, respaced: plan.respace.length });
+    return ok({ list_id, task_id, day: day.value, task, committed_order: normalizeOrder(newOrder), respaced: plan.respace.length });
   });
 }
 
