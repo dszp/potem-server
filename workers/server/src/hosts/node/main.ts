@@ -3,6 +3,7 @@ import { log } from "@potem/core/log";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dailyBlobSweep } from "./blob-sweep";
+import { dailyDatabaseBackup, prepareBackupDir } from "./db-backup";
 import { fsBlobStore } from "./fs-blobs";
 import { openDatabase } from "./sqlite-db";
 import { prepareNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
@@ -13,7 +14,8 @@ import { upgradeHeaders } from "./ws-push";
 import { installProcessHandlers, withTimeout } from "./lifecycle";
 
 // Node entry point. Configuration comes from process.env under the same names
-// the Worker uses, plus MSTODO_DB (SQLite file), PORT and HOST. SERVICE_BASE_URL
+// the Worker uses, plus MSTODO_DB (SQLite file), BACKUP_KEEP and BACKUP_DIR (the
+// daily database copies, db-backup.ts), BLOB_DIR, PORT and HOST. SERVICE_BASE_URL
 // is required: it is this deployment's public origin (https, or http on
 // localhost for dev), and every request is served as if addressed to it. Only
 // key names are ever logged, never values.
@@ -28,6 +30,9 @@ const dbPath = process.env.MSTODO_DB ?? "/data/mstodo.sqlite";
 // directory beside the database unless BLOB_DIR names another, created 0700
 // now so a bad path stops the start; the umask above keeps its files 0600.
 const blobDir = process.env.BLOB_DIR || join(dirname(dbPath), "blobs");
+// Daily copies of the database (db-backup.ts): BACKUP_DIR, or a directory
+// beside the database. Checked at startup when backups are on, created 0700.
+const backupDir = process.env.BACKUP_DIR || join(dirname(dbPath), "backups");
 mkdirSync(blobDir, { recursive: true, mode: 0o700 });
 chmodSync(blobDir, 0o700); // an existing directory is tightened too
 const port = Number(process.env.PORT ?? 8787);
@@ -79,14 +84,26 @@ try {
   db.close();
   configError(e);
 }
-const { env, core, state, push } = built;
+const { env, core, state, push, backupKeep } = built;
 
 sweepKv(db);
 const sweepBlobsDaily = dailyBlobSweep({ blobs: env.BLOBS, index: env.ownerIndex(), state });
+if (backupKeep > 0) {
+  // A bad path stops the start, as BLOB_DIR's does, rather than failing a
+  // day later where nobody is looking.
+  try {
+    prepareBackupDir(backupDir);
+  } catch (e) {
+    configError(new InvalidConfigError("BACKUP_DIR", e instanceof Error ? e.message : String(e)));
+  }
+}
+const backupDaily = dailyDatabaseBackup({ db, dbPath, dir: backupDir, keep: backupKeep, state });
+if (backupKeep > 0) log.info("db_backup_on", { dir: backupDir, keep: backupKeep });
 const scheduler = startScheduler(core, state, {
-  maintenance: () => {
+  maintenance: async () => {
     sweepKv(db);
-    return sweepBlobsDaily();
+    await backupDaily();
+    await sweepBlobsDaily();
   },
 });
 const handler = createHandler(env, { publicOrigin });

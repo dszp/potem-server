@@ -37,7 +37,7 @@ Replace `HOST` with the public hostname your reverse proxy serves. It must match
 ## Configure the environment
 
 The server reads its settings from environment variables. The names are the same as the Worker's
-secrets and `vars`; the Node host adds `MSTODO_DB`, `PORT`, and `HOST`.
+secrets and `vars`; the Node host adds `MSTODO_DB`, `BACKUP_KEEP`, `BACKUP_DIR`, `PORT`, and `HOST`.
 
 These variables are required:
 
@@ -64,6 +64,8 @@ These variables are optional:
 | `MSTODO_DB` | `/data/mstodo.sqlite` | Path of the SQLite database file. |
 | `SYNC_SOURCE` | `graph` | Where tasks live: `graph` (Microsoft To Do, the database is a cache) or `standalone` (the database is the only copy). See [Standalone mode](#standalone-mode). |
 | `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In standalone mode these files are the only copy of an attachment, so back it up with the database. Graph mode now caches attachments here too. The directory is tightened to `0700` at startup. A daily sweep removes files no attachment or theme image refers to. |
+| `BACKUP_KEEP` | `7` in standalone mode, `0` in Graph mode | How many daily copies of the database to keep. `0` turns the daily backup off. A whole number from 0 to 365. See [Back up the database](#back-up-the-database). |
+| `BACKUP_DIR` | `backups` beside `MSTODO_DB` | Directory for the daily copies. When backups are on, the server creates it at startup, tightens an existing one to mode `0700` when it owns it (logging `backup_dir_mode_unchanged` when it can't), and refuses to start if it can't write there. |
 | `PORT` | `8787` | The HTTP port the server listens on. |
 | `HOST` | `127.0.0.1` | The address the server binds. The container image sets `0.0.0.0` so the published port reaches it; Compose still publishes the port on `127.0.0.1` only. |
 
@@ -111,10 +113,12 @@ In standalone mode:
   with `403` (`owner_mismatch`). Nothing is deleted. In Graph mode the same sign-in
   clears the cache, because Microsoft holds the data.
 
-The server doesn't back up your data. The database and `BLOB_DIR` are the only copy of
-your tasks and files, so back up both; see [Back up the database](#back-up-the-database).
-The apps' export and import is a second copy you control. At each start, a standalone server
-logs `standalone_mode_no_backup` as a reminder.
+The database and `BLOB_DIR` are the only copy of your tasks and files. A standalone server
+keeps a copy of the database each day in `BACKUP_DIR`, but those copies are on the same disk,
+and attachment files aren't copied. Copy `BACKUP_DIR` and `BLOB_DIR` to another machine; see
+[Back up the database](#back-up-the-database). The apps' export and import is a second copy you
+control. If you set `BACKUP_KEEP=0`, the server logs `standalone_mode_no_backup` at each start
+as a reminder.
 
 ## Run with Docker Compose
 
@@ -235,6 +239,40 @@ Set a body limit in your reverse proxy as well, such as `client_max_body_size` i
 
 ## Back up the database
 
+### Daily copies
+
+Once a day the server writes a copy of the database to `BACKUP_DIR`, named after the database
+file and the time in UTC, for example `mstodo-20261201T030405Z.sqlite`. It keeps the newest
+`BACKUP_KEEP` copies and deletes older ones; it never deletes other files in the directory. The
+first copy is made about 15 minutes after the server starts, and the time of the last attempt is
+stored in the database, so a restart doesn't make an extra copy. Each copy is a complete
+database, written with SQLite's `VACUUM INTO` while the server runs.
+
+This is on by default in standalone mode (7 copies) and off in Graph mode, where Microsoft To Do
+holds the tasks. The log shows `db_backup_on` at startup, `db_backup_done` for each copy, and
+`db_backup_failed` when a copy can't be written; a failed copy is tried again an hour later.
+A copy is written under a temporary name (`….sqlite.tmp`) and renamed when it is complete, so
+an interrupted copy is never counted as one; the next run deletes it.
+
+The copies are on the same disk as the database, so they protect against mistakes and a damaged
+database, not a lost disk. Copy `BACKUP_DIR` somewhere else on a schedule.
+
+To restore a copy:
+
+1. Stop the server.
+2. Copy (don't move) the backup over `mstodo.sqlite`, and delete any `mstodo.sqlite-wal` and
+   `mstodo.sqlite-shm` files.
+3. Make sure the server's user owns the file and can read it. In the container image that is the
+   `node` user.
+4. Start the server.
+
+Each copy carries a new sync epoch, so every app and browser runs a full sync against the
+restored database instead of keeping changes made after the copy. A restore also brings back
+the MCP client grants as they were: if you ran `revoke_all_connections` after the copy was
+made, run it again.
+
+### Copies you make yourself
+
 The database uses SQLite's write-ahead log, so recent changes can sit in `mstodo.sqlite-wal`
 rather than in the main file. Copying `mstodo.sqlite` alone while the server runs can produce an
 incomplete backup. Use one of these methods:
@@ -252,8 +290,10 @@ incomplete backup. Use one of these methods:
   `node` command with your `MSTODO_DB` path.
 
 In standalone mode, also copy the `BLOB_DIR` directory, which holds the only copy of each
-attachment. Back up the database first, then the directory: a file the database doesn't
-refer to is harmless, but a missing file is a lost attachment.
+attachment; the daily copies don't include it. Back up the database first, then the directory: a
+file the database doesn't refer to is harmless, but a missing file is a lost attachment. A
+daily sweep deletes files the current database no longer refers to, so after you restore an
+older copy, attachments deleted since then are missing unless your copy of `BLOB_DIR` has them.
 
 Treat backups as secrets. They contain sealed Microsoft tokens and the MCP client grants.
 
