@@ -164,15 +164,24 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
   }
 
   // POST …/query/paged readers share this shape: { items, totalCount }.
-  async function walkPaged<T>(path: string, pageSize: number, firstPage: number, request: (page: number) => Json, map: (o: unknown, p: string) => T): Promise<T[]> {
-    const out: T[] = [];
+  // Rows are kept once per id. Pages that shift while they are read can
+  // repeat a row and skip another; a result with fewer ids than totalCount
+  // is refused rather than returned short, because a reader takes a missing
+  // to-do as gone from Ninety.
+  async function walkPaged<T extends { id: string }>(path: string, pageSize: number, firstPage: number, request: (page: number) => Json, map: (o: unknown, p: string) => T): Promise<T[]> {
+    const out = new Map<string, T>();
+    let rows = 0;
     for (let n = 0; n < MAX_PAGES; n++) {
       const body = await call("POST", path, { body: request(firstPage + n) });
       if (!isObject(body) || !Array.isArray(body.items)) throw badResponse(path, "items is not an array");
       if (typeof body.totalCount !== "number" || !Number.isFinite(body.totalCount)) throw badResponse(path, "totalCount is not a number");
       const items = body.items.map((i) => map(i, path));
-      out.push(...items);
-      if (out.length >= body.totalCount) return out;
+      for (const i of items) if (!out.has(i.id)) out.set(i.id, i);
+      rows += items.length;
+      if (rows >= body.totalCount) {
+        if (out.size < body.totalCount) throw badResponse(path, "repeated rows before totalCount");
+        return [...out.values()];
+      }
       if (items.length < pageSize) throw badResponse(path, "short page before totalCount");
     }
     throw badResponse(path, "too many pages");

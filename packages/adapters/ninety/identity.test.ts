@@ -9,7 +9,8 @@ const OTHER_CO = "aaaaaaaaaaaaaaaaaaaaaaa1";
 const ME = "aaaaaaaaaaaaaaaaaaaaaaa9";
 const SOMEONE = "aaaaaaaaaaaaaaaaaaaaaaa8";
 const user = (id: string, primaryEmail = "Owner@Example.com"): NinetyUser => ({ id, primaryEmail, teamIds: [] });
-const todo = (userId = ME, companyId = COMPANY) => ({ id: "c".repeat(24), userId, companyId }) as NinetyTodo;
+let next = 0;
+const todo = (userId = ME, companyId = COMPANY) => ({ id: `c${String(next++).padStart(23, "0")}`, userId, companyId }) as NinetyTodo;
 
 function client(o: { users?: NinetyUser[] | NinetyError; todos?: NinetyTodo[] | NinetyError } = {}): NinetyClient & { calls: string[] } {
   const calls: string[] = [];
@@ -20,8 +21,8 @@ function client(o: { users?: NinetyUser[] | NinetyError; todos?: NinetyTodo[] | 
       calls.push(`usersByEmail ${email}`);
       return answer(o.users ?? [user(ME)]);
     },
-    queryTodos: () => {
-      calls.push("queryTodos");
+    queryTodos: (q: object) => {
+      calls.push(`queryTodos ${JSON.stringify(q)}`);
       return answer(o.todos ?? [todo()]);
     },
   } as unknown as NinetyClient & { calls: string[] };
@@ -33,7 +34,8 @@ describe("resolveIdentity", () => {
   it("resolves the user from ninety_email and checks the caller's to-dos", async () => {
     const c = client();
     expect(await resolveIdentity(c, "owner@example.com")).toEqual({ userId: ME, companyId: COMPANY });
-    expect(c.calls).toEqual(["usersByEmail owner@example.com", "queryTodos"]);
+    // Team and personal to-dos are two reads (readOwnTodos).
+    expect(c.calls).toEqual(["usersByEmail owner@example.com", "queryTodos {}", "queryTodos {\"isPersonal\":true}"]);
     // The caller's to-dos already read this tick are used as they are.
     const d = client();
     expect(await resolveIdentity(d, "OWNER@example.COM", [todo()])).toEqual({ userId: ME, companyId: COMPANY });
@@ -46,6 +48,8 @@ describe("resolveIdentity", () => {
     expect(await resolveIdentity(client({ users: [] }), "owner@example.com")).toEqual({ error: "identity_unknown" });
     expect(await resolveIdentity(client({ users: [user(ME), user(SOMEONE)] }), "owner@example.com")).toEqual({ error: "identity_unknown" });
     expect(await resolveIdentity(client({ users: [user(ME, "someone@example.com")] }), "owner@example.com")).toEqual({ error: "identity_unknown" });
+    // A user without an email can't be the one the owner named.
+    expect(await resolveIdentity(client({ users: [{ id: ME, teamIds: [] }] }), "owner@example.com")).toEqual({ error: "identity_unknown" });
     expect(await resolveIdentity(client(), "")).toEqual({ error: "identity_unknown" });
   });
 

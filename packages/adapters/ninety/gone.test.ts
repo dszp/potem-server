@@ -43,7 +43,7 @@ describe("resolveGone", () => {
   it("403 falls back to getTodo and records role member", async () => {
     const s = store();
     const { c, calls } = client({ company: forbidden, get: { [id(1)]: null } });
-    expect([...(await resolveGone([id(1)], { ninety: c, selfUserId: ME, store: s }))]).toEqual([[id(1), "deleted"]]);
+    expect([...(await resolveGone([id(1)], { ninety: c, selfUserId: ME, store: s }))]).toEqual([[id(1), "unknown"]]);
     expect(calls).toEqual(["company deleted=true", `get ${id(1)}`]);
     expect(await s.getMeta("role")).toBe("member");
   });
@@ -58,9 +58,30 @@ describe("resolveGone", () => {
     expect(await s.getMeta("role")).toBe("admin");
   });
 
-  it("404 means deleted", async () => {
-    const { c } = client({ company: forbidden, get: { [id(1)]: null } });
-    expect((await resolveGone([id(1)], { ninety: c, selfUserId: ME, store: store() })).get(id(1))).toBe("deleted");
+  it("404 means deleted, on two ticks in a row", async () => {
+    const s = store();
+    const { c } = client({ company: forbidden, get: { [id(1)]: null, [id(2)]: null } });
+    const tick = (ids: number[]) => resolveGone(ids.map(id), { ninety: c, selfUserId: ME, store: s });
+    expect([...(await tick([1, 2])).values()]).toEqual(["unknown", "unknown"]);
+    // To-do 2 is back in the results on the next tick: its first 404 is forgotten.
+    expect([...(await tick([1])).values()]).toEqual(["deleted"]);
+    expect([...(await tick([2])).values()]).toEqual(["unknown"]);
+    expect([...(await tick([2])).values()]).toEqual(["deleted"]);
+    // A tick with nothing gone forgets every 404 too.
+    await tick([]);
+    expect([...(await tick([1])).values()]).toEqual(["unknown"]);
+  });
+
+  it("a company row counts only when it is marked deleted and is the caller's", async () => {
+    const row = (n: number, extra: Partial<NinetyTodoSummary>) => ({ id: id(n), userId: ME, companyId: "x", title: "t", ...extra }) as NinetyTodoSummary;
+    // deleted=true also lists live to-dos; `deleted` may be absent on them.
+    const { c, calls } = client({
+      company: [row(1, {}), row(2, { deleted: false }), row(3, { deleted: true, userId: SOMEONE })],
+      get: { [id(1)]: mine(1), [id(2)]: mine(2), [id(3)]: mine(3) },
+    });
+    const r = await resolveGone([1, 2, 3].map(id), { ninety: c, selfUserId: ME, store: store() });
+    expect([...r.values()]).toEqual(["present", "present", "present"]);
+    expect(calls.slice(1)).toEqual([1, 2, 3].map((n) => `get ${id(n)}`));
   });
 
   it("another userId means reassigned", async () => {

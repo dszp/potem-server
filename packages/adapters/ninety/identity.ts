@@ -25,6 +25,13 @@ export type IdentityError = "token_refused" | "identity_unknown" | "identity_mis
 
 export const IDENTITY_META = "identity";
 
+// The caller's to-dos: team ones (a query without isPersonal returns only
+// those) and personal ones (isPersonal: true), once each by id.
+export async function readOwnTodos(ninety: NinetyClient): Promise<NinetyTodo[]> {
+  const [team, personal] = [await ninety.queryTodos({}), await ninety.queryTodos({ isPersonal: true })];
+  return [...new Map([...team, ...personal].map((t) => [t.id, t])).values()];
+}
+
 const TRANSIENT = new Set(["server", "network", "rate_limited", "bad_response"]);
 
 function mapError(e: unknown): { error: IdentityError } {
@@ -44,18 +51,21 @@ export async function resolveIdentity(ninety: NinetyClient, email: string, todos
   } catch (e) {
     return mapError(e);
   }
-  // Ninety may match the email in any case; a user whose address differs
-  // isn't the owner.
-  const match = users.filter((u) => u.primaryEmail === undefined || u.primaryEmail.trim().toLowerCase() === want);
+  // Ninety may match the email in any case; a user whose address differs, or
+  // who has none, isn't the owner.
+  const match = users.filter((u) => u.primaryEmail?.trim().toLowerCase() === want);
   if (match.length !== 1) return { error: "identity_unknown" };
   const userId = match[0].id;
   if (todos === undefined) {
     try {
-      todos = await ninety.queryTodos({});
+      todos = await readOwnTodos(ninety);
     } catch (e) {
       return mapError(e);
     }
   }
+  // With no to-dos of their own nothing here confirms the user beyond the
+  // email; the deletion pass then still checks each gone to-do's owner by
+  // id (gone.ts), so a wrong user can't delete through an empty list.
   const companies = new Set(todos.map((t) => t.companyId));
   if (todos.some((t) => t.userId !== userId) || companies.size > 1) return { error: "identity_mismatch" };
   return { userId, companyId: companies.size === 1 ? [...companies][0] : null };

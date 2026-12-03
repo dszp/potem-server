@@ -6,9 +6,14 @@
 //   means the token's user isn't an admin: meta role=member, and each id is
 //   read with GET /todos/{id}. The company call is tried again every tick,
 //   so a promotion is noticed.
-// - GET /todos/{id}: 404 is deleted; the caller's own to-do is present (an
-//   archived one, for example) and keeps its task; another user's is
-//   reassigned. Any failure but a 401 is unknown and keeps the task.
+// - A company row is proof only when it is marked `deleted: true` and is the
+//   caller's: the deleted=true listing returns live to-dos too, with
+//   `deleted` false or absent.
+// - GET /todos/{id}: the caller's own to-do is present (an archived one, for
+//   example) and keeps its task; another user's is reassigned. A 404 is
+//   deleted only on two ticks in a row (meta gone:404 holds the ids that
+//   answered 404 on the last tick), so one wrong answer deletes nothing.
+//   Any failure but a 401 is unknown and keeps the task.
 // - Deleted or reassigned: the task is deleted, as Ninety's integration does
 //   (spec rule 5).
 // - The circuit breaker: a pass that would delete more than 5 tasks, or more
@@ -32,14 +37,24 @@ const CONFIRMED_META = "deletions:confirmed";
 const MAX_PASS = 5;
 const MAX_SHARE = 0.1;
 const MAX_BATCH = 25;
+const NOT_FOUND_META = "gone:404";
 
 const unauthorized = (e: unknown) => e instanceof NinetyError && e.code === "unauthorized";
 
 export async function resolveGone(ids: string[], d: { ninety: NinetyClient; selfUserId: string; store: AdapterStore }): Promise<Map<string, GoneState>> {
   const out = new Map<string, GoneState>(ids.map((id) => [id, "unknown"]));
-  if (ids.length === 0) return out;
+  const raw = await d.store.getMeta(NOT_FOUND_META);
+  const lastNotFound = new Set<string>(raw ? (JSON.parse(raw) as string[]) : []);
+  const notFound: string[] = [];
+  const done = async () => {
+    // Replaced every tick: an id that didn't answer 404 this tick starts over.
+    if (notFound.length > 0 || lastNotFound.size > 0) await d.store.putMeta(NOT_FOUND_META, notFound.length ? JSON.stringify(notFound) : "");
+    return out;
+  };
+  if (ids.length === 0) return done();
   try {
-    const deleted = new Set((await d.ninety.companyTodos({ deleted: true })).filter((t) => t.deleted !== false).map((t) => t.id));
+    const rows = await d.ninety.companyTodos({ deleted: true });
+    const deleted = new Set(rows.filter((t) => t.deleted === true && t.userId === d.selfUserId).map((t) => t.id));
     await d.store.putMeta(ROLE_META, "admin");
     for (const id of ids) if (deleted.has(id)) out.set(id, "deleted");
   } catch (e) {
@@ -50,12 +65,15 @@ export async function resolveGone(ids: string[], d: { ninety: NinetyClient; self
     if (out.get(id) !== "unknown") continue;
     try {
       const t = await d.ninety.getTodo(id);
-      out.set(id, t === null ? "deleted" : t.userId === d.selfUserId ? "present" : "reassigned");
+      if (t === null) {
+        notFound.push(id);
+        if (lastNotFound.has(id)) out.set(id, "deleted");
+      } else out.set(id, t.userId === d.selfUserId ? "present" : "reassigned");
     } catch (e) {
       if (!(e instanceof NinetyError) || unauthorized(e)) throw e;
     }
   }
-  return out;
+  return done();
 }
 
 interface Pass {
@@ -126,22 +144,33 @@ export async function deleteGone(d: GoneDeps, present: Set<string>): Promise<Gon
   await d.store.putMeta(HELD_META, "");
   await d.store.putMeta(CONFIRMED_META, "");
 
-  // Deletes stored earlier and not yet answered go again first.
+  // Deletes stored earlier and not yet answered go again first, unless the
+  // to-do is back in the results: then the stored delete is dropped (if it
+  // was sent and applied, the task is gone and the feed says so; inbound
+  // never recreates a deleted_by_adapter snapshot).
   const send: { snapId: string; m: Mutation }[] = [];
   for (const s of snaps) {
     if (s.state !== "deleted_by_adapter") continue;
     const raw = await d.store.getMeta(pendingKey(s.id));
     const p = raw ? (JSON.parse(raw) as { kind: string; mutations: Mutation[] }) : null;
-    if (p?.kind === "delete") send.push({ snapId: s.id, m: p.mutations[0] });
+    if (p?.kind !== "delete") continue;
+    if (present.has(todoIdOf(s))) await d.store.putMeta(pendingKey(s.id), "");
+    else send.push({ snapId: s.id, m: p.mutations[0] });
   }
   for (const s of doomed) {
     const counter = s.counter + 1;
     const m: Mutation = { id: mutationId(s.id, counter), at: d.now.toISOString(), op: "task.delete", sid: s.task_sid, fields: {} };
     // Nothing else for this to-do will be sent again.
     await d.store.putMeta(rejectionsKey(s.id), "");
+    // The stored delete is written before the snapshot is flagged: a flagged
+    // snapshot with no stored delete would leave its task in Potem for good
+    // (nothing plans for a deleted_by_adapter snapshot). The other order's
+    // gap, a stored delete on a live snapshot, is safe: nothing was sent yet;
+    // the next pass dooms it again under the same id, or inbound drops it if
+    // the to-do is back (inbound.ts plan).
     await d.store.putMeta(pendingKey(s.id), JSON.stringify({ kind: "delete", mutations: [m] }));
-    // Flagged first, so the deletion that comes back in the feed is known as
-    // the adapter's own and the to-do is never recreated.
+    // Flagged before the delete is sent, so the deletion that comes back in
+    // the feed is known as the adapter's own and the to-do is never recreated.
     await d.store.putSnapshot({ ...s, state: "deleted_by_adapter", counter });
     send.push({ snapId: s.id, m });
   }

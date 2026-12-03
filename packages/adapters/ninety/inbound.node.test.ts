@@ -81,8 +81,9 @@ function stubNinety(todos: NinetyTodo[], users: NinetyUser[] = [], over: Partial
       calls.users++;
       return users;
     },
-    async queryTodos() {
-      return structuredClone(todos);
+    // Ninety returns team to-dos without isPersonal, personal ones with it.
+    async queryTodos(q) {
+      return structuredClone(todos.filter((t) => t.isPersonal === (q.isPersonal === true)));
     },
     queryRocks: unused,
     rockMilestones: unused,
@@ -768,6 +769,13 @@ describe("syncInbound against the Node handler", () => {
   });
 });
 
+// Ninety's company list marks these to-dos deleted (the admin path): proof
+// on its own, so the task goes on this tick.
+function deletedInNinety(h: { ninety: Partial<Gone> }, ...ns: number[]) {
+  h.ninety.companyTodos = async () =>
+    ns.map((n) => ({ id: todoId(n), userId: ME, companyId: COMPANY, title: `To-do ${n}`, deleted: true }));
+}
+
 describe("syncInbound: identity and deletions", () => {
   const SOMEONE = "aaaaaaaaaaaaaaaaaaaaaaa8";
   const ten = () => Array.from({ length: 10 }, (_, i) => todo(i + 1));
@@ -794,7 +802,7 @@ describe("syncInbound: identity and deletions", () => {
     h.ninety.usersByEmail = async () => {
       throw new NinetyError("network", "stub");
     };
-    h.ninety.getTodo = async () => null;
+    deletedInNinety(h, ...Array.from({ length: 10 }, (_, i) => i + 1));
     const r = await h.run([todo(2)]);
     expect(r).toMatchObject({ errors: ["identity_unavailable"], deleted: 0, created: 0 });
     expect(r.stopped).toBeUndefined();
@@ -809,7 +817,7 @@ describe("syncInbound: identity and deletions", () => {
     await h.run(ten());
     const snapId = `todo-${todoId(10)}`;
     await h.store.putMeta(`rejections:${snapId}`, JSON.stringify({ n: 1 }));
-    h.ninety.getTodo = async (id) => (id === todoId(10) ? null : todo(1));
+    deletedInNinety(h, 10);
     let stateAtDelete: string | undefined;
     h.potem.mutateHook = async (batch) => {
       if (batch.some((m) => m.op === "task.delete")) stateAtDelete = (await h.store.snapshot(snapId))?.state;
@@ -829,7 +837,7 @@ describe("syncInbound: identity and deletions", () => {
   it("a delete cut off by a crash is sent again under the same id", async () => {
     const h = await setup();
     await h.run(ten());
-    h.ninety.getTodo = async () => null;
+    deletedInNinety(h, ...Array.from({ length: 10 }, (_, i) => i + 1));
     h.potem.mutateHook = (batch) => {
       if (batch.some((m) => m.op === "task.delete")) throw new Error("crash after the server answered");
     };
@@ -864,7 +872,7 @@ describe("syncInbound: identity and deletions", () => {
     const h = await setup();
     await h.run(ten());
     const before = h.ops().length;
-    h.ninety.getTodo = async () => null;
+    deletedInNinety(h, ...Array.from({ length: 10 }, (_, i) => i + 1));
     // 2 of 10 is more than 10 %. The rest of the sync stops too.
     const r = await h.run(without(9, 10).map((t) => (t.id === todoId(1) ? { ...t, title: "Edited" } : t)));
     expect(r).toMatchObject({ stopped: "deletions_held", pending_deletions: 2, deleted: 0, updated: 0 });
@@ -877,7 +885,7 @@ describe("syncInbound: identity and deletions", () => {
   it("confirm_deletions allows exactly the counted pass", async () => {
     const h = await setup();
     await h.run(ten());
-    h.ninety.getTodo = async () => null;
+    deletedInNinety(h, ...Array.from({ length: 10 }, (_, i) => i + 1));
     expect(await h.run(without(9, 10))).toMatchObject({ pending_deletions: 2 });
     expect(await confirmDeletions(h.store, 3)).toMatchObject({ status: 422, pending_deletions: 2 });
     expect(await confirmDeletions(h.store, 2)).toEqual({ ok: true });
@@ -895,7 +903,7 @@ describe("syncInbound: identity and deletions", () => {
     const h = await setup();
     await h.run([...Array.from({ length: 9 }, (_, i) => todo(i + 1)), todo(10, { teamId: TEAM_B })]);
     await h.core.updateListsConfig({ overrides: { [LIST_B]: "excluded" } });
-    h.ninety.getTodo = async () => null;
+    deletedInNinety(h, ...Array.from({ length: 10 }, (_, i) => i + 1));
     // To-do 10's task is missing: not a candidate. 1 of the 9 live is more than 10 %.
     const r = await h.run(without(1, 10));
     expect(r).toMatchObject({ stopped: "deletions_held", pending_deletions: 1 });
@@ -903,6 +911,48 @@ describe("syncInbound: identity and deletions", () => {
     expect(await h.run(without(1, 10))).toMatchObject({ deleted: 1 });
     expect(deletes(h).map((m) => m.sid)).toEqual([createdFor(1)]);
     expect((await h.store.snapshot(`todo-${todoId(10)}`))?.state).toBe("live");
+    await h.handler.drain();
+  });
+
+  it("a personal to-do is created in the personal list and never counts as gone", async () => {
+    const h = await setup({ settings: settingsWith({ personal: { todos: LIST_B } }) });
+    const own = todo(5, { isPersonal: true, teamId: null });
+    expect(await h.run([todo(1), own])).toMatchObject({ created: 2 });
+    expect(h.task(createdFor(5))?.list_id).toBe(LIST_B);
+    let company = 0;
+    h.ninety.companyTodos = async () => {
+      company++;
+      return [];
+    };
+    expect(await h.run([todo(1), own])).toMatchObject({ deleted: 0, errors: [] });
+    // Nothing was gone, so Ninety wasn't asked why.
+    expect(company).toBe(0);
+    await h.handler.drain();
+  });
+
+  it("a delete interrupted before its snapshot was flagged isn't sent once the to-do is back", async () => {
+    const h = await setup();
+    await h.run(ten());
+    deletedInNinety(h, 10);
+    const put = h.store.putSnapshot;
+    let failed = false;
+    h.store.putSnapshot = async (s) => {
+      if (!failed && s.state === "deleted_by_adapter") {
+        failed = true;
+        throw new Error("crash between the writes");
+      }
+      return put(s);
+    };
+    await expect(h.run(without(10))).rejects.toThrow("crash");
+    h.store.putSnapshot = put;
+    expect(JSON.parse((await h.store.getMeta(`pending:todo-${todoId(10)}`))!)).toMatchObject({ kind: "delete" });
+    // The to-do is back in the results (the deletion was a mistake upstream).
+    h.ninety.companyTodos = async () => [];
+    const r = await h.run(ten().map((t) => (t.id === todoId(10) ? { ...t, title: "Back" } : t)));
+    expect(r).toMatchObject({ deleted: 0, updated: 1, errors: [] });
+    expect(deletes(h)).toEqual([]);
+    expect(h.task(createdFor(10))?.title).toBe("Back");
+    expect(await h.store.getMeta(`pending:todo-${todoId(10)}`)).toBe("");
     await h.handler.drain();
   });
 });

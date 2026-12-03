@@ -34,7 +34,7 @@ import { NinetyError, type NinetyClient } from "@potem/ninety/client";
 import type { NinetyComment, NinetyTodo, NinetyUser } from "@potem/ninety/types";
 import { Feed, type MirrorTask } from "./feed";
 import { deleteGone } from "./gone";
-import { checkTickIdentity } from "./identity";
+import { checkTickIdentity, readOwnTodos } from "./identity";
 import { ADAPTER, createdSid, mutationId, pendingKey, rejectionsKey, uuidFrom } from "./ids";
 import { listFor } from "./mapping";
 import { descriptionToMarkdown, htmlToText } from "./markdown";
@@ -121,7 +121,8 @@ interface Prepared {
 
 // A mutation stored before sending, sent again as it was until it settles.
 interface Pending {
-  kind: "update" | "move" | "repair";
+  // delete: written by gone.ts.
+  kind: "update" | "move" | "repair" | "delete";
   mutations: Mutation[];
   // update: the Ninety hashes of the fields it carries.
   ninety?: Partial<FieldValues>;
@@ -179,7 +180,7 @@ class InboundRun {
     const { store, potem, ninety } = this.d;
     ({ settings: this.settings, rev: this.settingsRev } = await store.getSettings());
     // Nothing happens unless the token is still the owner's (identity.ts).
-    const todos = await ninety.queryTodos({});
+    const todos = await readOwnTodos(ninety);
     const who = await checkTickIdentity(ninety, store, this.settings.ninety_email, todos);
     if ("error" in who) {
       this.report.errors.push(who.error);
@@ -445,10 +446,18 @@ class InboundRun {
   private async plan(p: Prepared): Promise<Item | null> {
     let snap = this.snaps.get(p.snapId) ?? null;
     const raw = await this.d.store.getMeta(pendingKey(p.snapId));
-    // A pending mutation waits while its task is out of the feed; it stays
-    // stored and is sent as it was once the task is back.
-    // A delete (gone.ts) is resent there, never here.
-    if (raw) return snap?.missing || snap?.state === "deleted_by_adapter" ? null : this.pendingItem(p, JSON.parse(raw) as Pending);
+    const pending = raw ? (JSON.parse(raw) as Pending) : null;
+    if (pending?.kind === "delete") {
+      // A delete (gone.ts) is resent there, never here. On a live snapshot it
+      // was stored and never sent (gone.ts stopped before flagging the
+      // snapshot), and the to-do is back: it is dropped.
+      if (snap?.state !== "live") return null;
+      await this.d.store.putMeta(pendingKey(p.snapId), "");
+    } else if (pending) {
+      // A pending mutation waits while its task is out of the feed; it stays
+      // stored and is sent as it was once the task is back.
+      return snap?.missing || snap?.state === "deleted_by_adapter" ? null : this.pendingItem(p, pending);
+    }
     if (!snap) {
       const owned = this.ownedTask(p);
       if (owned) snap = await this.takeBack(p, owned);

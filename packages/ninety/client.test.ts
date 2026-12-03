@@ -76,6 +76,19 @@ describe("NinetyClient", () => {
     expect(calls[0].body).toMatchObject({ dueDateFrom: "2026-01-01", dueDateTo: "2026-02-01" });
   });
 
+  it("queryTodos sends isPersonal when asked, for the caller's personal to-dos", async () => {
+    const { client, calls } = mk([json({ items: [todo(1)], totalCount: 1 })]);
+    expect(await client.queryTodos({ isPersonal: true })).toHaveLength(1);
+    expect(calls[0].body).toMatchObject({ isPersonal: true });
+  });
+
+  it("pages that repeat ids until totalCount is reached are bad_response, never a short list", async () => {
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, k) => todo(from + k));
+    // The second page repeats 50 of the first: 150 rows, 100 to-dos.
+    const { client } = mk([json({ items: page(1, 100), totalCount: 150 }), json({ items: page(51, 50), totalCount: 150 })]);
+    expect((await caught(client.queryTodos({}))).code).toBe("bad_response");
+  });
+
   it("a short page before totalCount is bad_response", async () => {
     const { client } = mk([json({ items: [todo(1)], totalCount: 150 })]);
     expect((await caught(client.queryTodos({}))).code).toBe("bad_response");
