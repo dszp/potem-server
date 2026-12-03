@@ -2,8 +2,13 @@
 // IndexCore. `make` builds an IndexCore over empty storage each call. Returns
 // named facts.
 import type { IndexCore } from "@potem/core/index/index-core";
-import type { SqlDb } from "@potem/core/ports";
+import type { AppEnv, SqlDb } from "@potem/core/ports";
 import { parseAdapters } from "@potem/core/adapters/registry";
+import { ADAPTER_ROUTES } from "@potem/core/adapters/auth";
+import { checkAdapterMutation } from "@potem/core/adapters/scope";
+import { API_ROUTES } from "@potem/core/api/router";
+import { ownerIndex } from "@potem/core/owner-index";
+import { oauthClient, stubMicrosoft } from "../test-node/_oauth-client";
 
 type Make = () => Promise<{ core: IndexCore; sql: SqlDb }>;
 
@@ -199,5 +204,323 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     out["resetIdentity clears every adapter table"] = adapterRowCount(sql) === 0;
   }
 
+  return out;
+}
+
+// -- The adapter entry and the public /api/v1 ------------------------------------
+// The two doors (core/adapters/auth.ts): the public front refuses pad_ tokens,
+// and only the adapter entry accepts them, with its route allowlist and the
+// per-mutation scope rules. Run by both hosts with their own front and entry.
+
+const G = "https://graph.microsoft.com/v1.0/me/todo/lists";
+const API_ORIGIN = "https://mcp.test";
+const EXAMPLE_ADAPTERS = JSON.stringify([
+  { id: "example", name: "Example", icon: "star", link_pattern: "^https://app\\.example\\.com/" },
+]);
+// Made-up sids the adapter chooses.
+const NEW_LIST = "0190a1b2-c3d4-7e5f-8a9b-0000000000a1";
+const NEW_TASK = "0190a1b2-c3d4-7e5f-8a9b-0000000000a2";
+const OTHER = "0190a1b2-c3d4-7e5f-8a9b-0000000000a3";
+// The shape of a credential that was never minted.
+const UNKNOWN_CREDENTIAL = `pad_${"A".repeat(43)}`;
+
+export interface AdapterApiHarness {
+  // A fresh index, ADAPTERS empty, My Day off.
+  env: AppEnv;
+  // The host's whole public handler over `env`.
+  publicFetch: (env: AppEnv, req: Request) => Promise<Response>;
+  // The host's adapter entry over `env` (handleAdapterApi as the host reaches it).
+  adapterFetch: (env: AppEnv, req: Request) => Promise<Response>;
+  // The principal stored for a mutation id.
+  principalOf: (mutationId: string) => Promise<string | null>;
+}
+
+type MutationResultOut = { id: string; status: string; error?: string; sid?: string };
+
+export async function runAdapterApiChecks(h: AdapterApiHarness): Promise<Record<string, boolean>> {
+  const out: Record<string, boolean> = {};
+  let indexCalls = 0;
+  const counted = (e: AppEnv): AppEnv => ({
+    ...e,
+    ownerIndex: () => {
+      indexCalls++;
+      return e.ownerIndex();
+    },
+  });
+  const on: AppEnv = { ...h.env, ADAPTERS: EXAMPLE_ADAPTERS };
+  const withAccess = (e: AppEnv): AppEnv => ({ ...e, ACCESS_TEAM_DOMAIN: "team.example.com", ACCESS_AUD: "a".repeat(32) });
+  const req = (path: string, token: string | null, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (token !== null) headers.set("authorization", `Bearer ${token}`);
+    return new Request(`${API_ORIGIN}${path}`, { ...init, headers });
+  };
+  const errorOf = async (res: Response) => ((await res.clone().json().catch(() => ({}))) as { error?: string }).error;
+
+  // Graph: list and task creates the adapter's mutations reach.
+  stubMicrosoft("test-owner@example.com", async (url, init) => {
+    if (!url.startsWith(G)) return undefined;
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+    const now = new Date().toISOString();
+    if (method === "POST" && url === G) return Response.json({ id: "L-adapter", displayName: body.displayName }, { status: 201 });
+    if (method === "POST" && url === `${G}/L-adapter/tasks`) {
+      return Response.json({ id: "T-adapter", status: "notStarted", lastModifiedDateTime: now, ...body }, { status: 201 });
+    }
+    if (method === "GET" && url.startsWith(`${G}/L-adapter/tasks/T-adapter`)) {
+      return Response.json({ id: "T-adapter", title: "made", status: "notStarted", lastModifiedDateTime: now });
+    }
+    return undefined;
+  });
+
+  const index = ownerIndex(h.env);
+  await index.upsertList({ id: "L1", displayName: "One" } as never);
+  await index.upsertList({ id: "L2", displayName: "Two" } as never);
+  const task = (id: string) => ({ id, title: `title ${id}`, status: "notStarted", lastModifiedDateTime: "2026-11-24T10:00:00Z" }) as never;
+  await index.upsertTask(task("T1"), "L1");
+  await index.upsertTask(task("T2"), "L2");
+  const feed = await index.syncChanges({ scope: "all" });
+  if (!feed.ok) throw new Error("feed");
+  const sidOf = (kind: string, pick: (d: Record<string, unknown>) => boolean) =>
+    feed.page.changes.find((c) => c.kind === kind && "data" in c && pick(c.data as unknown as Record<string, unknown>))!.id;
+  const L1 = sidOf("list", (d) => d.name === "One");
+  const L2 = sidOf("list", (d) => d.name === "Two");
+  const T1 = sidOf("task", (d) => d.title === "title T1");
+  const T2 = sidOf("task", (d) => d.title === "title T2");
+
+  // The owner signs in through the public front (this also stores the
+  // Microsoft tokens the adapter's Graph writes use).
+  const owner = oauthClient((r) => h.publicFetch(h.env, r));
+  const { access_token: ownerToken } = await owner.connect(`${API_ORIGIN}/api/v1`);
+
+  // -- ADAPTERS empty: nothing changes ------------------------------------------------
+  {
+    const e = counted(h.env);
+    indexCalls = 0;
+    const res = await h.adapterFetch(e, req("/api/v1/sync/changes", UNKNOWN_CREDENTIAL));
+    out["AdapterApi with ADAPTERS empty is 404 without an index call"] = res.status === 404 && indexCalls === 0;
+
+    indexCalls = 0;
+    let all401 = true;
+    for (const path of ["/api/v1/sync/info", "/api/v1/sync/changes", "/api/v1/sync/mutations", "/api/v1/sync/socket"]) {
+      const r = await h.publicFetch(e, req(path, UNKNOWN_CREDENTIAL));
+      all401 &&= r.status === 401;
+    }
+    out["with ADAPTERS empty, a pad_ token on the public /api/v1 is 401 without an index call"] = all401 && indexCalls === 0;
+
+    const info = await h.publicFetch(h.env, req("/api/v1/sync/info", ownerToken));
+    out["with ADAPTERS empty, an owner request to /sync/info is 200"] = info.status === 200;
+  }
+
+  // -- The public door refuses every pad_ token -----------------------------------
+  const minted = await index.mintAdapterCredential("example");
+  await index.commitAdapterCredential("example", minted.pendingHash);
+  const pad = minted.token;
+  {
+    const e = counted(withAccess(on));
+    indexCalls = 0;
+    const res = await h.publicFetch(e, req("/api/v1/sync/changes", pad));
+    const socket = await h.publicFetch(e, req("/api/v1/sync/socket", pad, { headers: { upgrade: "websocket" } }));
+    out["a pad_ token on the public /api/v1 is 401"] = res.status === 401 && socket.status === 401;
+    // Access would answer 403 to this request; the 401 comes first, and the index is never asked.
+    out["the public pad_ refusal comes before Access and the index"] = indexCalls === 0;
+    const lower = await h.publicFetch(on, req("/api/v1/sync/info", null, { headers: { authorization: `bearer ${pad}` } }));
+    out["the public pad_ refusal ignores the scheme's case"] = lower.status === 401;
+  }
+
+  // -- The adapter door ----------------------------------------------------------------
+  const adapter = (path: string, init: RequestInit = {}, token: string | null = pad, e: AppEnv = on) =>
+    h.adapterFetch(e, req(path, token, init));
+  const mutate = async (mutations: unknown[], e: AppEnv = on) => {
+    const res = await adapter("/api/v1/sync/mutations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_id: "adapter-example", mutations }),
+    }, pad, e);
+    return { status: res.status, results: res.status === 200 ? ((await res.json()) as { results: MutationResultOut[] }).results : [] };
+  };
+  let n = 0;
+  const m = (op: string, sid: string, fields?: Record<string, unknown>, position?: unknown) => ({
+    id: `adapter-m-${++n}`,
+    at: new Date().toISOString(),
+    op,
+    sid,
+    ...(fields ? { fields } : {}),
+    ...(position ? { position } : {}),
+  });
+  const one = async (mutation: ReturnType<typeof m>) => (await mutate([mutation])).results[0];
+  const scoped = async (mutation: ReturnType<typeof m>) => {
+    const r = await one(mutation);
+    return r?.status === "rejected" && r.error === "adapter_scope";
+  };
+
+  {
+    const r = await mutate([], withAccess(on));
+    out["AdapterApi accepts a committed credential and skips Access"] = r.status === 200;
+  }
+  {
+    const statuses = [
+      (await adapter("/api/v1/sync/changes", {}, UNKNOWN_CREDENTIAL)).status,
+      (await adapter("/api/v1/sync/changes", {}, null)).status,
+      (await adapter("/api/v1/sync/changes", {}, ownerToken)).status,
+      (await adapter("/api/v1/sync/changes", {}, `${pad.slice(0, -1)}${pad.endsWith("A") ? "B" : "A"}`)).status,
+    ];
+    out["a pad_ token that doesn't match is 401"] = statuses.every((s) => s === 401);
+
+    const other = await index.mintAdapterCredential("other_one");
+    await index.commitAdapterCredential("other_one", other.pendingHash);
+    out["a credential of an adapter not in ADAPTERS is 401"] = (await adapter("/api/v1/sync/changes", {}, other.token)).status === 401;
+    await index.deleteAdapter("other_one");
+  }
+  {
+    const bad = await adapter("/api/v1/sync/changes", {}, pad, { ...on, ADAPTERS: "not json" });
+    out["AdapterApi with ADAPTERS invalid answers 500 naming the variable"] =
+      bad.status === 500 && JSON.stringify(await bad.json()).includes("ADAPTERS");
+  }
+
+  // Every route the router has: only the allowlist answers an adapter.
+  {
+    const allowed = new Set<string>(ADAPTER_ROUTES);
+    for (const route of API_ROUTES) {
+      const key = `${route.method} ${route.path}`;
+      const path = `/api/v1${route.path.replace(/\{[a-z_]+\}/g, OTHER)}`;
+      const res = await adapter(path, { method: route.method });
+      const forbidden = res.status === 403 && (await errorOf(res)) === "adapter_forbidden";
+      out[`route walk: ${key} ${allowed.has(key) ? "answers" : "is adapter_forbidden"} for an adapter`] = allowed.has(key)
+        ? !forbidden
+        : forbidden;
+    }
+    for (const [method, path] of [
+      ["GET", "/sync/socket"],
+      ["GET", "/adapters/example"],
+      ["POST", "/adapters/example/action"],
+      ["GET", "/nope"],
+      ["POST", "/sync/changes"],
+      ["GET", "/sync/mutations"],
+      ["DELETE", "/tasks/x"],
+    ]) {
+      const res = await adapter(`/api/v1${path}`, { method });
+      out[`route walk: ${method} ${path} is adapter_forbidden for an adapter`] =
+        res.status === 403 && (await errorOf(res)) === "adapter_forbidden";
+    }
+    const outside = await adapter("/mcp");
+    out["route walk: a path outside /api/v1 is adapter_forbidden for an adapter"] =
+      outside.status === 403 && (await errorOf(outside)) === "adapter_forbidden";
+    const routeKeys = new Set(API_ROUTES.map((r) => `${r.method} ${r.path}`));
+    out["ADAPTER_ROUTES are the five documented routes"] =
+      JSON.stringify([...ADAPTER_ROUTES]) ===
+      JSON.stringify(["GET /sync/changes", "POST /sync/mutations", "GET /tasks/{sid}", "GET /adapter/self", "PUT /adapter/self"]);
+    out["every ADAPTER_ROUTES entry but /adapter/self is a router route"] = ADAPTER_ROUTES.every(
+      (k) => k.endsWith(" /adapter/self") || routeKeys.has(k),
+    );
+    const self = [(await adapter("/api/v1/adapter/self")).status, (await adapter("/api/v1/adapter/self", { method: "PUT" })).status];
+    out["/adapter/self is 404 until its handler exists"] = self.every((s) => s === 404);
+  }
+
+  // Reads.
+  await index.addAdapterScope("example", [L1]);
+  {
+    const inScope = await adapter(`/api/v1/tasks/${T1}`);
+    const outOfScope = await adapter(`/api/v1/tasks/${T2}`);
+    out["GET /tasks/{sid} answers an adapter for a task in its scope"] =
+      inScope.status === 200 && ((await inScope.json()) as { id: string }).id === T1;
+    out["GET /tasks/{sid} is 404 to an adapter for a task outside its scope"] = outOfScope.status === 404;
+    const changes = await adapter("/api/v1/sync/changes");
+    // Task 7 adds the scope-or-owned feed; until then an adapter gets no feed.
+    out["GET /sync/changes is adapter_scope for an adapter until the filtered feed exists"] =
+      changes.status === 403 && (await errorOf(changes)) === "adapter_scope";
+  }
+
+  // Mutations.
+  out["task.create outside scope is adapter_scope"] = await scoped(m("task.create", NEW_TASK, { list_id: L2, title: "x" }));
+  out["task.create without a list is adapter_scope"] = await scoped(m("task.create", NEW_TASK, { title: "x" }));
+  out["task.update on a task with no task_source row is adapter_scope"] = await scoped(m("task.update", T1, { title: "y" }));
+  out["task.delete on a task with no task_source row is adapter_scope"] = await scoped(m("task.delete", T1));
+  out["task.move of a task it doesn't own is adapter_scope"] = await scoped(m("task.move", T2, { list_id: L1 }));
+  out["step.create on a task it doesn't own is adapter_scope"] = await scoped(m("step.create", OTHER, { task_id: T1, title: "s" }));
+  out["link.create on a task it doesn't own is adapter_scope"] = await scoped(
+    m("link.create", OTHER, { task_id: T1, url: "https://app.example.com/1" }),
+  );
+  out["list.update by an adapter is rejected"] = await scoped(m("list.update", L1, { name: "renamed" }));
+  out["list.delete by an adapter is rejected"] = await scoped(m("list.delete", L1));
+  out["list.reorder by an adapter is rejected"] = await scoped(m("list.reorder", L1, undefined, { top: true }));
+  out["list_group.create by an adapter is rejected"] = await scoped(m("list_group.create", OTHER, { name: "g" }));
+  out["myday.add by an adapter is rejected"] = await scoped(m("myday.add", T1));
+  out["settings.update by an adapter is rejected"] = await scoped(m("settings.update", OTHER, {}));
+  out["theme_image.delete by an adapter is rejected"] = await scoped(m("theme_image.delete", OTHER));
+  out["attachment.delete by an adapter is rejected"] = await scoped(m("attachment.delete", OTHER));
+  {
+    const ids = Object.fromEntries((await index.adapterScope("example")).map((r) => [r.list_sid, r.created_by_adapter]));
+    out["refused mutations change nothing"] = JSON.stringify(ids) === JSON.stringify({ [L1]: false });
+  }
+
+  // list.create joins the list to the adapter's scope as its own, and a
+  // task.create into it later in the same batch passes the scope check.
+  {
+    const create = m("list.create", NEW_LIST, { name: "Adapter list" });
+    const into = m("task.create", NEW_TASK, { list_id: NEW_LIST, title: "made" });
+    const r = await mutate([create, into]);
+    const scope = Object.fromEntries((await index.adapterScope("example")).map((s) => [s.list_sid, s.created_by_adapter]));
+    out["list.create adds the list to scope as created_by_adapter"] =
+      r.results[0]?.status === "applied" && scope[NEW_LIST] === true && scope[L1] === false;
+    out["a task.create into the list it created passes the scope check"] = r.results[1]?.status === "applied";
+    out["an adapter's mutations are recorded under adapter:<id>"] = (await h.principalOf(create.id)) === "adapter:example";
+  }
+
+  // A pending Microsoft re-auth stops adapters as it stops owners. Last: nothing here clears it.
+  {
+    await index.markReauthRequired("test");
+    const res = await adapter("/api/v1/sync/changes");
+    out["a pending re-auth refuses an adapter with 503 reauth_required"] =
+      res.status === 503 && (await errorOf(res)) === "reauth_required";
+  }
+
+  return out;
+}
+
+// checkAdapterMutation on its own, with ownership injected (task_source arrives in Task 6).
+export async function runAdapterScopeRuleChecks(): Promise<Record<string, boolean>> {
+  const out: Record<string, boolean> = {};
+  const owned = new Set(["t-owned", "t-owned-out"]);
+  const lists: Record<string, string> = { "t-owned": "l-in", "t-owned-out": "l-out", "t-other": "l-in" };
+  const parents: Record<string, string> = { "s-owned": "t-owned", "k-owned": "t-owned", "s-other": "t-other" };
+  const ctx = {
+    adapterId: "example",
+    scope: new Set(["l-in", "l-in-2"]),
+    ownerOf: async (t: string) => (owned.has(t) ? "example" : t === "t-theirs" ? "other_one" : null),
+    listOf: async (t: string) => lists[t] ?? null,
+    taskOf: async (_kind: "step" | "link", sid: string) => parents[sid] ?? null,
+  };
+  const mut = (op: string, sid: string, fields: Record<string, unknown> = {}) =>
+    ({ id: "x", at: "2026-12-03T00:00:00Z", op, sid, fields }) as Parameters<typeof checkAdapterMutation>[0];
+  const allows = async (op: string, sid: string, fields?: Record<string, unknown>) => (await checkAdapterMutation(mut(op, sid, fields), ctx)) === null;
+  const refuses = async (op: string, sid: string, fields?: Record<string, unknown>) =>
+    (await checkAdapterMutation(mut(op, sid, fields), ctx))?.error === "adapter_scope";
+
+  out["rules: task.create into a scope list is allowed"] = await allows("task.create", "t-new", { list_id: "l-in" });
+  out["rules: task.create outside scope is refused"] = await refuses("task.create", "t-new", { list_id: "l-out" });
+  out["rules: task.update/delete/reorder on an owned task are allowed"] =
+    (await allows("task.update", "t-owned", { title: "x" })) && (await allows("task.delete", "t-owned")) && (await allows("task.reorder", "t-owned"));
+  out["rules: task ops on an unowned task are refused"] =
+    (await refuses("task.update", "t-other", { title: "x" })) && (await refuses("task.delete", "t-theirs"));
+  out["rules: task.move of an owned task between scope lists is allowed"] = await allows("task.move", "t-owned", { list_id: "l-in-2" });
+  out["rules: task.move out of scope is refused"] = await refuses("task.move", "t-owned", { list_id: "l-out" });
+  out["rules: task.move from outside scope is refused"] = await refuses("task.move", "t-owned-out", { list_id: "l-in" });
+  out["rules: task.move of an unowned task is refused"] = await refuses("task.move", "t-other", { list_id: "l-in-2" });
+  out["rules: step.create and link.create on an owned task are allowed"] =
+    (await allows("step.create", "s-new", { task_id: "t-owned", title: "s" })) &&
+    (await allows("link.create", "k-new", { task_id: "t-owned", url: "https://app.example.com/1" }));
+  out["rules: step.create on an unowned task is refused"] = await refuses("step.create", "s-new", { task_id: "t-other", title: "s" });
+  out["rules: step and link edits on an owned task's items are allowed"] =
+    (await allows("step.update", "s-owned", { checked: true })) && (await allows("step.delete", "s-owned")) &&
+    (await allows("step.reorder", "s-owned")) && (await allows("link.update", "k-owned", { title: "t" })) && (await allows("link.delete", "k-owned"));
+  out["rules: step edits on another task's items, or an unknown item, are refused"] =
+    (await refuses("step.update", "s-other", { checked: true })) && (await refuses("link.delete", "k-unknown"));
+  out["rules: list.create is allowed"] = await allows("list.create", "l-new", { name: "n" });
+  let allOthersRefused = true;
+  for (const op of ["list.update", "list.delete", "list.reorder", "list_group.create", "list_group.update", "list_group.delete", "list_group.reorder",
+    "myday.add", "myday.remove", "myday.reorder", "settings.update", "theme_image.delete", "attachment.delete"]) {
+    allOthersRefused &&= await refuses(op, "l-in");
+  }
+  out["rules: every other list, group, My Day, settings, theme image and attachment op is refused"] = allOthersRefused;
   return out;
 }

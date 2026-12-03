@@ -13,7 +13,8 @@ import { WriteBusyError, WriteLease } from "../ops/write-lease";
 import type { AppEnv } from "../ports";
 import { syncExecutor } from "../sync/executor";
 import { applyBatch, BATCH_TIME_BUDGET_MS, parseBatch, type MutationResult } from "../sync/mutations";
-import type { Props } from "../types";
+import type { Caller } from "../adapters/auth";
+import { adapterMutationRules } from "../adapters/scope";
 import { json } from "./respond";
 
 // 25 mutations with room for long titles and bodies; a larger body is not a
@@ -26,20 +27,21 @@ export interface BackgroundWork {
   waitUntil(p: Promise<unknown>): void;
 }
 
-export async function syncMutations(
-  req: Request,
-  env: AppEnv,
-  props: Partial<Props> | undefined,
-  bg: BackgroundWork,
-): Promise<Response> {
+export async function syncMutations(req: Request, env: AppEnv, caller: Caller, bg: BackgroundWork): Promise<Response> {
   const body = await readJson(req, MUTATIONS_MAX_BYTES);
   if (body === TOO_LARGE) return json({ error: "body_too_large", max: MUTATIONS_MAX_BYTES }, 413);
   if (body === BAD_JSON) return json({ error: "bad_json" }, 400);
   const batch = parseBatch(body);
   if (typeof batch === "string") return json({ error: "bad_batch", detail: batch }, 400);
 
-  const principal = props?.principal ? `${props.principal.iss}|${props.principal.sub}` : (props?.user ?? "unknown");
   const index = ownerIndex(env);
+  const props = caller.kind === "owner" ? caller.props : undefined;
+  const principal =
+    caller.kind === "adapter"
+      ? `adapter:${caller.adapterId}`
+      : props?.principal
+        ? `${props.principal.iss}|${props.principal.sub}`
+        : (props?.user ?? "unknown");
   const tokens = {
     getAccessToken: () => index.getAccessToken(),
     forceRefresh: () => index.refreshToken(),
@@ -65,10 +67,13 @@ export async function syncMutations(
   const source = (await index.syncSource()).stored;
   const lease = new WriteLease(index, { waitMs: BATCH_TIME_BUDGET_MS });
   const work = lease
-    .hold((writes) => {
+    .hold(async (writes) => {
       const ctx = opsContext({ env, graph, index, substrate, accessToken: tokens.getAccessToken, writes, source });
+      // An adapter's scope is read once the batch holds the lease; the rules
+      // keep it current as the batch's own list.create ops apply.
+      const rules = caller.kind === "adapter" ? await adapterMutationRules(index, caller.adapterId) : undefined;
       const budgetMs = Math.max(BATCH_TIME_BUDGET_MS - (Date.now() - started), 0);
-      return applyBatch(index, syncExecutor(ctx), batch, principal, { budgetMs, client: props?.client });
+      return applyBatch(index, syncExecutor(ctx), batch, principal, { budgetMs, client: props?.client, rules });
     })
     .then(
       (out) => out,

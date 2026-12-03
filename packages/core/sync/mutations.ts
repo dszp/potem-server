@@ -172,6 +172,16 @@ export type ExecOutcome =
   | { ok: false; error: string; retry: boolean; rejected?: boolean; ambiguous?: boolean };
 export type Executor = (input: ExecInput) => Promise<ExecOutcome>;
 
+// What a caller other than the owner may do (an adapter: adapters/scope.ts).
+// `refuse` runs on each valid mutation before anything is resolved or
+// written, and its error is the mutation's `rejected` result. `applied` runs
+// after a mutation applied, and again when a retry finds it already applied,
+// so the follow-up it does must be safe to repeat.
+export interface CallerRules {
+  refuse(m: MutationIn): Promise<string | null>;
+  applied(m: MutationIn): Promise<void>;
+}
+
 const SID_RE = /^[0-9a-f]{32}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const AT_RE = /^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:?\d{2})$/i;
 const ID_RE = /^[A-Za-z0-9._:-]{1,100}$/;
@@ -275,7 +285,7 @@ export async function applyBatch(
   exec: Executor,
   body: { mutations: unknown[] },
   principal: string,
-  opts: { now?: () => number; budgetMs?: number; client?: ClientStamp } = {},
+  opts: { now?: () => number; budgetMs?: number; client?: ClientStamp; rules?: CallerRules } = {},
 ): Promise<{ cursor: string; results: MutationResult[] }> {
   const now = opts.now ?? Date.now;
   const logMutation = (raw: unknown, r: MutationResult) => logMutationLine(raw, r, opts.client);
@@ -310,7 +320,8 @@ export async function applyBatch(
       logMutation(m, r);
       continue;
     }
-    const r = await applyOne(store, exec, m, principal, now());
+    const r = await applyOne(store, exec, m, principal, now(), opts.rules);
+    if (opts.rules && wasApplied(r)) await opts.rules.applied(m);
     if (r.status !== "applied" && r.status !== "duplicate") {
       blocked.add(key(self));
       if (isCreate(m.op)) uncreated.add(key(self));
@@ -319,6 +330,12 @@ export async function applyBatch(
     logMutation(m, r);
   }
   return { cursor: await store.syncCursor(), results };
+}
+
+// Applied now, or by an earlier attempt whose stored result a retry got back.
+function wasApplied(r: MutationResult): boolean {
+  if (r.status === "applied") return true;
+  return r.status === "duplicate" && (r.result as { status?: unknown } | null)?.status === "applied";
 }
 
 // One line per mutation: its op, ids and outcome, never its fields (the
@@ -359,6 +376,7 @@ async function applyOne(
   m: MutationIn,
   principal: string,
   nowMs: number,
+  rules: CallerRules | undefined,
 ): Promise<MutationResult> {
   const begun = await store.mutationBegin(m.id, principal, nowMs, MUTATION_LEASE_MS);
   if (begun.state === "done") return { id: m.id, status: "duplicate", result: begun.result };
@@ -370,6 +388,10 @@ async function applyOne(
     else await store.mutationAbandon(m.id);
     return res;
   };
+
+  // Before any sid is resolved, so a refused caller can't tell which exist.
+  const refusal = await rules?.refuse(m);
+  if (refusal) return finish({ id: m.id, status: "rejected", error: refusal });
 
   const kind = kindOf(m.op);
   const refs = refsOf(m);

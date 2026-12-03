@@ -1,8 +1,20 @@
 // Durable Object twin of test-node/adapter-store.test.ts: the same checks on DO SQLite.
-import { describe, it, expect } from "vitest";
-import { env, runInDurableObject } from "cloudflare:test";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { env, runInDurableObject, createExecutionContext } from "cloudflare:test";
+import { WorkerEntrypoint } from "cloudflare:workers";
 import { IndexCore } from "@potem/core/index/index-core";
-import { runAdapterChecks } from "./_adapter-checks";
+import { OWNER_DO_NAME } from "@potem/core/index/sql";
+import { handleAdapterApi } from "@potem/core/adapters/auth";
+import { appEnv } from "../src/hosts/cloudflare/env";
+import { AdapterApi } from "../src/hosts/cloudflare/adapter-api";
+import { oauthFront } from "../src/hosts/shared/oauth";
+import { runAdapterApiChecks, runAdapterChecks, runAdapterScopeRuleChecks } from "./_adapter-checks";
+import { ORIGIN } from "../test-node/_oauth-client";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe("adapter credentials, scope and state (Durable Object)", () => {
   it("stores hashed credentials, per-adapter scope and state", async () => {
@@ -24,5 +36,42 @@ describe("adapter credentials, scope and state (Durable Object)", () => {
       await state.storage.deleteAlarm();
       for (const [name, ok] of Object.entries(r)) expect([name, ok]).toEqual([name, true]);
     });
+  });
+});
+
+describe("the adapter entry and the public /api/v1 (workers)", () => {
+  it("accepts pad_ credentials only through the adapter entry, with the route allowlist and scope", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const raw = env as unknown as Env;
+    const r = await runAdapterApiChecks({
+      // The pool's bindings turn My Day on; these checks need it off.
+      env: { ...appEnv(raw), ENABLE_MY_DAY: "false" },
+      publicFetch: (e, req) =>
+        oauthFront<Env>({ origin: ORIGIN, toAppEnv: () => e, mcpHandler: { fetch: async () => new Response("mcp") } }).fetch(
+          req,
+          raw,
+          createExecutionContext(),
+        ),
+      adapterFetch: (e, req) => handleAdapterApi(req, e, createExecutionContext()),
+      principalOf: (id) =>
+        runInDurableObject(env.TODO_INDEX_DO.getByName(OWNER_DO_NAME), async (_i, state) => {
+          const row = state.storage.sql.exec<{ principal: string }>("SELECT principal FROM applied_mutations WHERE mutation_id = ?", id).toArray()[0];
+          return row?.principal ?? null;
+        }),
+    });
+    for (const [name, ok] of Object.entries(r)) expect([name, ok]).toEqual([name, true]);
+  });
+
+  it("checks each mutation against the adapter's scope and ownership", async () => {
+    for (const [name, ok] of Object.entries(await runAdapterScopeRuleChecks())) expect([name, ok]).toEqual([name, true]);
+  });
+
+  it("AdapterApi is a WorkerEntrypoint whose fetch is the adapter entry", async () => {
+    expect(AdapterApi.prototype instanceof WorkerEntrypoint).toBe(true);
+    const api = new AdapterApi(createExecutionContext(), { ...(env as unknown as Env), ADAPTERS: "" });
+    const res = await api.fetch(new Request(`${ORIGIN}/api/v1/sync/changes`, { headers: { authorization: `Bearer pad_${"A".repeat(43)}` } }));
+    expect(res.status).toBe(404);
   });
 });

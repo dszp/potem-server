@@ -1,5 +1,6 @@
 import { MSToDoSession } from "./mcp-agent";
 import { TodoIndex } from "./todo-index-do";
+import { AdapterApi } from "./adapter-api";
 import { ownerIndex } from "@potem/core/owner-index";
 import { appEnv } from "./env";
 import { buildOAuthFront } from "./oauth";
@@ -13,7 +14,8 @@ import { log } from "@potem/core/log";
 
 const BLOB_SWEEP_HOUR_UTC = 8;
 
-export { MSToDoSession, TodoIndex };
+// AdapterApi: the adapter entry, reached only through a service binding.
+export { MSToDoSession, TodoIndex, AdapterApi };
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {

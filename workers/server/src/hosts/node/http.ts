@@ -9,6 +9,7 @@ import { handleWebhook } from "@potem/core/subscriptions/webhook-handler";
 import { healthResponse } from "@potem/core/health";
 import { handleAppleAssociation } from "@potem/core/auth/apple-association";
 import { log } from "@potem/core/log";
+import { handleAdapterApi } from "@potem/core/adapters/auth";
 import { oauthFront, type McpHandler } from "../shared/oauth";
 import { parsePublicOrigin, type NodeEnv } from "./env";
 import { bodyCapFor, limitBody, tooLarge } from "./body-limit";
@@ -152,7 +153,13 @@ export function createHandler(env: NodeEnv, options: { publicOrigin: string }) {
       env,
     );
 
-  return { fetch, drain: background.drain, authorizeSocket };
+  // The adapter entry, in process: the Node adapter host calls this directly
+  // and nothing on the network reaches it (core/adapters/auth.ts). Bodies
+  // aren't capped here; the one route that reads one (/sync/mutations) reads
+  // at most its own limit.
+  const adapterApi = (req: Request) => handleAdapterApi(req, env, background);
+
+  return { fetch, drain: background.drain, authorizeSocket, adapterApi };
 }
 
 // The Durable Object alarm and the Cloudflare cron, in one process: a timer

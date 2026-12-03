@@ -7,6 +7,7 @@ import { refuseApiRequest } from "../auth/grant";
 import { loadIdentity } from "../auth/microsoft";
 import { ownerIndex } from "../owner-index";
 import type { AppEnv } from "../ports";
+import type { Caller } from "../adapters/auth";
 import type { Props } from "../types";
 import { VERSION } from "../version";
 import { attachmentBySid } from "./attachments";
@@ -53,43 +54,81 @@ export async function handleApiRequest(
 ): Promise<Response> {
   const refused = await refuseApiRequest(env, props);
   if (refused) return refused;
-
-  const url = new URL(req.url);
-  const path = url.pathname.slice(API_PATH.length);
-  if (path === "/sync/mutations") {
-    if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
-    return syncMutations(req, env, props, bg);
-  }
-  // The two binary uploads (sections 4.8 and 5.6).
-  if (path === "/attachments" || path === "/theme-images") {
-    if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
-    return path === "/attachments" ? uploadAttachment(req, env, props) : uploadThemeImage(req, env);
-  }
-  const image = /^\/theme-images\/([^/]+)$/.exec(path);
-  if (image && req.method === "GET") return themeImageBytes(image[1], req, env);
-  const route = image ? null : matchRoute(path);
-  if (!route && !image) return error("not_found", 404);
-  if (req.method !== "GET" || !route) return json({ error: "method_not_allowed" }, 405, { allow: "GET" });
-  return route(url, env);
+  return dispatchApi(req, env, { kind: "owner", props }, bg);
 }
 
-type Route = (url: URL, env: AppEnv) => Promise<Response>;
+interface RouteArgs {
+  req: Request;
+  url: URL;
+  env: AppEnv;
+  caller: Caller;
+  bg: BackgroundWork;
+  // The path's one {placeholder}, as sent (still percent-encoded).
+  param: string;
+}
 
-function matchRoute(path: string): Route | null {
-  if (path === "/sync/changes") return syncChanges;
-  if (path === "/sync/info") return syncInfo;
-  if (path === "/search") return search;
-  if (path === "/lists/excluded") return excludedLists;
-  if (path === "/link-rules") return linkRulesRoute;
-  const task = /^\/tasks\/([^/]+)$/.exec(path);
-  if (task) return (_url, env) => taskBySid(task[1], env);
-  const attachment = /^\/attachments\/([^/]+)$/.exec(path);
-  if (attachment) return (_url, env) => attachmentBySid(attachment[1], env);
-  return null;
+export interface ApiRoute {
+  method: "GET" | "POST";
+  // Under /api/v1; a {name} segment matches one path segment.
+  path: string;
+  re: RegExp;
+  handler: (a: RouteArgs) => Promise<Response>;
+}
+
+const route = (method: ApiRoute["method"], path: string, handler: ApiRoute["handler"]): ApiRoute => ({
+  method,
+  path,
+  re: new RegExp(`^${path.replace(/\{[a-z_]+\}/g, "([^/]+)")}$`),
+  handler,
+});
+
+// Every /api/v1 route but the push socket, which the OAuth front serves
+// itself. The adapter entry's allowlist (adapters/auth.ts) names routes by
+// `${method} ${path}` from this table.
+export const API_ROUTES: readonly ApiRoute[] = [
+  route("GET", "/sync/changes", ({ url, env, caller }) => syncChanges(url, env, caller)),
+  route("GET", "/sync/info", ({ env }) => syncInfo(env)),
+  route("POST", "/sync/mutations", ({ req, env, caller, bg }) => syncMutations(req, env, caller, bg)),
+  route("GET", "/search", ({ url, env }) => search(url, env)),
+  route("GET", "/lists/excluded", ({ env }) => excludedLists(env)),
+  route("GET", "/link-rules", ({ url, env }) => linkRulesRoute(url, env)),
+  route("GET", "/tasks/{sid}", ({ env, caller, param }) => taskBySid(param, env, caller)),
+  route("GET", "/attachments/{sid}", ({ env, param }) => attachmentBySid(param, env)),
+  // The two binary uploads (sections 4.8 and 5.6).
+  route("POST", "/attachments", ({ req, env, caller }) =>
+    uploadAttachment(req, env, caller.kind === "owner" ? caller.props : undefined),
+  ),
+  route("POST", "/theme-images", ({ req, env }) => uploadThemeImage(req, env)),
+  route("GET", "/theme-images/{id}", ({ req, env, param }) => themeImageBytes(param, req, env)),
+];
+
+// The route for a method and a path under /api/v1. `allow` when the path is a
+// route's but the method isn't; null when no route has the path.
+export function matchApiRoute(method: string, path: string): { route: ApiRoute; param: string } | { allow: string } | null {
+  const hits = API_ROUTES.map((r) => ({ r, m: r.re.exec(path) })).filter((x) => x.m);
+  if (hits.length === 0) return null;
+  const hit = hits.find((x) => x.r.method === method);
+  if (!hit) return { allow: hits.map((x) => x.r.method).join(", ") };
+  return { route: hit.r, param: hit.m![1] ?? "" };
+}
+
+// Routes an /api/v1 request whose caller is already authenticated: the owner
+// through handleApiRequest, an adapter through handleAdapterApi, which also
+// applies its allowlist first.
+export async function dispatchApi(req: Request, env: AppEnv, caller: Caller, bg: BackgroundWork): Promise<Response> {
+  const url = new URL(req.url);
+  const match = matchApiRoute(req.method, url.pathname.slice(API_PATH.length));
+  if (!match) return error("not_found", 404);
+  if ("allow" in match) return json({ error: "method_not_allowed" }, 405, { allow: match.allow });
+  return match.route.handler({ req, url, env, caller, bg, param: match.param });
 }
 
 // GET /api/v1/sync/changes?cursor=&limit=&scope= — one page of the change feed.
-async function syncChanges(url: URL, env: AppEnv): Promise<Response> {
+async function syncChanges(url: URL, env: AppEnv, caller: Caller): Promise<Response> {
+  // An adapter sees only its scope lists and the tasks it owns. That filter
+  // comes with the adapter feed (task_source, plan Task 7); until then an
+  // adapter gets no feed rather than the owner's whole account.
+  if (caller.kind === "adapter") return error("adapter_scope", 403);
   const q = url.searchParams;
   const rawLimit = q.get("limit");
   if (rawLimit !== null && !/^\d{1,6}$/.test(rawLimit)) return error("bad_limit", 400);
@@ -107,12 +146,14 @@ async function syncChanges(url: URL, env: AppEnv): Promise<Response> {
 // GET /api/v1/lists/excluded — lists whose sync setting is excluded. The feed
 // never carries them, so the app lists them here and can switch one back on
 // with list.update { sync } (section 1.2).
-async function excludedLists(_url: URL, env: AppEnv): Promise<Response> {
+async function excludedLists(env: AppEnv): Promise<Response> {
   return json({ lists: await ownerIndex(env).excludedLists() });
 }
 
 // GET /api/v1/tasks/{sid} — one task, for a search hit or an out-of-scope link.
-async function taskBySid(rawSid: string, env: AppEnv): Promise<Response> {
+// An adapter gets only a task in one of its scope lists (plan Task 7 adds the
+// tasks it owns); any other is not_found, so it learns nothing of the rest.
+async function taskBySid(rawSid: string, env: AppEnv, caller: Caller): Promise<Response> {
   let sid: string;
   try {
     sid = decodeURIComponent(rawSid);
@@ -120,7 +161,12 @@ async function taskBySid(rawSid: string, env: AppEnv): Promise<Response> {
     return error("not_found", 404);
   }
   if (!SID_RE.test(sid)) return error("not_found", 404);
-  const task = await ownerIndex(env).syncTask(sid);
+  const index = ownerIndex(env);
+  const task = await index.syncTask(sid);
+  if (task && caller.kind === "adapter") {
+    const scope = await index.adapterScope(caller.adapterId);
+    if (!scope.some((s) => s.list_sid === task.data.list_id)) return error("not_found", 404);
+  }
   return task ? json({ kind: "task", ...task }) : error("not_found", 404);
 }
 
@@ -152,7 +198,7 @@ export function ftsTerms(text: string): string {
 
 // GET /api/v1/sync/info with a token: everything the app needs to set up and
 // label the account (section 14.1). The owner's address is sent as a hint.
-async function syncInfo(_url: URL, env: AppEnv): Promise<Response> {
+async function syncInfo(env: AppEnv): Promise<Response> {
   const [info, identity, linkRules] = await Promise.all([
     ownerIndex(env).syncInfo(),
     loadIdentity(env),
