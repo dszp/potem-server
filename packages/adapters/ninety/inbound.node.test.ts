@@ -3,12 +3,13 @@
 // with a minted credential, in standalone mode. Ninety is a stub NinetyClient;
 // nothing here makes a request to Ninety.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { NinetyClient } from "@potem/ninety/client";
+import { NinetyError, type NinetyClient } from "@potem/ninety/client";
 import type { NinetyComment, NinetyTodo, NinetyUser } from "@potem/ninety/types";
 import { openDatabase } from "../../../workers/server/src/hosts/node/sqlite-db";
 import { prepareNodeEnv, type NodeEnv } from "../../../workers/server/src/hosts/node/env";
 import { createHandler } from "../../../workers/server/src/hosts/node/http";
 import { createdSid, syncInbound, type InboundReport } from "./inbound";
+import { confirmDeletions } from "./gone";
 import { createMemoryStore } from "./memory-store";
 import { createPotemApi } from "./potem-api";
 import type { FeedTask, Mutation, NinetySettings, PotemApi } from "./ports";
@@ -52,14 +53,30 @@ function todo(n: number, over: Partial<NinetyTodo> = {}): NinetyTodo {
   };
 }
 
-function stubNinety(todos: NinetyTodo[], users: NinetyUser[] = []) {
+// The owner as Ninety's GET /users?email= returns them.
+const OWNER: NinetyUser = { id: ME, primaryEmail: "Owner@Example.com", firstName: "Owner", lastName: "Example", teamIds: [TEAM_A, TEAM_B] };
+
+// Default answers for the calls the deletion pass makes: an admin with no
+// deletions, and a GET by id that fails (unknown: keep the task). Tests
+// replace them through setup's `ninety`.
+type Gone = Pick<NinetyClient, "usersByEmail" | "companyTodos" | "getTodo">;
+const defaultGone = (): Gone => ({
+  usersByEmail: async () => [OWNER],
+  companyTodos: async () => [],
+  getTodo: async () => {
+    throw new NinetyError("server", "stub", 503);
+  },
+});
+
+function stubNinety(todos: NinetyTodo[], users: NinetyUser[] = [], over: Partial<Gone> = {}) {
   const calls = { users: 0 };
   const unused = () => {
     throw new Error("not used by inbound");
   };
   const client: NinetyClient = {
     teams: unused,
-    usersByEmail: unused,
+    ...defaultGone(),
+    ...over,
     async users() {
       calls.users++;
       return users;
@@ -67,8 +84,6 @@ function stubNinety(todos: NinetyTodo[], users: NinetyUser[] = []) {
     async queryTodos() {
       return structuredClone(todos);
     },
-    getTodo: unused,
-    companyTodos: unused,
     queryRocks: unused,
     rockMilestones: unused,
     updateTodo: unused,
@@ -78,6 +93,7 @@ function stubNinety(todos: NinetyTodo[], users: NinetyUser[] = []) {
 
 const settingsWith = (over: Partial<NinetySettings> = {}): NinetySettings => ({
   ...structuredClone(DEFAULT_SETTINGS),
+  ninety_email: "owner@example.com",
   teams: { [TEAM_A]: { todos: LIST_A, rocks: null, milestones: "off" }, [TEAM_B]: { todos: LIST_B, rocks: null, milestones: "off" } },
   ...over,
 });
@@ -132,8 +148,11 @@ async function setup(o: { settings?: NinetySettings; scope?: string[] } = {}) {
     info: () => real.info(),
     reportSelf: (s) => real.reportSelf(s),
   };
+  // Replaceable per test: the Ninety calls the identity check and the
+  // deletion pass make.
+  const ninety: Partial<Gone> = {};
   const run = (todos: NinetyTodo[], users: NinetyUser[] = [], now = NOW): Promise<InboundReport> =>
-    syncInbound({ potem, ninety: stubNinety(todos, users).client, store, now });
+    syncInbound({ potem, ninety: stubNinety(todos, users, ninety).client, store, now });
   const task = (s: string): FeedTask | null => core.syncTask(s)?.data ?? null;
   const tasksIn = async (list: string) => {
     const page = await real.changes(null);
@@ -142,7 +161,7 @@ async function setup(o: { settings?: NinetySettings; scope?: string[] } = {}) {
     return tasks.filter((t) => t.list_id === list);
   };
   const ops = () => sent.flat();
-  return { db, core, handler, store, potem, run, task, tasksIn, ops, sent, cursors, requests, token: minted.token };
+  return { db, core, handler, store, potem, ninety, run, task, tasksIn, ops, sent, cursors, requests, token: minted.token };
 }
 
 const createdFor = (n: number) => createdSid(`todo-${todoId(n)}`);
@@ -456,7 +475,7 @@ describe("syncInbound against the Node handler", () => {
     await h.handler.drain();
   });
 
-  it("sends comments as plain text with authors resolved once per run", async () => {
+  it("comment authors resolve through users() and are cached per tick", async () => {
     const h = await setup();
     const users: NinetyUser[] = [{ id: ME, firstName: "Pat", lastName: "Example", teamIds: [] }];
     const comment = (text: string, at: string): NinetyComment => ({ userId: ME, text, createdDate: at });
@@ -467,6 +486,9 @@ describe("syncInbound against the Node handler", () => {
     expect(ninety.calls.users).toBe(1);
     expect(h.task(createdFor(1))?.source?.comments).toEqual([{ author: "Pat Example", at: "2026-12-01T10:00:00.000Z", edited_at: null, text: "First note" }]);
     expect(h.task(createdFor(2))?.source?.comments.map((c) => c.author)).toEqual(["Pat Example", "Unknown user"]);
+    // The next tick reads them again: a name changed in Ninety comes through.
+    await syncInbound({ potem: h.potem, ninety: ninety.client, store: h.store, now: NOW });
+    expect(ninety.calls.users).toBe(2);
     await h.handler.drain();
   });
 
@@ -742,6 +764,145 @@ describe("syncInbound against the Node handler", () => {
     expect(await h.run([todo(1, { title: "Edited" })])).toMatchObject({ updated: 1, missing: 0 });
     expect(h.ops().slice(before).map((m) => m.id)).toEqual([`ninety-todo-${todoId(1)}-1`]);
     expect(await h.store.getMeta(`pending:todo-${todoId(1)}`)).toBe("");
+    await h.handler.drain();
+  });
+});
+
+describe("syncInbound: identity and deletions", () => {
+  const SOMEONE = "aaaaaaaaaaaaaaaaaaaaaaa8";
+  const ten = () => Array.from({ length: 10 }, (_, i) => todo(i + 1));
+  const without = (...gone: number[]) => ten().filter((t) => !gone.includes(Number.parseInt(t.id.slice(-4), 16)));
+  const deletes = (h: { ops(): Mutation[] }) => h.ops().filter((m) => m.op === "task.delete");
+
+  it("an identity change on a tick stops the sync and deletes nothing", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    const before = h.ops().length;
+    h.ninety.usersByEmail = async () => [{ id: SOMEONE, primaryEmail: "owner@example.com", teamIds: [] }];
+    const r = await h.run([todo(2, { userId: SOMEONE })]);
+    expect(r).toMatchObject({ stopped: "identity_mismatch", errors: ["identity_mismatch"], deleted: 0, created: 0 });
+    expect(h.ops().length).toBe(before);
+    expect(h.task(createdFor(1))).not.toBeNull();
+    expect((await h.store.snapshot(`todo-${todoId(1)}`))?.state).toBe("live");
+    await h.handler.drain();
+  });
+
+  it("an identity Ninety can't confirm changes nothing and is asked again next tick", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    const before = h.ops().length;
+    h.ninety.usersByEmail = async () => {
+      throw new NinetyError("network", "stub");
+    };
+    h.ninety.getTodo = async () => null;
+    const r = await h.run([todo(2)]);
+    expect(r).toMatchObject({ errors: ["identity_unavailable"], deleted: 0, created: 0 });
+    expect(r.stopped).toBeUndefined();
+    expect(h.ops().length).toBe(before);
+    delete h.ninety.usersByEmail;
+    expect(await h.run([todo(1), todo(2)])).toMatchObject({ created: 1, errors: [] });
+    await h.handler.drain();
+  });
+
+  it("a deleted to-do deletes its task, flagged deleted_by_adapter before the delete", async () => {
+    const h = await setup();
+    await h.run(ten());
+    const snapId = `todo-${todoId(10)}`;
+    await h.store.putMeta(`rejections:${snapId}`, JSON.stringify({ n: 1 }));
+    h.ninety.getTodo = async (id) => (id === todoId(10) ? null : todo(1));
+    let stateAtDelete: string | undefined;
+    h.potem.mutateHook = async (batch) => {
+      if (batch.some((m) => m.op === "task.delete")) stateAtDelete = (await h.store.snapshot(snapId))?.state;
+    };
+    const r = await h.run(without(10));
+    expect(r).toMatchObject({ deleted: 1, owner_deleted: 0, errors: [] });
+    expect(stateAtDelete).toBe("deleted_by_adapter");
+    expect(deletes(h).map((m) => m.sid)).toEqual([createdFor(10)]);
+    expect(h.task(createdFor(10))).toBeNull();
+    expect(await h.store.getMeta(`pending:${snapId}`)).toBe("");
+    expect(await h.store.getMeta(`rejections:${snapId}`)).toBe("");
+    // The feed's deletion record is the adapter's own: nothing more happens.
+    expect(await h.run(without(10))).toMatchObject({ deleted: 0, owner_deleted: 0, created: 0 });
+    await h.handler.drain();
+  });
+
+  it("a delete cut off by a crash is sent again under the same id", async () => {
+    const h = await setup();
+    await h.run(ten());
+    h.ninety.getTodo = async () => null;
+    h.potem.mutateHook = (batch) => {
+      if (batch.some((m) => m.op === "task.delete")) throw new Error("crash after the server answered");
+    };
+    await expect(h.run(without(10))).rejects.toThrow("crash");
+    h.potem.mutateHook = undefined;
+    const first = deletes(h).map((m) => m.id);
+    expect(await h.run(without(10))).toMatchObject({ deleted: 1, owner_deleted: 0, created: 0 });
+    expect(deletes(h).map((m) => m.id)).toEqual([...first, ...first]);
+    expect(await h.store.getMeta(`pending:todo-${todoId(10)}`)).toBe("");
+    await h.handler.drain();
+  });
+
+  it("a reassigned to-do deletes its task (spec rule 5)", async () => {
+    const h = await setup();
+    await h.run(ten());
+    h.ninety.getTodo = async (id) => todo(Number.parseInt(id.slice(-4), 16), { userId: SOMEONE });
+    expect(await h.run(without(3))).toMatchObject({ deleted: 1 });
+    expect(h.task(createdFor(3))).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("an archived to-do gone from the results keeps its task", async () => {
+    const h = await setup();
+    await h.run(ten());
+    h.ninety.getTodo = async () => todo(3, { archived: true, completed: true });
+    expect(await h.run(without(3))).toMatchObject({ deleted: 0, errors: [] });
+    expect(h.task(createdFor(3))).not.toBeNull();
+    await h.handler.drain();
+  });
+
+  it("stops and deletes nothing past the circuit breaker", async () => {
+    const h = await setup();
+    await h.run(ten());
+    const before = h.ops().length;
+    h.ninety.getTodo = async () => null;
+    // 2 of 10 is more than 10 %. The rest of the sync stops too.
+    const r = await h.run(without(9, 10).map((t) => (t.id === todoId(1) ? { ...t, title: "Edited" } : t)));
+    expect(r).toMatchObject({ stopped: "deletions_held", pending_deletions: 2, deleted: 0, updated: 0 });
+    expect(h.ops().length).toBe(before);
+    expect(h.task(createdFor(9))).not.toBeNull();
+    expect((await h.store.snapshot(`todo-${todoId(9)}`))?.state).toBe("live");
+    await h.handler.drain();
+  });
+
+  it("confirm_deletions allows exactly the counted pass", async () => {
+    const h = await setup();
+    await h.run(ten());
+    h.ninety.getTodo = async () => null;
+    expect(await h.run(without(9, 10))).toMatchObject({ pending_deletions: 2 });
+    expect(await confirmDeletions(h.store, 3)).toMatchObject({ status: 422, pending_deletions: 2 });
+    expect(await confirmDeletions(h.store, 2)).toEqual({ ok: true });
+    // A larger pass on the next tick isn't the confirmed one: held again.
+    expect(await h.run(without(8, 9, 10))).toMatchObject({ stopped: "deletions_held", pending_deletions: 3, deleted: 0 });
+    expect(await confirmDeletions(h.store, 3)).toEqual({ ok: true });
+    expect(await h.run(without(8, 9, 10))).toMatchObject({ deleted: 3, errors: [] });
+    expect(deletes(h).map((m) => m.sid).sort()).toEqual([createdFor(8), createdFor(9), createdFor(10)].sort());
+    // Used up: the next held pass needs its own confirmation.
+    expect(await confirmDeletions(h.store, 3)).toMatchObject({ status: 409 });
+    await h.handler.drain();
+  });
+
+  it("missing snapshots don't count as live and are never deleted", async () => {
+    const h = await setup();
+    await h.run([...Array.from({ length: 9 }, (_, i) => todo(i + 1)), todo(10, { teamId: TEAM_B })]);
+    await h.core.updateListsConfig({ overrides: { [LIST_B]: "excluded" } });
+    h.ninety.getTodo = async () => null;
+    // To-do 10's task is missing: not a candidate. 1 of the 9 live is more than 10 %.
+    const r = await h.run(without(1, 10));
+    expect(r).toMatchObject({ stopped: "deletions_held", pending_deletions: 1 });
+    await confirmDeletions(h.store, 1);
+    expect(await h.run(without(1, 10))).toMatchObject({ deleted: 1 });
+    expect(deletes(h).map((m) => m.sid)).toEqual([createdFor(1)]);
+    expect((await h.store.snapshot(`todo-${todoId(10)}`))?.state).toBe("live");
     await h.handler.drain();
   });
 });

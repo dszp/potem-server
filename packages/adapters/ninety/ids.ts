@@ -20,3 +20,8 @@ export function uuidFrom(seed: string): string {
 // The sid of the task a create makes for a snapshot id.
 export const createdSid = (snapId: string): string => uuidFrom(snapId);
 export const mutationId = (snapId: string, counter: number): string => `${ADAPTER}-${snapId}-${counter}`;
+
+// Meta keys per snapshot: the mutations stored before sending, and the
+// record of refused fixed ids (inbound.ts Rejection).
+export const pendingKey = (snapId: string) => `pending:${snapId}`;
+export const rejectionsKey = (snapId: string) => `rejections:${snapId}`;

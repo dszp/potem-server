@@ -33,13 +33,16 @@
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
 import type { NinetyComment, NinetyTodo, NinetyUser } from "@potem/ninety/types";
 import { Feed, type MirrorTask } from "./feed";
-import { ADAPTER, createdSid, mutationId, uuidFrom } from "./ids";
+import { deleteGone } from "./gone";
+import { checkTickIdentity } from "./identity";
+import { ADAPTER, createdSid, mutationId, pendingKey, rejectionsKey, uuidFrom } from "./ids";
 import { listFor } from "./mapping";
 import { descriptionToMarkdown, htmlToText } from "./markdown";
 import type { AdapterStore, FeedComment, FeedTask, Mutation, MutationResult, NinetySettings, PotemApi, Snapshot, SyncedField } from "./ports";
 import { CredentialRevoked, PotemError } from "./potem-api";
 
 export { createdSid, mutationId } from "./ids";
+import { errorCode, outcome } from "./results";
 import { changed, hashNinety, hashPotem, type FieldValues } from "./snapshot";
 
 export interface InboundDeps {
@@ -65,8 +68,15 @@ export interface InboundReport {
   errors: string[];
   // Scope lists that block creates and adoptions (see the top of this file).
   blocked_lists: string[];
-  // The server refused the adapter's credential (401): the run stopped at once.
-  stopped?: "credential_revoked";
+  // Tasks deleted because their to-do was deleted or reassigned (gone.ts).
+  deleted: number;
+  // The circuit breaker held this pass: how many it would delete.
+  pending_deletions?: number;
+  // Why the run stopped early; the tick puts the adapter in state error.
+  // credential_revoked: the server refused the adapter's credential (401).
+  // token_refused, identity_unknown, identity_mismatch: identity.ts.
+  // deletions_held: gone.ts, until the owner's confirm_deletions.
+  stopped?: "credential_revoked" | "token_refused" | "identity_unknown" | "identity_mismatch" | "deletions_held";
 }
 
 // The server's cap on one POST /sync/mutations (core sync/mutations.ts MAX_BATCH).
@@ -78,8 +88,6 @@ const DAY_MS = 86_400_000;
 const AUTHOR_MAX = 200;
 const HEX24 = /^[0-9a-f]{24}$/;
 
-const pendingKey = (snapId: string) => `pending:${snapId}`;
-const rejectionsKey = (snapId: string) => `rejections:${snapId}`;
 const newListKey = (name: string) => `new_list:${name}`;
 const MAX_BACKOFF_MS = DAY_MS;
 
@@ -127,25 +135,6 @@ interface Item {
   settle(results: Map<string, MutationResult>): Promise<void>;
 }
 
-type Outcome = { ok: true } | { ok: false; rejected: string | null };
-
-// A `duplicate` carries the stored result, which may be a rejection.
-function outcome(r: MutationResult | undefined): Outcome {
-  if (!r) return { ok: false, rejected: null };
-  if (r.status === "applied") return { ok: true };
-  if (r.status === "duplicate") {
-    const inner = r.result as { status?: unknown; error?: unknown } | null;
-    if (inner && inner.status === "rejected") return { ok: false, rejected: typeof inner.error === "string" ? inner.error : "rejected" };
-    return { ok: true };
-  }
-  if (r.status === "rejected") return { ok: false, rejected: r.error };
-  return { ok: false, rejected: null };
-}
-
-function errorCode(e: string): string {
-  return e.split(":")[0];
-}
-
 const titleOf = (t: NinetyTodo) => (t.title.trim() === "" ? "Untitled" : t.title);
 const dueOf = (t: { dueDate?: string | null }) => /^\d{4}-\d{2}-\d{2}/.exec(t.dueDate ?? "")?.[0] ?? null;
 const bodyOf = (t: NinetyTodo) => descriptionToMarkdown(t.description ?? "");
@@ -162,7 +151,7 @@ function userName(u: NinetyUser): string {
 // --- the run ------------------------------------------------------------------
 
 class InboundRun {
-  readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, missing: 0, errors: [], blocked_lists: [] };
+  readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, missing: 0, deleted: 0, errors: [], blocked_lists: [] };
   private readonly feed: Feed;
   private snaps = new Map<string, Snapshot>();
   private byTask = new Map<string, string>();
@@ -189,12 +178,29 @@ class InboundRun {
   async run(): Promise<void> {
     const { store, potem, ninety } = this.d;
     ({ settings: this.settings, rev: this.settingsRev } = await store.getSettings());
+    // Nothing happens unless the token is still the owner's (identity.ts).
+    const todos = await ninety.queryTodos({});
+    const who = await checkTickIdentity(ninety, store, this.settings.ninety_email, todos);
+    if ("error" in who) {
+      this.report.errors.push(who.error);
+      if (who.error !== "identity_unavailable") this.report.stopped = who.error;
+      return;
+    }
+
     await this.feed.load();
     for (const s of await store.snapshots()) this.remember(s);
-
     await this.pull();
 
-    const todos = await ninety.queryTodos({});
+    const gone = await deleteGone({ ...this.d, selfUserId: who.identity.userId }, new Set(todos.map((t) => t.id)));
+    this.report.deleted += gone.deleted;
+    this.report.errors.push(...gone.errors);
+    if (gone.held !== undefined) {
+      this.report.pending_deletions = gone.held;
+      this.report.stopped = "deletions_held";
+      return;
+    }
+    for (const s of await store.snapshots()) this.remember(s);
+
     const info = await potem.info();
     const prepared: Prepared[] = [];
     for (const todo of [...todos].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
@@ -441,7 +447,8 @@ class InboundRun {
     const raw = await this.d.store.getMeta(pendingKey(p.snapId));
     // A pending mutation waits while its task is out of the feed; it stays
     // stored and is sent as it was once the task is back.
-    if (raw) return snap?.missing ? null : this.pendingItem(p, JSON.parse(raw) as Pending);
+    // A delete (gone.ts) is resent there, never here.
+    if (raw) return snap?.missing || snap?.state === "deleted_by_adapter" ? null : this.pendingItem(p, JSON.parse(raw) as Pending);
     if (!snap) {
       const owned = this.ownedTask(p);
       if (owned) snap = await this.takeBack(p, owned);
