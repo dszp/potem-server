@@ -992,6 +992,9 @@ export async function runAdapterWriteChecks(h: AdapterApiHarness): Promise<Recor
     const trimmed = await index.taskSource(sid(5));
     const keptBig = trimmed?.comments ?? [];
     out["source_comments trims oldest past 32 KiB"] = keptBig.length === 2 && keptBig[0].text.startsWith("1") && trimmed?.comments_dropped === 1;
+    const longAuthor = await adapter("task.update", sid(5), { source_comments: [{ author: "a".repeat(201), at: at(0), edited_at: null, text: "t" }] });
+    out["source_comments with an author over 200 characters is refused"] =
+      isRejected(longAuthor, "invalid_field:source_comments") && (await index.taskSource(sid(5)))?.comments.length === 2;
     const ownerComments = await ownerAs(on, "task.update", sid(5), { source_comments: comments });
     out["the owner can't send source_comments"] = isRejected(ownerComments, "unknown_fields:source_comments");
   }

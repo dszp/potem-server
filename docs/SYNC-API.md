@@ -1123,7 +1123,7 @@ every task it owns.
 | --- | --- | --- |
 | `task.create` | `source_external_id` | Required. The adapter's mark for the task: its prefix and the upstream id, such as `example:42`. Each mark names one task. |
 | `task.create` | `link` | `{ "url", "title", "external_id" }`, or `null` for a task without a link. `url` must match the adapter's link pattern and `external_id` must equal `source_external_id`. |
-| `task.update` | `source_comments` | The upstream comments, the full list each time: `[{ "author", "at", "edited_at", "text" }]`, with ISO 8601 times and plain text. |
+| `task.update` | `source_comments` | The upstream comments, the full list each time: `[{ "author", "at", "edited_at", "text" }]`: `author` at most 200 characters, `at` and `edited_at` (or null) ISO 8601 times with at most millisecond precision, `text` plain text. Any other shape is `invalid_field:source_comments`. |
 | `link.update` | `external_id` | Adoption: the mark for a task the adapter didn't create. Sent with `url`, the task's current link. |
 
 `status` in an adapter's `task.update` is `completed` or `reopen` (any other value is
@@ -1148,7 +1148,8 @@ again from `url` with the same `sid`. A retry that finds the link gone creates i
 `url`.
 
 **Comments.** The server keeps the newest 50 comments by `at`, then drops the oldest
-until their `text` is at most 32 KiB, and counts what it dropped. A change to the
+until the stored comments, serialized as JSON with every field, are at most 32 KiB,
+and counts what it dropped. A change to the
 stored comments puts the task in the change feed.
 
 **`list.delete`.** An adapter may delete only a list it created, and only while the
