@@ -626,9 +626,10 @@ export async function runAdapterScopeRuleChecks(): Promise<Record<string, boolea
   const lists: Record<string, string> = { "t-owned": "l-in", "t-owned-out": "l-out", "t-other": "l-in", "t-theirs": "l-in", "t-out": "l-out" };
   const parents: Record<string, string> = {
     "s-owned": "t-owned", "k-owned": "t-owned", "s-other": "t-other", "k-other": "t-other", "k-theirs": "t-theirs", "k-out": "t-out",
+    "k-owned-out": "t-owned-out",
   };
   const knownSids = new Set([
-    "l-in", "l-in-2", "l-out", "l-own", "t-owned", "t-owned-out", "t-other", "t-theirs", "t-out", "s-owned", "k-owned", "s-other", "k-other", "k-theirs", "k-out",
+    "l-in", "l-in-2", "l-out", "l-own", "t-owned", "t-owned-out", "t-other", "t-theirs", "t-out", "s-owned", "k-owned", "s-other", "k-other", "k-theirs", "k-out", "k-owned-out",
   ]);
   const ctx = {
     adapterId: "example",
@@ -710,6 +711,8 @@ export async function runAdapterScopeRuleChecks(): Promise<Record<string, boolea
     (await refuses("link.update", "k-theirs", { external_id: "example:abc", url: "https://app.example.com/1" })) &&
     (await refuses("link.update", "k-out", { external_id: "example:abc", url: "https://app.example.com/1" })) &&
     (await refuses("link.update", "k-unknown", { external_id: "example:abc", url: "https://app.example.com/1" }));
+  out["rules: link.update with external_id on its own task outside scope is allowed"] =
+    await allows("link.update", "k-owned-out", { external_id: "example:abc", url: "https://app.example.com/1" });
   out["rules: link.update without external_id on an unowned task is refused"] = await refuses("link.update", "k-other", { title: "t" });
   out["rules: list.delete of a list the adapter made is allowed"] = await allows("list.delete", "l-own");
   let allOthersRefused = true;

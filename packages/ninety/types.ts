@@ -120,6 +120,8 @@ export interface NinetyRock {
   completed: boolean;
   dueDate: string;
   statusCode: NinetyRockStatus;
+  completedDate?: string;
+  updatedAt?: string;
   milestones?: NinetyMilestone[];
 }
 

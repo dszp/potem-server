@@ -21,8 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Adapters: server-side clients that keep tasks in step with another service. The `ADAPTERS`
   variable lists them (id, name, icon, link pattern); with it empty, nothing changes. Each
   adapter signs in with its own credential, stored only as a hash, through an entry of its own
-  that allows only the change feed, mutations, single-task reads and `/adapter/self`. It may
-  write only into the lists the owner put in its scope and only to tasks it owns. A task is the
+  that allows only the change feed, mutations, single-task reads and `/adapter/self`. It
+  creates, moves and adopts tasks only within the lists the owner put in its scope, and edits
+  or deletes only tasks it owns, wherever they are. A task is the
   adapter's only when the server holds an ownership row for it, written by the adapter's
   `task.create` or adoption `link.update`. A link whose `external_id` merely starts with an
   adapter's prefix owns nothing, and other writers (the apps, MCP tools, link rules) can't give

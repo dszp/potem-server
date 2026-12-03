@@ -1125,10 +1125,10 @@ same `409` again, not `duplicate`.
 
 An adapter is a server-side client that keeps tasks in step with another service,
 such as a ticket system. It sends the same mutations through its own entry point with
-a credential of its own, not the owner's token. It may write only into the lists the
-owner put in its scope, and only to tasks it owns. Any other mutation is `rejected` with
-`adapter_scope`. The same answer is given whether or not the target exists outside the
-adapter's scope.
+a credential of its own, not the owner's token. It creates, moves and adopts tasks only
+within the lists the owner put in its scope, and edits or deletes only tasks it owns,
+wherever they are. Any other mutation is `rejected` with `adapter_scope`. The same
+answer is given whether or not the target exists outside the adapter's scope.
 
 A task is the adapter's when the server holds an ownership row for it. Only two
 mutations write that row: an adapter's `task.create` and an adapter's adoption
@@ -1173,6 +1173,10 @@ the link's `external_id`: by changing it in place when the server variable
 `ADOPT_PATCH_EXTERNAL_ID` is `true`, otherwise by deleting the link and creating it
 again from `url` with the same `sid`. A retry that finds the link gone creates it from
 `url`.
+
+The adapter may send the same `link.update` for a task it already owns, wherever the
+task is, to mark one of its links again (a link whose mark went missing). The mark
+must be the one the ownership row holds; any other is `adapter_scope`.
 
 **Comments.** The server keeps the newest 50 comments by `at`, then drops the oldest
 until the stored comments, serialized as JSON with every field, are at most 32 KiB,
