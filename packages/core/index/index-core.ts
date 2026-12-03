@@ -293,6 +293,8 @@ const PENDING_LISTS_CONFIG_KEY = "config:lists:pending";
 const LISTS_CONFIG_PENDING_MS = 90_000;
 // The stored sync source (index/sync-source.ts), written once per index.
 const SYNC_SOURCE_KEY = "sync:source";
+// Per adapter: where its settings form names lists (adapterListRefPaths).
+const ADAPTER_LIST_REFS_KEY = "adapter:list_refs:";
 
 export class IndexCore implements TokenProvider {
   readonly #sql: SqlDb;
@@ -607,9 +609,38 @@ export class IndexCore implements TokenProvider {
       .map((r) => ({ id: r.adapter_id, state: r.state as AdapterStateName, synced_fields: JSON.parse(r.synced_fields) as string[] }));
   }
 
+  // The owner's lists an adapter's settings may name: every list that isn't
+  // excluded, by lowercase sid (GET /adapters/{id}/settings list_choices).
+  adapterListChoices(): { sid: string; name: string }[] {
+    return this.#sql
+      .exec<{ sid: string; name: string | null }>(
+        `SELECT m.sid AS sid, l.display_name AS name
+           FROM lists l JOIN entity_map m ON m.kind = 'list' AND m.graph_id = l.list_id
+          WHERE l.sync IS NOT 'excluded'
+          ORDER BY l.display_name`,
+      )
+      .toArray()
+      .map((r) => ({ sid: r.sid.toLowerCase(), name: r.name ?? "" }));
+  }
+
+  // Where the adapter's settings form names lists (adapters/list-refs.ts
+  // paths), as served on its last GET settings. A state key rather than a
+  // column: it is a cache of the adapter's own answer, read only by the
+  // relay. Null until a GET has been relayed.
+  async adapterListRefPaths(id: string): Promise<string[] | null> {
+    return (await this.#state.get<string[]>(`${ADAPTER_LIST_REFS_KEY}${id}`)) ?? null;
+  }
+
+  async rememberAdapterListRefPaths(id: string, paths: string[]): Promise<void> {
+    requireAdapterId(id);
+    if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) throw new Error("adapter_list_ref_paths_invalid");
+    await this.#state.put(`${ADAPTER_LIST_REFS_KEY}${id}`, paths);
+  }
+
   // Everything the server holds for one adapter. Its tasks stay; only the
   // rows that made them its own go.
   async deleteAdapter(id: string): Promise<void> {
+    await this.#state.delete(`${ADAPTER_LIST_REFS_KEY}${id}`);
     this.#transact(() => {
       for (const table of ["adapter_credentials", "adapter_scopes", "adapter_state", "task_source"]) {
         this.#sql.exec(`DELETE FROM ${table} WHERE adapter_id = ?`, id);

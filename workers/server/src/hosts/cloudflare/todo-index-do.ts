@@ -183,6 +183,9 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   setAdapterState(...a: Parameters<IndexCore["setAdapterState"]>) { return this.#core.setAdapterState(...a); }
   adapterStates(...a: Parameters<IndexCore["adapterStates"]>) { return this.#core.adapterStates(...a); }
   deleteAdapter(...a: Parameters<IndexCore["deleteAdapter"]>) { return this.#core.deleteAdapter(...a); }
+  adapterListChoices(...a: Parameters<IndexCore["adapterListChoices"]>) { return this.#core.adapterListChoices(...a); }
+  adapterListRefPaths(...a: Parameters<IndexCore["adapterListRefPaths"]>) { return this.#core.adapterListRefPaths(...a); }
+  rememberAdapterListRefPaths(...a: Parameters<IndexCore["rememberAdapterListRefPaths"]>) { return this.#core.rememberAdapterListRefPaths(...a); }
   taskSource(...a: Parameters<IndexCore["taskSource"]>) { return this.#core.taskSource(...a); }
   taskOwner(...a: Parameters<IndexCore["taskOwner"]>) { return this.#core.taskOwner(...a); }
   ownedTaskSource(...a: Parameters<IndexCore["ownedTaskSource"]>) { return this.#core.ownedTaskSource(...a); }

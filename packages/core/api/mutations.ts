@@ -115,8 +115,9 @@ async function readJson(req: Request, max: number): Promise<unknown> {
 }
 
 // The body's bytes, read at most `max`: a declared length over the cap is
-// refused unread, and an undeclared one stops at the cap. null: no body.
-export async function readBytes(req: Request, max: number): Promise<Uint8Array<ArrayBuffer> | typeof TOO_LARGE | null> {
+// refused unread, and an undeclared one stops at the cap. null: no body. A
+// request's or a response's.
+export async function readBytes(req: Pick<Request, "headers" | "body">, max: number): Promise<Uint8Array<ArrayBuffer> | typeof TOO_LARGE | null> {
   const declared = req.headers.get("content-length");
   if (declared !== null && Number(declared) > max) return TOO_LARGE;
   if (!req.body) return null;

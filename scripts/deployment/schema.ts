@@ -36,7 +36,16 @@ export type DeploymentFile = {
   op_account?: string;
   // web only: the server Worker the web Worker reaches through a service binding.
   server_service?: string;
+  // server only: the adapter Workers this server relays settings to, each
+  // through a service binding (render.ts).
+  adapters?: AdapterBinding[];
 };
+
+export type AdapterBinding = { id: string; service: string };
+
+// The adapter id as ADAPTERS spells it (packages/core/adapters/registry.ts
+// ADAPTER_ID_PATTERN; this script runs on bare Node and doesn't import core).
+const ADAPTER_ID = /^[a-z][a-z0-9_]{1,31}$/;
 
 export const DEPLOYMENT_NAME = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -64,6 +73,7 @@ const KNOWN_KEYS = new Set([
   "vars",
   "op_account",
   "server_service",
+  "adapters",
 ]);
 
 export function parseJsonc(text: string, file: string): unknown {
@@ -124,6 +134,7 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
     kind = raw.kind as DeploymentKind;
   }
   if (kind === "server" && "server_service" in raw) refuse("server_service", 'only valid when kind is "web"');
+  if (kind !== "server" && "adapters" in raw) refuse("adapters", 'only valid when kind is "server"');
 
   const account_id = requiredString("account_id");
   if (!ACCOUNT_ID.test(account_id)) refuse("account_id", "must be 32 lowercase hex characters");
@@ -191,6 +202,27 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
     // The service binding would point the web Worker at itself.
     if (v === worker_name) refuse("server_service", "must name the server Worker, not this web Worker's worker_name");
     out.server_service = v as string;
+  }
+  if ("adapters" in raw) {
+    const v = raw.adapters;
+    if (!Array.isArray(v)) return refuse("adapters", "must be an array of { id, service }");
+    const seen = new Set<string>();
+    out.adapters = v.map((entry: unknown, i: number) => {
+      const at = `adapters[${i}]`;
+      if (!isObject(entry)) return refuse(at, "must be an object { id, service }");
+      for (const key of Object.keys(entry)) {
+        if (key !== "id" && key !== "service") refuse(`${at}.${key}`, "unknown key");
+      }
+      const { id, service } = entry;
+      if (typeof id !== "string" || !ADAPTER_ID.test(id)) refuse(`${at}.id`, `must match ${ADAPTER_ID}, as in ADAPTERS`);
+      if (seen.has(id as string)) refuse(`${at}.id`, `"${String(id)}" is repeated`);
+      seen.add(id as string);
+      if (typeof service !== "string" || !DEPLOYMENT_NAME.test(service)) {
+        refuse(`${at}.service`, `must be a Worker name matching ${DEPLOYMENT_NAME}`);
+      }
+      if (service === worker_name) refuse(`${at}.service`, "must name the adapter Worker, not this server's worker_name");
+      return { id: id as string, service: service as string };
+    });
   }
   return out;
 }

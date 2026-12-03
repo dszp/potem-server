@@ -51,6 +51,26 @@ describe("renderConfig", () => {
     expect(out.preview_urls).toBe(false);
   });
 
+  it("server adapters render as service bindings with the entrypoint", () => {
+    const out = render(
+      fixture({
+        adapters: [
+          { id: "ninety", service: "example-adapter-ninety" },
+          { id: "other_one", service: "example-adapter-other" },
+        ],
+      }),
+    );
+    expect(out.services).toEqual([
+      { binding: "ADAPTER_NINETY", service: "example-adapter-ninety", entrypoint: "NinetyRelay" },
+      { binding: "ADAPTER_OTHER_ONE", service: "example-adapter-other", entrypoint: "OtherOneRelay" },
+    ]);
+  });
+
+  it("a server without adapters renders no services", () => {
+    expect("services" in render()).toBe(false);
+    expect("services" in render(fixture({ adapters: [] }))).toBe(false);
+  });
+
   it("does not mutate the example", () => {
     const ex = example();
     const before = structuredClone(ex);

@@ -1,0 +1,393 @@
+// The owner's settings relay under /api/v1/adapters/* (core/api/adapters.ts),
+// run by both hosts with their own public front and adapter entry. The
+// adapter is a stub transport, so every check sees exactly what the server
+// sent it and decides exactly what it answers. Returns named facts.
+import type { AdapterTransport, AppEnv, IndexBackend } from "@potem/core/ports";
+import { callAdapter } from "@potem/core/api/adapters";
+import { ownerIndex } from "@potem/core/owner-index";
+import { oauthClient, stubMicrosoft } from "../test-node/_oauth-client";
+import type { AdapterApiHarness } from "./_adapter-checks";
+
+const API_ORIGIN = "https://mcp.test";
+const EXAMPLE_ADAPTERS = JSON.stringify([
+  { id: "example", name: "Example", icon: "star", link_pattern: "^https://app\\.example\\.com/" },
+]);
+const TEAM_A = "aaaaaaaaaaaaaaaaaaaaaaa1";
+const TEAM_B = "aaaaaaaaaaaaaaaaaaaaaaa2";
+
+// The form an adapter describes: list_ref fields at the top level, inside a
+// group, and inside a repeating group keyed by team id.
+const SCHEMA = {
+  fields: [
+    { id: "token", type: "secret", label: "Token" },
+    { id: "personal", type: "group", label: "Personal", fields: [{ id: "todos", type: "list_ref", label: "To-dos" }] },
+    {
+      id: "teams",
+      type: "group",
+      repeat: true,
+      label: "Teams",
+      fields: [
+        { id: "todos", type: "list_ref", label: "To-dos" },
+        { id: "rocks", type: "list_ref", label: "Rocks" },
+        { id: "milestones", type: "choice", label: "Milestones" },
+      ],
+    },
+    { id: "unmapped_teams", type: "list_ref", label: "Other teams" },
+  ],
+};
+
+interface Seen {
+  id: string;
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Record<string, boolean>> {
+  const out: Record<string, boolean> = {};
+  stubMicrosoft("test-owner@example.com");
+
+  // The stub adapter: records each call and answers with `answer`.
+  const seen: Seen[] = [];
+  let answer: (req: Request) => Response | Promise<Response> = () => Response.json({});
+  const transport: AdapterTransport = async (id, req) => {
+    const headers: Record<string, string> = {};
+    req.headers.forEach((v, k) => (headers[k] = v));
+    seen.push({ id, url: req.url, method: req.method, headers, body: req.body ? await req.clone().text() : "" });
+    return answer(req);
+  };
+  const on: AppEnv = { ...h.env, ADAPTERS: EXAMPLE_ADAPTERS, adapterTransport: transport };
+  const index = ownerIndex(h.env);
+  await index.deleteAdapter("example");
+
+  // Lists: three the owner can choose and one excluded.
+  for (const [id, name] of [["RL1", "Relay one"], ["RL2", "Relay two"], ["RL3", "Relay three"], ["RLX", "Relay excluded"]]) {
+    await index.upsertList({ id, displayName: name } as never);
+  }
+  const feed = await index.syncChanges({ scope: "all" });
+  if (!feed.ok) throw new Error("feed");
+  const sidOf = (name: string) =>
+    feed.page.changes.find((c) => c.kind === "list" && "data" in c && (c.data as { name?: string }).name === name)!.id;
+  const L1 = sidOf("Relay one");
+  const L2 = sidOf("Relay two");
+  const L3 = sidOf("Relay three");
+  const LX = sidOf("Relay excluded");
+  await index.updateListsConfig({ overrides: { RLX: "excluded" } } as never);
+
+  const owner = oauthClient((r) => h.publicFetch(on, r));
+  const { access_token: ownerToken } = await owner.connect(`${API_ORIGIN}/api/v1`);
+
+  const call = (path: string, init: RequestInit = {}, e: AppEnv = on, token: string = ownerToken) => {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${token}`);
+    return h.publicFetch(e, new Request(`${API_ORIGIN}/api/v1${path}`, { ...init, headers }));
+  };
+  const put = (values: unknown, e: AppEnv = on) =>
+    call("/adapters/example/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rev: 1, values, sealed_secrets: {} }),
+    }, e);
+  const body = async (res: Response) => (await res.clone().json().catch(() => null)) as Record<string, unknown> | null;
+  const errorOf = async (res: Response) => (await body(res))?.error;
+  const scope = async () => (await index.adapterScope("example")).map((s) => s.list_sid).sort();
+  const sorted = (...sids: string[]) => sids.map((s) => s.toLowerCase()).sort();
+  const headerNames = (res: Response) => [...res.headers.keys()].sort();
+  // Only what the server itself sets on an /api/v1 answer.
+  const ownHeadersOnly = (res: Response) => headerNames(res).every((k) => k === "content-type" || k === "cache-control");
+
+  // -- GET /adapters -----------------------------------------------------------------
+  {
+    const empty = await call("/adapters", {}, { ...on, ADAPTERS: "" });
+    out["with ADAPTERS empty, GET /adapters is an empty list"] = empty.status === 200 && JSON.stringify(await empty.json()) === "[]";
+
+    const off = await call("/adapters");
+    out["lists configured adapters with state"] =
+      off.status === 200 &&
+      JSON.stringify(await off.json()) ===
+        JSON.stringify([{ id: "example", name: "Example", icon: "star", state: "off", synced_fields: [] }]);
+    await index.setAdapterState("example", { state: "paused", synced_fields: ["title"] });
+    const paused = (await (await call("/adapters")).json()) as Array<{ state: string; synced_fields: string[] }>;
+    out["lists an adapter's stored state and synced fields"] =
+      paused.length === 1 && paused[0].state === "paused" && paused[0].synced_fields.join() === "title";
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+  }
+
+  // -- Unknown ids and actions ----------------------------------------------------------
+  {
+    seen.length = 0;
+    const statuses = [
+      (await call("/adapters/nope/settings")).status,
+      (await call("/adapters/nope/actions/pause", { method: "POST" })).status,
+      (await call("/adapters/example/settings", {}, { ...on, ADAPTERS: "" })).status,
+    ];
+    out["unknown adapter id is 404"] = statuses.every((s) => s === 404) && seen.length === 0;
+    const bad = [
+      (await call("/adapters/example/actions/explode", { method: "POST" })).status,
+      (await call("/adapters/example/actions/Pause", { method: "POST" })).status,
+    ];
+    out["unknown action is 404"] = bad.every((s) => s === 404) && seen.length === 0;
+  }
+
+  // -- Forwarding ---------------------------------------------------------------------
+  {
+    seen.length = 0;
+    answer = () => Response.json({ ok: true });
+    const res = await call("/adapters/example/actions/test_token", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: "a=b", "x-other": "1" },
+      body: '{"probe":1}',
+    });
+    const s = seen[0];
+    out["forwards without the owner token"] =
+      res.status === 200 &&
+      seen.length === 1 &&
+      s.id === "example" &&
+      s.url === "https://adapter.internal/actions/test_token" &&
+      s.method === "POST" &&
+      s.body === '{"probe":1}' &&
+      Object.keys(s.headers).sort().join() === "content-type,x-potem-request-id" &&
+      s.headers["content-type"] === "application/json" &&
+      s.headers["x-potem-request-id"].length > 0 &&
+      !JSON.stringify(s.headers).includes(ownerToken);
+    const all = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"];
+    seen.length = 0;
+    await index.setAdapterState("example", { state: "paused", synced_fields: [] });
+    for (const a of all.slice(1)) await call(`/adapters/example/actions/${a}`, { method: "POST" });
+    out["each of the other five actions forwards to /actions/<action>"] =
+      seen.map((x) => x.url).join() === all.slice(1).map((a) => `https://adapter.internal/actions/${a}`).join();
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+
+    seen.length = 0;
+    const big = await call("/adapters/example/actions/test_token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pad: "x".repeat(64 * 1024) }),
+    });
+    out["a body over 64 KiB is 413 and not forwarded"] = big.status === 413 && seen.length === 0;
+  }
+
+  // -- GET settings -------------------------------------------------------------------
+  {
+    seen.length = 0;
+    answer = () =>
+      Response.json({ schema: SCHEMA, values: {}, rev: 1, list_choices: [{ sid: "made-up", name: "Adapter's own" }] });
+    const res = await call("/adapters/example/settings");
+    const b = await body(res);
+    const choices = (b?.list_choices ?? []) as Array<{ sid: string; name: string }>;
+    const bySid = new Map(choices.map((c) => [c.sid, c.name]));
+    out["GET settings forwards to /settings"] = seen.length === 1 && seen[0].url === "https://adapter.internal/settings" && seen[0].method === "GET";
+    out["GET settings adds list_choices"] =
+      res.status === 200 &&
+      bySid.get(L1.toLowerCase()) === "Relay one" &&
+      bySid.get(L2.toLowerCase()) === "Relay two" &&
+      bySid.get(L3.toLowerCase()) === "Relay three" &&
+      choices.every((c) => c.sid === c.sid.toLowerCase()) &&
+      JSON.stringify(b?.schema) === JSON.stringify(SCHEMA) &&
+      b?.rev === 1;
+    out["list_choices leaves out excluded lists"] = !bySid.has(LX.toLowerCase());
+    out["list_choices replaces whatever the adapter sent"] = !bySid.has("made-up");
+  }
+
+  // -- PUT settings and scope -------------------------------------------------------------
+  {
+    answer = () => Response.json({ rev: 2 });
+    seen.length = 0;
+    const res = await put({
+      personal: { todos: L1.toUpperCase() },
+      teams: { [TEAM_A]: { todos: L2, rocks: null, milestones: "tasks" }, [TEAM_B]: { todos: { new: "Fresh list" } } },
+      unmapped_teams: null,
+    });
+    out["PUT settings forwards the owner's body unchanged"] =
+      seen.length === 1 && seen[0].method === "PUT" && JSON.parse(seen[0].body).values.personal.todos === L1.toUpperCase();
+    out["PUT settings adds scope from the owner's list_ref values"] =
+      res.status === 200 && (await body(res))?.rev === 2 && JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L2));
+
+    answer = () => Response.json({ rev: 3, scope: [L3], list_sids: [L3] });
+    await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    out["an adapter answer carrying scope is ignored"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L2));
+
+    // L3 joins as the adapter's own list (its list.create); the owner then drops L2 and never names L3.
+    await index.markListCreatedByAdapter("example", L3);
+    answer = () => Response.json({ rev: 4 });
+    await put({ personal: { todos: L1 }, teams: {} });
+    const rows = await index.adapterScope("example");
+    out["a list_ref the owner no longer references leaves scope unless created_by_adapter"] =
+      JSON.stringify(rows.map((r) => r.list_sid).sort()) === JSON.stringify(sorted(L1, L3)) &&
+      rows.find((r) => r.list_sid === L3.toLowerCase())?.created_by_adapter === true;
+
+    answer = () => new Response(JSON.stringify({ errors: [{ field: "poll_minutes", message: "too low" }] }), { status: 422 });
+    const refused = await put({ personal: { todos: L2 } });
+    out["an adapter's 422 is relayed and changes no scope"] =
+      refused.status === 422 &&
+      JSON.stringify((await body(refused))?.errors) === JSON.stringify([{ field: "poll_minutes", message: "too low" }]) &&
+      JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L3));
+
+    seen.length = 0;
+    const excluded = await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: LX } } });
+    const errors = ((await body(excluded))?.errors ?? []) as Array<{ field: string }>;
+    out["a list_ref naming an excluded list is 422 naming the field, not forwarded"] =
+      excluded.status === 422 && errors.length === 1 && errors[0].field === `teams.${TEAM_A}.todos` && seen.length === 0;
+    const unknown = await put({ unmapped_teams: "0190a1b2-c3d4-7e5f-8a9b-00000000ffff" });
+    const shape = await put({ unmapped_teams: 5 });
+    const named = await put({ unmapped_teams: { new: "" } });
+    out["a list_ref that is not one of the owner's lists, or not a sid or { new }, is 422"] =
+      [unknown, shape, named].every((r) => r.status === 422) && seen.length === 0;
+    out["refused PUTs change no scope"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L3));
+
+    // A PUT the server has no schema for (no GET yet since the paths were forgotten).
+    await index.deleteAdapter("example");
+    seen.length = 0;
+    const stale = await put({ personal: { todos: L1 } });
+    out["a PUT before any GET settings is 409 stale_settings, not forwarded"] =
+      stale.status === 409 && (await errorOf(stale)) === "stale_settings" && seen.length === 0 && (await scope()).length === 0;
+  }
+
+  // -- enable -----------------------------------------------------------------------------
+  {
+    let mints = 0;
+    const counting: AppEnv = {
+      ...on,
+      ownerIndex: () =>
+        new Proxy(h.env.ownerIndex(), {
+          get(target, key) {
+            if (key === "mintAdapterCredential") mints++;
+            return Reflect.get(target, key);
+          },
+        }) as IndexBackend,
+    };
+    const old = await index.mintAdapterCredential("example");
+    await index.commitAdapterCredential("example", old.pendingHash);
+
+    let refusedAll = true;
+    for (const state of ["enabling", "active", "paused", "removing"] as const) {
+      await index.setAdapterState("example", { state, synced_fields: [] });
+      seen.length = 0;
+      mints = 0;
+      const res = await call("/adapters/example/actions/enable", { method: "POST" }, counting);
+      refusedAll &&= res.status === 409 && (await errorOf(res)) === "invalid_state" && seen.length === 0 && mints === 0;
+    }
+    out["enable outside off/error is invalid_state and mints nothing"] =
+      refusedAll && (await index.adapterForCredential(old.token)) === "example";
+
+    await index.setAdapterState("example", { state: "error", synced_fields: ["title"] });
+    let failedAll = true;
+    for (const fail of [
+      () => new Response(JSON.stringify({ error: "token_refused" }), { status: 422 }),
+      () => new Response("nope", { status: 500 }),
+      () => {
+        throw new Error("down");
+      },
+    ]) {
+      answer = fail;
+      seen.length = 0;
+      const res = await call("/adapters/example/actions/enable", { method: "POST" });
+      const sent = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+      failedAll &&=
+        res.status !== 200 &&
+        /^pad_/.test(sent) &&
+        (await index.adapterForCredential(sent)) === null &&
+        (await index.adapterForCredential(old.token)) === "example";
+    }
+    out["enable keeps the old credential when the adapter fails"] =
+      failedAll && (await index.adapterStates()).find((s) => s.id === "example")?.state === "error";
+
+    answer = () => new Response(null, { status: 204 });
+    seen.length = 0;
+    const ok = await call("/adapters/example/actions/enable", { method: "POST" });
+    const sent = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+    const st = (await index.adapterStates()).find((s) => s.id === "example");
+    out["enable commits the new credential on the adapter's 2xx and sets enabling"] =
+      ok.status === 204 &&
+      (await index.adapterForCredential(sent)) === "example" &&
+      (await index.adapterForCredential(old.token)) === null &&
+      st?.state === "enabling" &&
+      st.synced_fields.join() === "title";
+    out["enable's credential is not in the answer"] = (await ok.text()) === "" && !JSON.stringify([...ok.headers]).includes(sent);
+
+    seen.length = 0;
+    answer = () => Response.json({});
+    await index.setAdapterState("example", { state: "paused", synced_fields: [] });
+    await call("/adapters/example/actions/resume", { method: "POST" });
+    out["only enable carries a credential"] = seen.length === 1 && !("x-potem-adapter-credential" in seen[0].headers);
+  }
+
+  // -- Transport failures and answers that aren't allowed -------------------------------------
+  {
+    answer = () => {
+      throw new Error("down");
+    };
+    const failed = await call("/adapters/example/actions/test_token", { method: "POST" });
+    const none = await call("/adapters/example/actions/test_token", { method: "POST" }, { ...on, adapterTransport: undefined });
+    out["transport failure is 503 adapter_unavailable with Retry-After"] = [failed, none].every(
+      (r) => r.status === 503 && r.headers.get("retry-after") === "30",
+    ) && (await errorOf(failed)) === "adapter_unavailable" && (await errorOf(none)) === "adapter_unavailable";
+
+    const bad: Array<[string, () => Response]> = [
+      ["401", () => new Response(JSON.stringify({ error: "x" }), { status: 401, headers: { "www-authenticate": "Bearer" } })],
+      ["302", () => new Response(null, { status: 302, headers: { location: "https://evil.example.com/" } })],
+      ["Set-Cookie", () => new Response("{}", { status: 200, headers: { "set-cookie": "s=1", "content-type": "application/json" } })],
+      ["1 MiB", () => new Response(JSON.stringify({ pad: "x".repeat(1024 * 1024) }), { status: 200 })],
+      ["non-JSON", () => new Response("<html>", { status: 200, headers: { "x-upstream": "1" } })],
+      ["500", () => new Response("{}", { status: 500 })],
+    ];
+    let all502 = true;
+    for (const [label, make] of bad) {
+      answer = make;
+      const res = await call("/adapters/example/actions/test_token", { method: "POST" });
+      const ok = res.status === 502 && (await errorOf(res)) === "adapter_bad_response" && ownHeadersOnly(res);
+      if (!ok) out[`502 for an adapter ${label}`] = false;
+      all502 &&= ok;
+    }
+    out["an adapter 401, 3xx, Set-Cookie or 1 MiB body becomes 502 with no upstream headers"] = all502;
+
+    answer = () => new Response(JSON.stringify({ rev: 9 }), { status: 200, headers: { "x-upstream": "1", "content-type": "text/plain" } });
+    const rebuilt = await call("/adapters/example/actions/test_token", { method: "POST" });
+    out["an allowed answer is rebuilt with only the server's own headers"] =
+      rebuilt.status === 200 && ownHeadersOnly(rebuilt) && rebuilt.headers.get("content-type") === "application/json" &&
+      (await body(rebuilt))?.rev === 9;
+
+    answer = () => new Response(JSON.stringify({ error: "invalid_state" }), { status: 409 });
+    const conflict = await call("/adapters/example/actions/resume", { method: "POST" });
+    out["an adapter's 409 is relayed"] = conflict.status === 409 && (await errorOf(conflict)) === "invalid_state";
+
+    answer = () => new Response(JSON.stringify({ no: "schema" }), { status: 200 });
+    const noSchema = await call("/adapters/example/settings");
+    out["a GET settings answer without a readable schema is 502"] = noSchema.status === 502;
+
+    // The 10 s timeout, shortened.
+    const never: AdapterTransport = () => new Promise(() => undefined);
+    const timedOut = await callAdapter(never, "example", new Request("https://adapter.internal/settings"), 20);
+    out["a transport that doesn't answer in time is 503 adapter_unavailable"] =
+      timedOut.kind === "failed" && timedOut.response.status === 503 && timedOut.response.headers.get("retry-after") === "30";
+  }
+
+  // -- Adapter credentials ------------------------------------------------------------------
+  {
+    const minted = await index.mintAdapterCredential("example");
+    await index.commitAdapterCredential("example", minted.pendingHash);
+    seen.length = 0;
+    const routes: Array<[string, string]> = [
+      ["GET", "/adapters"],
+      ["GET", "/adapters/example/settings"],
+      ["PUT", "/adapters/example/settings"],
+      ["POST", "/adapters/example/actions/enable"],
+      ["POST", "/adapters/example/actions/remove"],
+    ];
+    let forbidden = true;
+    let publicRefused = true;
+    for (const [method, path] of routes) {
+      const req = () =>
+        new Request(`${API_ORIGIN}/api/v1${path}`, { method, headers: { authorization: `Bearer ${minted.token}` } });
+      const viaEntry = await h.adapterFetch(on, req());
+      forbidden &&= viaEntry.status === 403 && (await errorOf(viaEntry)) === "adapter_forbidden";
+      publicRefused &&= (await h.publicFetch(on, req())).status === 401;
+    }
+    out["adapter credential on these routes is 403 adapter_forbidden"] = forbidden && seen.length === 0;
+    out["adapter credential on these routes through the public door is 401"] = publicRefused && seen.length === 0;
+  }
+
+  await index.deleteAdapter("example");
+  return out;
+}

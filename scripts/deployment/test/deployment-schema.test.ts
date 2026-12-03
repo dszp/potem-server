@@ -116,6 +116,46 @@ describe("parseDeploymentFile", () => {
     });
   }
 
+  describe("adapters", () => {
+    const adapters = [{ id: "ninety", service: "example-adapter-ninety" }];
+
+    it("keeps a server's adapters, and leaves the key out when absent", () => {
+      expect(parse({ ...valid, adapters }).adapters).toEqual(adapters);
+      expect(parse(valid).adapters).toBeUndefined();
+    });
+
+    const refusals: [string, object, string][] = [
+      ["adapters that is not an array", { ...valid, adapters: {} }, "adapters"],
+      ["an adapter entry that is not an object", { ...valid, adapters: ["ninety"] }, "adapters[0]"],
+      ["an adapter id that is not an adapter id", { ...valid, adapters: [{ id: "Ninety", service: "example-a" }] }, "adapters[0].id"],
+      ["an adapter service that is not a Worker name", { ...valid, adapters: [{ id: "ninety", service: "Not A Name" }] }, "adapters[0].service"],
+      ["an adapter service equal to worker_name", { ...valid, adapters: [{ id: "ninety", service: "potem-test" }] }, "adapters[0].service"],
+      ["an adapter entry with an unknown key", { ...valid, adapters: [{ ...adapters[0], entrypoint: "X" }] }, "adapters[0].entrypoint"],
+      ["a repeated adapter id", { ...valid, adapters: [adapters[0], { id: "ninety", service: "example-b" }] }, "adapters[1].id"],
+      [
+        "adapters on a web file",
+        {
+          account_id: ACCOUNT,
+          worker_name: "potem-web-test",
+          base_url: "https://web.example.test",
+          workers_dev: false,
+          preview_urls: false,
+          kind: "web",
+          vars: { SERVER_ORIGIN: "https://todo.example.test" },
+          adapters,
+        },
+        "adapters",
+      ],
+    ];
+    for (const [label, input, field] of refusals) {
+      it(`refuses ${label}`, () => {
+        const r = refusal(() => parse(input));
+        expect(r.field).toBe(field);
+        expect(r.message).toContain(field);
+      });
+    }
+  });
+
   describe("kind", () => {
     const web = {
       account_id: ACCOUNT,

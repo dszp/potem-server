@@ -11,6 +11,7 @@ import type { Caller } from "../adapters/auth";
 import { adapterNames } from "../adapters/registry";
 import type { Props } from "../types";
 import { VERSION } from "../version";
+import { adapterAction, adapterSettings, listAdapters } from "./adapters";
 import { attachmentBySid } from "./attachments";
 import { currentLinkRules, linkRulesRoute } from "./link-rules";
 import { syncMutations, type BackgroundWork } from "./mutations";
@@ -64,12 +65,14 @@ interface RouteArgs {
   env: AppEnv;
   caller: Caller;
   bg: BackgroundWork;
-  // The path's one {placeholder}, as sent (still percent-encoded).
+  // The path's first {placeholder}, as sent (still percent-encoded).
   param: string;
+  // Every {placeholder}, in order.
+  params: string[];
 }
 
 export interface ApiRoute {
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "PUT";
   // Under /api/v1; a {name} segment matches one path segment.
   path: string;
   re: RegExp;
@@ -101,16 +104,27 @@ export const API_ROUTES: readonly ApiRoute[] = [
   ),
   route("POST", "/theme-images", ({ req, env }) => uploadThemeImage(req, env)),
   route("GET", "/theme-images/{id}", ({ req, env, param }) => themeImageBytes(param, req, env)),
+  // The owner's adapter settings, relayed to the adapter (./adapters.ts).
+  route("GET", "/adapters", ({ env, caller }) => listAdapters(env, caller)),
+  route("GET", "/adapters/{id}/settings", ({ req, env, caller, param }) => adapterSettings(req, env, caller, param)),
+  route("PUT", "/adapters/{id}/settings", ({ req, env, caller, param }) => adapterSettings(req, env, caller, param)),
+  route("POST", "/adapters/{id}/actions/{action}", ({ req, env, caller, params }) =>
+    adapterAction(req, env, caller, params[0], params[1]),
+  ),
 ];
 
 // The route for a method and a path under /api/v1. `allow` when the path is a
 // route's but the method isn't; null when no route has the path.
-export function matchApiRoute(method: string, path: string): { route: ApiRoute; param: string } | { allow: string } | null {
+export function matchApiRoute(
+  method: string,
+  path: string,
+): { route: ApiRoute; param: string; params: string[] } | { allow: string } | null {
   const hits = API_ROUTES.map((r) => ({ r, m: r.re.exec(path) })).filter((x) => x.m);
   if (hits.length === 0) return null;
   const hit = hits.find((x) => x.r.method === method);
   if (!hit) return { allow: hits.map((x) => x.r.method).join(", ") };
-  return { route: hit.r, param: hit.m![1] ?? "" };
+  const params = hit.m!.slice(1);
+  return { route: hit.r, param: params[0] ?? "", params };
 }
 
 // Routes an /api/v1 request whose caller is already authenticated: the owner
@@ -121,7 +135,7 @@ export async function dispatchApi(req: Request, env: AppEnv, caller: Caller, bg:
   const match = matchApiRoute(req.method, url.pathname.slice(API_PATH.length));
   if (!match) return error("not_found", 404);
   if ("allow" in match) return json({ error: "method_not_allowed" }, 405, { allow: match.allow });
-  return match.route.handler({ req, url, env, caller, bg, param: match.param });
+  return match.route.handler({ req, url, env, caller, bg, param: match.param, params: match.params });
 }
 
 // GET /api/v1/sync/changes?cursor=&limit=&scope= — one page of the change feed.
