@@ -1,0 +1,205 @@
+import { NinetyError, errorForStatus } from "./errors";
+import type {
+  GetTodosQuery,
+  NinetyMilestone,
+  NinetyRock,
+  NinetyTeam,
+  NinetyTodo,
+  NinetyTodoSummary,
+  NinetyUser,
+  UpdateTodo,
+} from "./types";
+
+export { NinetyError } from "./errors";
+export type { NinetyErrorCode } from "./errors";
+
+export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface NinetyClientOptions {
+  token: string;
+  fetch: Fetch;
+  baseUrl?: string;
+  sleep?: (ms: number) => Promise<void>;
+  allowWrites?: boolean;
+}
+
+export interface NinetyClient {
+  teams(): Promise<NinetyTeam[]>;
+  usersByEmail(email: string): Promise<NinetyUser[]>;
+  users(): Promise<NinetyUser[]>;
+  queryTodos(q: Omit<GetTodosQuery, "page" | "pageSize" | "sort">): Promise<NinetyTodo[]>;
+  getTodo(id: string): Promise<NinetyTodo | null>;
+  companyTodos(o: { deleted: boolean }): Promise<NinetyTodoSummary[]>;
+  queryRocks(q: { userIds?: string[] }): Promise<NinetyRock[]>;
+  rockMilestones(rockId: string): Promise<NinetyMilestone[]>;
+  updateTodo(id: string, patch: UpdateTodo): Promise<NinetyTodo>;
+}
+
+const DEFAULT_BASE_URL = "https://api.public.ninety.io/v1";
+const TODO_PAGE_SIZE = 100; // the API maximum
+const ROCK_PAGE_SIZE = 100; // the API allows 200
+const COMPANY_PAGE_LIMIT = 100;
+const MAX_PAGES = 1000; // stops a server that never reaches totalCount
+const RETRY_429_MS = 1000;
+
+// The only POSTs that read. Everything else that is not a GET is a write.
+const READ_POSTS = new Set(["/todos/query/paged", "/rocks/query/paged"]);
+
+type Json = Record<string, unknown>;
+
+const badResponse = (path: string, why: string) =>
+  new NinetyError("bad_response", `Ninety ${path} returned an unexpected shape: ${why}`, 200);
+
+function isObject(v: unknown): v is Json {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === "string" && v !== "" ? v : undefined;
+}
+
+// Every entity is normalized in one place below: `_id` or `id` becomes `id`.
+function withId(o: unknown, path: string, kind: string): Json & { id: string } {
+  if (!isObject(o)) throw badResponse(path, `${kind} is not an object`);
+  const id = str(o._id) ?? str(o.id);
+  if (!id) throw badResponse(path, `${kind} has no id`);
+  const { _id: _drop, ...rest } = o;
+  return { ...rest, id };
+}
+
+const toTeam = (o: unknown, p: string) => withId(o, p, "team") as unknown as NinetyTeam;
+const toUser = (o: unknown, p: string): NinetyUser => {
+  const u = withId(o, p, "user");
+  return { ...u, teamIds: Array.isArray(u.teamIds) ? (u.teamIds as string[]) : [] } as unknown as NinetyUser;
+};
+const toTodo = (o: unknown, p: string) => withId(o, p, "to-do") as unknown as NinetyTodo;
+const toSummary = (o: unknown, p: string) => withId(o, p, "to-do summary") as unknown as NinetyTodoSummary;
+const toRock = (o: unknown, p: string): NinetyRock => {
+  const r = withId(o, p, "rock");
+  const milestones = Array.isArray(r.milestones) ? r.milestones.map((m) => toMilestone(m, p)) : undefined;
+  return (milestones ? { ...r, milestones } : r) as unknown as NinetyRock;
+};
+// The API names the owner `ownedByUserId`; the adapter's type calls it `userId`.
+const toMilestone = (o: unknown, p: string): NinetyMilestone => {
+  const m = withId(o, p, "milestone");
+  const { ownedByUserId, ...rest } = m;
+  return { ...rest, userId: str(ownedByUserId) ?? str(m.userId) } as unknown as NinetyMilestone;
+};
+
+function list<T>(body: unknown, path: string, map: (o: unknown, p: string) => T): T[] {
+  if (!Array.isArray(body)) throw badResponse(path, "expected an array");
+  return body.map((o) => map(o, path));
+}
+
+export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
+  const base = (o.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const allowWrites = o.allowWrites === true;
+
+  async function send(method: string, path: string, query?: Record<string, string>, body?: unknown, retried = false): Promise<Response> {
+    const bare = path;
+    const isWrite = method !== "GET" && !(method === "POST" && READ_POSTS.has(path));
+    // Refused before fetch is ever called.
+    if (isWrite && !allowWrites) throw new NinetyError("write_refused", `Ninety ${method} ${bare} refused: writes are off`);
+    const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query).toString()}` : "";
+    const headers: Record<string, string> = { Authorization: `Bearer ${o.token}`, Accept: "application/json" };
+    const init: RequestInit = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    let res: Response;
+    try {
+      res = await o.fetch(`${base}${path}${qs}`, init);
+    } catch {
+      // The underlying message is dropped: it could echo the request.
+      throw new NinetyError("network", `Ninety ${method} ${bare} could not be reached`);
+    }
+    if (res.status === 429 && !retried) {
+      await sleep(RETRY_429_MS);
+      return send(method, path, query, body, true);
+    }
+    return res;
+  }
+
+  async function call(method: string, path: string, opts: { query?: Record<string, string>; body?: unknown; notFoundNull?: boolean } = {}): Promise<unknown> {
+    const res = await send(method, path, opts.query, opts.body);
+    if (res.status === 404 && opts.notFoundNull) return null;
+    if (!res.ok) throw errorForStatus(res.status, `Ninety ${method} ${path}`);
+    try {
+      return await res.json();
+    } catch {
+      throw badResponse(path, "body is not JSON");
+    }
+  }
+
+  // POST …/query/paged readers share this shape: { items, totalCount }.
+  async function walkPaged<T>(path: string, pageSize: number, firstPage: number, request: (page: number) => Json, map: (o: unknown, p: string) => T): Promise<T[]> {
+    const out: T[] = [];
+    for (let n = 0; n < MAX_PAGES; n++) {
+      const body = await call("POST", path, { body: request(firstPage + n) });
+      if (!isObject(body) || !Array.isArray(body.items)) throw badResponse(path, "items is not an array");
+      if (typeof body.totalCount !== "number" || !Number.isFinite(body.totalCount)) throw badResponse(path, "totalCount is not a number");
+      const items = body.items.map((i) => map(i, path));
+      out.push(...items);
+      if (out.length >= body.totalCount) return out;
+      if (items.length < pageSize) throw badResponse(path, "short page before totalCount");
+    }
+    throw badResponse(path, "too many pages");
+  }
+
+  return {
+    async teams() {
+      return list(await call("GET", "/teams"), "/teams", toTeam);
+    },
+    async usersByEmail(email) {
+      return list(await call("GET", "/users", { query: { email } }), "/users", toUser);
+    },
+    async users() {
+      return list(await call("GET", "/users"), "/users", toUser);
+    },
+    queryTodos(q) {
+      return walkPaged("/todos/query/paged", TODO_PAGE_SIZE, 1, (page) => ({ ...q, sort: "dueDate", order: "asc", page, pageSize: TODO_PAGE_SIZE }), toTodo);
+    },
+    async getTodo(id) {
+      const path = `/todos/${encodeURIComponent(id)}`;
+      const body = await call("GET", path, { notFoundNull: true });
+      return body === null ? null : toTodo(body, "/todos/{id}");
+    },
+    async companyTodos({ deleted }) {
+      const out: NinetyTodoSummary[] = [];
+      let token: string | undefined;
+      for (let n = 0; n < MAX_PAGES; n++) {
+        const query: Record<string, string> = { limit: String(COMPANY_PAGE_LIMIT), deleted: String(deleted) };
+        if (token !== undefined) query.nextToken = token;
+        const body = await call("GET", "/todos/company", { query });
+        if (!isObject(body) || !Array.isArray(body.data)) throw badResponse("/todos/company", "data is not an array");
+        if (!isObject(body.pagination) || !("nextToken" in body.pagination)) throw badResponse("/todos/company", "pagination.nextToken is missing");
+        out.push(...body.data.map((i) => toSummary(i, "/todos/company")));
+        const next = body.pagination.nextToken;
+        if (next === null || next === undefined) return out;
+        // The spec types the cursor as an opaque object; send a string as is, anything else as JSON.
+        token = typeof next === "string" ? next : JSON.stringify(next);
+      }
+      throw badResponse("/todos/company", "too many pages");
+    },
+    queryRocks(q) {
+      const filter: Json = q.userIds && q.userIds.length ? { userIds: q.userIds.join(",") } : {};
+      return walkPaged(
+        "/rocks/query/paged",
+        ROCK_PAGE_SIZE,
+        0, // pageIndex is 0-based
+        (pageIndex) => ({ ...filter, sortField: "dueDate", sortDirection: "ASC", pageSize: ROCK_PAGE_SIZE, pageIndex }),
+        toRock,
+      );
+    },
+    async rockMilestones(rockId) {
+      const path = `/rocks/${encodeURIComponent(rockId)}/milestones`;
+      return list(await call("GET", path), "/rocks/{id}/milestones", toMilestone);
+    },
+    async updateTodo(id, patch) {
+      const body = await call("PATCH", `/todos/${encodeURIComponent(id)}`, { body: patch });
+      return toTodo(body, "/todos/{id}");
+    },
+  };
+}

@@ -1,0 +1,251 @@
+import { describe, expect, it } from "vitest";
+import { createNinetyClient, NinetyError, type Fetch } from "./client";
+
+const TOKEN = "tok-SECRET-123";
+const ID = (n: number) => `aaaaaaaaaaaaaaaaaaaaaaa${n}`;
+
+interface Call { method: string; url: string; path: string; headers: Record<string, string>; body: any }
+type Reply = Response | ((c: Call) => Response | Promise<Response>);
+
+const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+
+function stub(replies: Reply[] | ((c: Call) => Reply)) {
+  const calls: Call[] = [];
+  let i = 0;
+  const f: Fetch = async (url, init) => {
+    const u = new URL(url);
+    const c: Call = {
+      method: init?.method ?? "GET",
+      url,
+      path: u.pathname.replace(/^\/v1/, ""),
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    };
+    calls.push(c);
+    const r = typeof replies === "function" ? replies(c) : replies[Math.min(i++, replies.length - 1)];
+    return typeof r === "function" ? r(c) : r.clone();
+  };
+  return { f, calls };
+}
+
+const todo = (n: number, extra: object = {}) => ({
+  id: ID(n), title: `Task ${n}`, isPersonal: true, completed: false, archived: false,
+  userId: ID(90), companyId: ID(91), createdDate: "2026-01-01T00:00:00.000Z", updatedDate: "2026-01-02T00:00:00.000Z", ...extra,
+});
+
+const mk = (replies: Reply[] | ((c: Call) => Reply), extra: object = {}) => {
+  const s = stub(replies);
+  const sleeps: number[] = [];
+  const client = createNinetyClient({ token: TOKEN, fetch: s.f, sleep: async (ms) => { sleeps.push(ms); }, ...extra });
+  return { ...s, sleeps, client };
+};
+
+async function caught(p: Promise<unknown>): Promise<NinetyError> {
+  try { await p; } catch (e) { return e as NinetyError; }
+  throw new Error("expected a rejection");
+}
+
+describe("NinetyClient", () => {
+  it("sends the bearer token", async () => {
+    const { client, calls } = mk([json([{ _id: ID(1), name: "Example Team" }])]);
+    await client.teams();
+    expect(calls[0].headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(calls[0].url).toBe("https://api.public.ninety.io/v1/teams");
+  });
+
+  it("queryTodos walks pages from 1 with pageSize 100 and a stable sort until totalCount", async () => {
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, k) => todo(from + k));
+    const { client, calls } = mk([
+      json({ items: page(1, 100), totalCount: 150 }),
+      json({ items: page(101, 50), totalCount: 150 }),
+    ]);
+    const out = await client.queryTodos({ teamId: ID(5) });
+    expect(out).toHaveLength(150);
+    expect(calls.map((c) => c.body.page)).toEqual([1, 2]);
+    for (const c of calls) {
+      expect(c.path, "path").toBe("/todos/query/paged");
+      expect(c.body, "body").toMatchObject({ pageSize: 100, sort: "dueDate", order: "asc", teamId: ID(5) });
+    }
+  });
+
+  it("queryTodos passes the due-date window through", async () => {
+    const { client, calls } = mk([json({ items: [], totalCount: 0 })]);
+    expect(await client.queryTodos({ dueDateFrom: "2026-01-01", dueDateTo: "2026-02-01" })).toEqual([]);
+    expect(calls[0].body).toMatchObject({ dueDateFrom: "2026-01-01", dueDateTo: "2026-02-01" });
+  });
+
+  it("a short page before totalCount is bad_response", async () => {
+    const { client } = mk([json({ items: [todo(1)], totalCount: 150 })]);
+    expect((await caught(client.queryTodos({}))).code).toBe("bad_response");
+  });
+
+  it("a non-array items is bad_response, not empty", async () => {
+    const { client } = mk([json({ items: "nope", totalCount: 0 })]);
+    expect((await caught(client.queryTodos({}))).code).toBe("bad_response");
+  });
+
+  it("a non-numeric totalCount is bad_response", async () => {
+    const { client } = mk([json({ items: [], totalCount: "0" })]);
+    expect((await caught(client.queryTodos({}))).code).toBe("bad_response");
+  });
+
+  it("queryTodos sends isPersonal true as its own query", async () => {
+    const { client, calls } = mk([json({ items: [todo(1)], totalCount: 1 })]);
+    await client.queryTodos({ isPersonal: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.isPersonal).toBe(true);
+  });
+
+  it("retries a 429 once after 1000 ms", async () => {
+    const { client, sleeps, calls } = mk([json({}, 429), json([{ _id: ID(1), name: "Example Team" }])]);
+    expect(await client.teams()).toHaveLength(1);
+    expect(sleeps).toEqual([1000]);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("a second 429 is rate_limited", async () => {
+    const { client, calls } = mk([json({}, 429)]);
+    const e = await caught(client.teams());
+    expect(e.code).toBe("rate_limited");
+    expect(calls).toHaveLength(2);
+  });
+
+  it("getTodo returns null on 404", async () => {
+    const { client } = mk([json({}, 404)]);
+    expect(await client.getTodo(ID(1))).toBeNull();
+  });
+
+  it("companyTodos maps 403 to forbidden", async () => {
+    const { client } = mk([json({}, 403)]);
+    const e = await caught(client.companyTodos({ deleted: true }));
+    expect(e.code).toBe("forbidden");
+    expect(e.status).toBe(403);
+  });
+
+  it("companyTodos follows nextToken until none", async () => {
+    const row = (n: number) => ({ id: ID(n), companyId: ID(91), userId: ID(90), title: `T${n}` });
+    const { client, calls } = mk([
+      json({ data: [row(1)], pagination: { nextToken: "cursor-2" } }),
+      json({ data: [row(2)], pagination: { nextToken: null } }),
+    ]);
+    const out = await client.companyTodos({ deleted: true });
+    expect(out.map((t) => t.id)).toEqual([ID(1), ID(2)]);
+    expect(new URL(calls[0].url).searchParams.get("nextToken")).toBeNull();
+    expect(new URL(calls[0].url).searchParams.get("deleted")).toBe("true");
+    expect(new URL(calls[1].url).searchParams.get("nextToken")).toBe("cursor-2");
+  });
+
+  it("companyTodos with a missing pagination is bad_response", async () => {
+    const { client } = mk([json({ data: [] })]);
+    expect((await caught(client.companyTodos({ deleted: false }))).code).toBe("bad_response");
+  });
+
+  it("queryRocks pages from index 0 and joins userIds", async () => {
+    const rock = (n: number) => ({ _id: ID(n), userId: ID(90), teamId: ID(5), companyId: ID(91), title: `R${n}`, archived: false, deleted: false, completed: false, dueDate: "2026-03-31T00:00:00.000Z", statusCode: "ON_TRACK" });
+    const { client, calls } = mk([json({ items: Array.from({ length: 100 }, (_, k) => rock(k + 1)), totalCount: 101 }), json({ items: [rock(101)], totalCount: 101 })]);
+    const out = await client.queryRocks({ userIds: [ID(90), ID(92)] });
+    expect(out).toHaveLength(101);
+    expect(calls.map((c) => c.body.pageIndex)).toEqual([0, 1]);
+    expect(calls[0].body.userIds).toBe(`${ID(90)},${ID(92)}`);
+  });
+
+  it("rockMilestones maps ownedByUserId to userId and _id to id", async () => {
+    const { client, calls } = mk([json([{ _id: ID(7), rockId: ID(3), companyId: ID(91), teamId: ID(5), ownedByUserId: ID(90), title: "M", dueDate: "2026-02-01T00:00:00.000Z", isDone: false, isDeleted: false }])]);
+    const [m] = await client.rockMilestones(ID(3));
+    expect(calls[0].path).toBe(`/rocks/${ID(3)}/milestones`);
+    expect(m).toMatchObject({ id: ID(7), userId: ID(90) });
+    expect(m).not.toHaveProperty("_id");
+    expect(m).not.toHaveProperty("ownedByUserId");
+  });
+
+  it("maps 401 to unauthorized and never retries it", async () => {
+    const { client, calls, sleeps } = mk([json({}, 401)]);
+    expect((await caught(client.teams())).code).toBe("unauthorized");
+    expect(calls).toHaveLength(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  it("never puts the token in an error message", async () => {
+    const leaky: Fetch = async () => { throw new Error(`connect failed with Authorization: Bearer ${TOKEN}`); };
+    const cases: Array<[string, () => Promise<unknown>]> = [
+      ["401", () => mk([json({ echo: TOKEN }, 401)]).client.teams()],
+      ["403", () => mk([json({ echo: TOKEN }, 403)]).client.companyTodos({ deleted: false })],
+      ["404", () => mk([json({ echo: TOKEN }, 404)]).client.teams()],
+      ["429", () => mk([json({ echo: TOKEN }, 429)]).client.teams()],
+      ["500", () => mk([json({ echo: TOKEN }, 500)]).client.teams()],
+      ["bad_response", () => mk([json({ echo: TOKEN })]).client.teams()],
+      ["network", () => createNinetyClient({ token: TOKEN, fetch: leaky, sleep: async () => {} }).teams()],
+      ["write_refused", () => mk([json({})]).client.updateTodo(ID(1), { completed: true })],
+    ];
+    for (const [label, run] of cases) {
+      const e = await caught(run());
+      expect(e, label).toBeInstanceOf(NinetyError);
+      expect(e.message, `${label} message`).not.toContain(TOKEN);
+      expect(String(e.stack), `${label} stack`).not.toContain(TOKEN);
+    }
+  });
+
+  it("maps 500 to server and a thrown fetch to network", async () => {
+    expect((await caught(mk([json({}, 500)]).client.teams())).code).toBe("server");
+    const client = createNinetyClient({ token: TOKEN, fetch: async () => { throw new TypeError("x"); } });
+    expect((await caught(client.teams())).code).toBe("network");
+  });
+
+  it("accepts _id or id and exposes id", async () => {
+    const { client } = mk([json({ items: [{ ...todo(1), id: undefined, _id: ID(1) }, todo(2)], totalCount: 2 })]);
+    const out = await client.queryTodos({});
+    expect(out.map((t) => t.id)).toEqual([ID(1), ID(2)]);
+    expect(out[0]).not.toHaveProperty("_id");
+  });
+
+  it("an entity with no id is bad_response", async () => {
+    const { client } = mk([json([{ name: "Example Team" }])]);
+    expect((await caught(client.teams())).code).toBe("bad_response");
+  });
+
+  it("updateTodo without allowWrites throws write_refused and fetch is never called", async () => {
+    const { client, calls } = mk([json(todo(1))]);
+    expect((await caught(client.updateTodo(ID(1), { completed: true }))).code).toBe("write_refused");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("updateTodo with allowWrites sends PATCH /todos/{id}", async () => {
+    const { client, calls } = mk([json(todo(1, { completed: true }))], { allowWrites: true });
+    const t = await client.updateTodo(ID(1), { completed: true });
+    expect(t.completed).toBe(true);
+    expect(calls[0]).toMatchObject({ method: "PATCH", path: `/todos/${ID(1)}`, body: { completed: true } });
+  });
+
+  it("a client without allowWrites sends only GET and the two query POSTs", async () => {
+    const { client, calls } = mk((c) => {
+      if (c.path === "/todos/query/paged" || c.path === "/rocks/query/paged") return json({ items: [], totalCount: 0 });
+      if (c.path === "/todos/company") return json({ data: [], pagination: { nextToken: null } });
+      if (c.path === `/todos/${ID(1)}`) return json(todo(1));
+      return json([]);
+    });
+    const methods: Array<[string, () => Promise<unknown>]> = [
+      ["teams", () => client.teams()],
+      ["usersByEmail", () => client.usersByEmail("pat@example.com")],
+      ["users", () => client.users()],
+      ["queryTodos", () => client.queryTodos({})],
+      ["getTodo", () => client.getTodo(ID(1))],
+      ["companyTodos", () => client.companyTodos({ deleted: false })],
+      ["queryRocks", () => client.queryRocks({})],
+      ["rockMilestones", () => client.rockMilestones(ID(3))],
+      ["updateTodo", () => client.updateTodo(ID(1), { title: "x" }).catch(() => undefined)],
+    ];
+    for (const [name, run] of methods) await run().catch((e) => { if (name !== "updateTodo") throw e; });
+    // Every method on the interface is in the walk.
+    expect(methods.map(([n]) => n).sort()).toEqual(Object.keys(client).sort());
+    const seen = new Set(calls.map((c) => `${c.method} ${c.path.replace(ID(1), "{id}").replace(ID(3), "{id}")}`));
+    expect([...seen].sort()).toEqual([
+      "GET /rocks/{id}/milestones",
+      "GET /teams",
+      "GET /todos/company",
+      "GET /todos/{id}",
+      "GET /users",
+      "POST /rocks/query/paged",
+      "POST /todos/query/paged",
+    ]);
+  });
+});

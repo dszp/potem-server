@@ -27,6 +27,7 @@ export interface NinetyTodo {
   createdDate: string;
   updatedDate: string;
   comments?: NinetyComment[];
+  // Not in the spec's TodoResponseDTO; tolerated if a response carries them.
   completedDate?: string | null;
   milestoneId?: string | null;
   repeat?: NinetyRepeat | null;
