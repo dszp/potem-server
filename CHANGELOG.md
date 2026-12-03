@@ -47,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comments; the owning adapter on each change-log row; the enable in progress.
 
 ### Fixed
+- Server: a task whose steps, links and attachments Graph keeps refusing no longer holds the
+  sub-resource backfill open for good. After 3 failed fetches in a row the scan stops retrying it
+  until the task changes, and the feed counts it in the new `backfill.failing` (and
+  `backfill_failing` on `GET /adapter/self`) instead of `remaining`. A 404 is handled as before.
+  Index migration v19 adds the per-task failure count.
 - Web: a long note no longer runs past the bottom of its card in the task pane.
 - Web: an install from a development deployment (teal icons) now uses its own manifest, so its window
   colour is teal rather than production's blue. Both manifests list a maskable icon, so Android and

@@ -391,21 +391,32 @@ export function appSettingsData(sql: SqlDb): FeedAppSettings {
   return { smart_lists };
 }
 
-// Tasks still waiting for the sub-resource scan, counted with the scan's own
-// filter (IndexCore #runChecklistScanBatch) so this can reach zero: flagged
-// email is never scanned, and a reference list's completed tasks aren't
-// either (section 1.2).
+// Consecutive failed sub-resource fetches after which the scan stops retrying
+// a task (IndexCore.recordChecklistScanFailure), until the task changes again
+// or a fetch succeeds. A task given up on counts as backfill.failing, not
+// remaining, so a fetch Graph keeps refusing can't hold the backfill open for
+// good; the switch to standalone still waits for both to be zero.
+export const CHECKLIST_SCAN_MAX_FAILURES = 3;
+
+// Tasks still waiting for the sub-resource scan (remaining), and those it gave
+// up on (failing), counted with the scan's own filter (IndexCore
+// #runChecklistScanBatch) so remaining can reach zero: flagged email is never
+// scanned, and a reference list's completed tasks aren't either (section 1.2).
 // For an adapter, only the tasks its feed carries are counted.
-export function backfillRemaining(sql: SqlDb, adapterId?: string): number {
+export function backfillCounts(sql: SqlDb, adapterId?: string): { remaining: number; failing: number } {
   const visible = adapterId === undefined ? "" : `AND (${ADAPTER_SEES_LIST("t.list_id")} OR ${ADAPTER_OWNS_TASK("t.task_id")})`;
-  return sql
-    .exec<{ n: number }>(
-      `SELECT count(*) n FROM tasks t JOIN lists l ON l.list_id = t.list_id
+  const r = sql
+    .exec<{ remaining: number | null; failing: number | null }>(
+      `SELECT sum(t.checklist_fail_count < ?) remaining, sum(t.checklist_fail_count >= ?) failing
+         FROM tasks t JOIN lists l ON l.list_id = t.list_id
        WHERE t.checklist_synced_at IS NULL AND (l.wellknown IS NULL OR l.wellknown <> 'flaggedEmails')
          AND NOT (l.sync IS 'reference' AND t.status = 'completed') ${visible}`,
+      CHECKLIST_SCAN_MAX_FAILURES,
+      CHECKLIST_SCAN_MAX_FAILURES,
       ...(adapterId === undefined ? [] : [adapterId, adapterId]),
     )
-    .one().n;
+    .one();
+  return { remaining: Number(r.remaining ?? 0), failing: Number(r.failing ?? 0) };
 }
 
 // SQL for "this list (Graph ID) is in the adapter's scope" and "the adapter
@@ -574,7 +585,7 @@ export function changesSince(
       cursor: `${epoch}.${cursorSeq}${walk && hasMore ? `.f${walkStart}` : ""}${adapter ? `.g${adapter.gen}` : ""}`,
       has_more: hasMore,
       changes,
-      backfill: { remaining: backfillRemaining(sql, adapter?.id) },
+      backfill: backfillCounts(sql, adapter?.id),
     },
   };
 }

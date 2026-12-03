@@ -4,7 +4,7 @@ import { openDatabase, sqlDb, transactor } from "../src/hosts/node/sqlite-db";
 import { stateStore } from "../src/hosts/node/state-store";
 import { IndexCore } from "@potem/core/index/index-core";
 import { bareDate } from "@potem/core/index/change-feed";
-import { runChangeFeedChecks } from "../test/_change-feed-checks";
+import { runBackfillFailureChecks, runChangeFeedChecks } from "../test/_change-feed-checks";
 
 describe("change feed (node)", async () => {
   const db = openDatabase(":memory:");
@@ -12,6 +12,15 @@ describe("change feed (node)", async () => {
   const c = new IndexCore({ sql: sqlDb(db), transact: transactor(db), state, alarms: state, env: { TIMEZONE: "UTC", OWNER_EMAIL: "o@example.com" } as never });
   c.bootstrap();
   const r = await runChangeFeedChecks(c);
+  for (const [name, ok] of Object.entries(r)) it(name, () => expect(ok).toBe(true));
+});
+
+describe("backfill failures (node)", () => {
+  const db = openDatabase(":memory:");
+  const state = stateStore(db);
+  const c = new IndexCore({ sql: sqlDb(db), transact: transactor(db), state, alarms: state, env: { TIMEZONE: "UTC", OWNER_EMAIL: "o@example.com" } as never });
+  c.bootstrap();
+  const r = runBackfillFailureChecks(c);
   for (const [name, ok] of Object.entries(r)) it(name, () => expect(ok).toBe(true));
 });
 

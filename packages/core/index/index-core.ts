@@ -53,7 +53,8 @@ import { capComments, type SourceComment } from "../adapters/comments";
 import { cutGraphBody } from "../adapters/comments-body";
 import { parseSyncSource, type SyncSource } from "./sync-source";
 import {
-  backfillRemaining,
+  backfillCounts,
+  CHECKLIST_SCAN_MAX_FAILURES,
   bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
   type AdapterNames, type FeedResult, type FeedThemeImage, type ImageStyle, type SmartList, type SmartListTheme,
@@ -715,7 +716,7 @@ export class IndexCore implements TokenProvider {
   // yet, and the look-alikes: tasks in its scope lists whose link carries its
   // mark (parseMark, the one grammar) but that no adapter owns. The SQL walks
   // from the scope and keeps only links with the adapter's prefix.
-  adapterSelfStatus(id: string): { backfill_remaining: number; look_alike: number } {
+  adapterSelfStatus(id: string): { backfill_remaining: number; backfill_failing: number; look_alike: number } {
     const rows = this.#sql
       .exec<{ task_id: string; external_id: string }>(
         `SELECT t.task_id, r.external_id
@@ -731,7 +732,8 @@ export class IndexCore implements TokenProvider {
       )
       .toArray();
     const lookAlike = new Set(rows.filter((r) => parseMark(r.external_id)?.adapter === id).map((r) => r.task_id)).size;
-    return { backfill_remaining: backfillRemaining(this.#sql, id), look_alike: lookAlike };
+    const backfill = backfillCounts(this.#sql, id);
+    return { backfill_remaining: backfill.remaining, backfill_failing: backfill.failing, look_alike: lookAlike };
   }
 
   // PUT /adapter/self: the adapter's own report, in one transaction. Refused
@@ -1511,7 +1513,7 @@ export class IndexCore implements TokenProvider {
       ));
     }
     this.#sql.exec(
-      "UPDATE tasks SET checklist_synced_at = ?, has_checklist = ? WHERE task_id = ?",
+      "UPDATE tasks SET checklist_synced_at = ?, has_checklist = ?, checklist_fail_count = 0 WHERE task_id = ?",
       Date.now(),
       items.length > 0 ? 1 : 0,
       taskId,
@@ -1595,18 +1597,37 @@ export class IndexCore implements TokenProvider {
   // logs the task itself (the step/link/attachment triggers), and the marker is
   // not a logged column, so a NULL here would leave clients holding
   // subresources_complete: false with no later row to correct it.
+  // The task changed, so a fetch the scan gave up on is tried again
+  // (checklist_fail_count, CHECKLIST_SCAN_MAX_FAILURES).
   markChecklistDirty(taskId: string): void {
     this.#sql.exec(
       "UPDATE tasks SET checklist_synced_at = -abs(checklist_synced_at) WHERE task_id = ? AND checklist_synced_at IS NOT NULL",
       taskId,
     );
+    this.#sql.exec("UPDATE tasks SET checklist_fail_count = 0 WHERE task_id = ? AND checklist_fail_count <> 0", taskId);
+  }
+
+  // One more failed sub-resource fetch for a task. The scan stops retrying it
+  // at CHECKLIST_SCAN_MAX_FAILURES (gave_up is true on exactly that failure),
+  // until markChecklistDirty, forgetSubresources or a successful fetch
+  // (replaceChecklistItems) resets the count. Not a logged column: a failure
+  // changes nothing a client sees but the backfill counts.
+  recordChecklistScanFailure(taskId: string): { failures: number; gave_up: boolean } {
+    const row = this.#sql
+      .exec<{ n: number }>(
+        "UPDATE tasks SET checklist_fail_count = checklist_fail_count + 1 WHERE task_id = ? RETURNING checklist_fail_count n",
+        taskId,
+      )
+      .toArray()[0];
+    const failures = Number(row?.n ?? 0);
+    return { failures, gave_up: failures === CHECKLIST_SCAN_MAX_FAILURES };
   }
 
   // The task's cached steps no longer match Graph's (a copy-move re-keyed the
   // source's rows onto the copy, whose step IDs differ): report it as not
   // fetched until the scan replaces them.
   forgetSubresources(taskId: string): void {
-    this.#sql.exec("UPDATE tasks SET checklist_synced_at = NULL WHERE task_id = ?", taskId);
+    this.#sql.exec("UPDATE tasks SET checklist_synced_at = NULL, checklist_fail_count = 0 WHERE task_id = ?", taskId);
   }
 
   // Drop a task's cached checklist rows (task deletion already cascades via
@@ -1720,10 +1741,12 @@ export class IndexCore implements TokenProvider {
       .exec(
         `SELECT task_id, list_id FROM tasks
           WHERE (checklist_synced_at IS NULL OR checklist_synced_at < 0)
+            AND checklist_fail_count < ?
             ${skipClause}
             ${openOnlyClause}
           ORDER BY (status = 'completed'), modified_at DESC
           LIMIT ?`,
+        CHECKLIST_SCAN_MAX_FAILURES,
         ...(skipListIds.length > 0 ? [JSON.stringify(skipListIds)] : []),
         ...(openOnlyListIds.length > 0 ? [JSON.stringify(openOnlyListIds)] : []),
         max,
@@ -4576,8 +4599,14 @@ export class IndexCore implements TokenProvider {
       } catch (e) {
         errored += 1;
         const msg = e instanceof Error ? e.message : String(e);
-        // Leave the marker NULL (retried next cycle); do NOT touch the task row.
+        // Leave the marker NULL (retried next cycle); do NOT touch the task's
+        // synced columns. A 404 isn't counted: the next delta removal resolves
+        // it. Any other failure counts toward giving up on the task.
         log.warn("checklist_scan_task_failed", { task_id, list_id, error: msg });
+        if (!(e instanceof GraphError && e.status === 404)) {
+          const r = this.recordChecklistScanFailure(task_id);
+          if (r.gave_up) log.warn("checklist_scan_task_given_up", { task_id, list_id, failures: r.failures });
+        }
       }
     }
     log.info("checklist_scan_batch", { scanned, errored, due: due.length });

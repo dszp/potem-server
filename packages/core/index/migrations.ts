@@ -847,6 +847,18 @@ const MIGRATIONS: Migration[] = [
       if (!cols.includes("enable_prior_state")) sql.exec("ALTER TABLE adapter_state ADD COLUMN enable_prior_state TEXT");
     },
   },
+  {
+    version: 19,
+    apply: (sql) => {
+      // Consecutive failed sub-resource fetches per task: at
+      // CHECKLIST_SCAN_MAX_FAILURES the scan stops retrying it and the
+      // backfill counts it as failing (change-feed.ts backfillCounts). Not in
+      // TASK_COLUMNS, so the delta UPSERT never writes it, and not in the
+      // tasks_sync_au trigger's columns, so a failure logs nothing.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(tasks)").toArray().map((c) => c.name);
+      if (!cols.includes("checklist_fail_count")) sql.exec("ALTER TABLE tasks ADD COLUMN checklist_fail_count INTEGER NOT NULL DEFAULT 0");
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in

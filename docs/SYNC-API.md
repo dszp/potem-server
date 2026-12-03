@@ -98,7 +98,11 @@ completed as of 2026-10), the backfill is roughly 2,500 task GETs plus the steps
 attachments calls. At today's default of 8 tasks per cycle that takes days. The
 build adds a one-time backfill mode that raises the per-cycle budget until the
 `NULL` set is empty, then drops back. The server reports backfill progress in
-`/sync/changes` (`backfill: {remaining}`) so the app can show it.
+`/sync/changes` (`backfill: {remaining, failing}`) so the app can show it. A task whose
+fetch fails 3 times in a row (any answer but 404, which the next delta removal resolves)
+is no longer retried and moves from `remaining` to `failing`. It is retried, and counts
+as `remaining` again, when it changes (it rides `$delta`) or its cached sub-resources are
+discarded.
 
 The MCP tools keep working the whole time; they read the same tables.
 
@@ -413,7 +417,7 @@ Authorization: Bearer <access token>
       "field_clock": { "title": 1795470000000, "status": 1795470100000 } },
     { "kind": "task", "id": "0190…", "seq": 18006, "deleted": true }
   ],
-  "backfill": { "remaining": 0 }
+  "backfill": { "remaining": 0, "failing": 0 }
 }
 ```
 
@@ -1230,8 +1234,8 @@ to its scope or removes one, its next pull with an earlier cursor answers
 `410 cursor_reset`, and it starts over with a full sync of what the new scope holds. A
 list the adapter makes itself (`list.create`) joins its scope without a 410. An owner's
 cursor sent by an adapter is `410 cursor_reset`; an adapter's cursor sent with the
-owner's token is `400 bad_cursor`. `backfill.remaining` counts only the tasks its feed
-carries. `GET /tasks/{sid}` answers an adapter by the same rule and is `404 not_found`
+owner's token is `400 bad_cursor`. `backfill.remaining` and `backfill.failing` count
+only the tasks its feed carries. `GET /tasks/{sid}` answers an adapter by the same rule and is `404 not_found`
 for any other task. A task that isn't the adapter's and leaves its scope gets no
 deletion record in its feed.
 
@@ -1353,6 +1357,7 @@ Answers the adapter's own state and what it needs to know before it writes:
   "synced_fields": ["title", "due"],
   "sub_resources": true,
   "backfill_remaining": 0,
+  "backfill_failing": 0,
   "look_alike": 2
 }
 ```
@@ -1360,7 +1365,8 @@ Answers the adapter's own state and what it needs to know before it writes:
 `sub_resources` is the server's `capabilities.sub_resources` (section 14.1).
 `backfill_remaining` counts the tasks in the adapter's feed whose steps, links and
 attachments the server hasn't read yet, the same count as `backfill.remaining` in its
-feed. `look_alike` counts the tasks in its scope lists whose link carries its mark but
+feed. `backfill_failing` counts those the server gave up on after repeated failures,
+the same count as `backfill.failing`. `look_alike` counts the tasks in its scope lists whose link carries its mark but
 that no adapter owns (section 5.7).
 
 #### `PUT /api/v1/adapter/self`
@@ -1743,7 +1749,8 @@ sync. The switch that turns an existing Graph-mode server into a standalone one 
 Section 10.4's Graph-mode half (a mirror of list groups and sidebar order) is also built.
 
 **Precondition for the switch:** the sub-resource backfill (section 1.1) reports
-`remaining: 0` and every attachment's bytes are in the blob store (section 10.2).
+`remaining: 0` and `failing: 0`, and every attachment's bytes are in the blob store
+(section 10.2).
 Anything not captured before Graph is turned off is lost, so the switch refuses to run
 until both hold.
 

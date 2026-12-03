@@ -147,7 +147,10 @@ export interface FeedPage {
   cursor: string;
   has_more: boolean;
   changes: FeedChange[];
-  backfill: { remaining: number };
+  // remaining: tasks the sub-resource scan hasn't read yet; failing: tasks
+  // whose fetch failed CHECKLIST_SCAN_MAX_FAILURES times in a row and that it
+  // no longer retries until they change (change-feed.ts backfillCounts).
+  backfill: { remaining: number; failing: number };
 }
 export type FeedResult =
   | { ok: true; page: FeedPage }

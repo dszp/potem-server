@@ -502,6 +502,38 @@ describe("runSyncCycle checklist backfill scan (ENABLE_CHECKLIST_CACHE on in tes
     expect(items[0].display_name).toBe("waiting on acme reply");
   });
 
+  it("gives up on a task whose fetch fails 3 times in a row, and logs it once", async () => {
+    await signIn();
+    const stub = named("checklist-give-up");
+    let fetches = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input);
+      const m = init?.method ?? "GET";
+      if (u.includes("/me/todo/lists/delta"))
+        return Response.json({ value: [{ id: "L1", displayName: "Work" }], "@odata.deltaLink": `${LISTS_DELTA}?$deltatoken=z` }, { status: 200 });
+      if (u.includes("/lists/L1/tasks/delta"))
+        return Response.json(
+          { value: [{ id: "TKF", title: "Stuck", status: "notStarted", lastModifiedDateTime: "2026-05-02T00:00:00Z" }], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/x?$deltatoken=z" },
+          { status: 200 },
+        );
+      if (u.includes("/tasks/TKF?$expand=checklistItems,linkedResources") && m === "GET") {
+        fetches++;
+        return Response.json({ error: { code: "Forbidden", message: "no" } }, { status: 403 });
+      }
+      if (u.endsWith("/subscriptions")) return Response.json({ value: [] }, { status: 200 });
+      if (u.includes("substrate.office.com")) return Response.json({ value: [] }, { status: 200 });
+      if (u.includes("login.microsoftonline.com")) return Response.json({ access_token: "EXO", expires_in: 3600 }, { status: 200 });
+      return new Response(`unscripted ${m} ${u}`, { status: 404 });
+    }) as unknown as typeof fetch;
+    const warn = vi.spyOn(console, "warn");
+    for (let i = 0; i < 4; i++) await stub.runSyncCycle();
+    const gaveUp = warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('"checklist_scan_task_given_up"'));
+    warn.mockRestore();
+    expect(fetches).toBe(3);
+    expect(gaveUp).toHaveLength(1);
+    expect(gaveUp[0]).toContain('"task_id":"TKF"');
+  });
+
   it("a 410 re-baseline sweeps the checklist rows of tasks it no longer returns (no orphans)", async () => {
     await signIn();
     const stub = named("checklist-410");
