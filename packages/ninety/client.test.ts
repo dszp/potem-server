@@ -82,11 +82,27 @@ describe("NinetyClient", () => {
     expect(calls[0].body).toMatchObject({ isPersonal: true });
   });
 
-  it("pages that repeat ids until totalCount is reached are bad_response, never a short list", async () => {
+  it("pages that repeat ids on two walks in a row are bad_response, never a short list", async () => {
     const page = (from: number, n: number) => Array.from({ length: n }, (_, k) => todo(from + k));
-    // The second page repeats 50 of the first: 150 rows, 100 to-dos.
-    const { client } = mk([json({ items: page(1, 100), totalCount: 150 }), json({ items: page(51, 50), totalCount: 150 })]);
+    // The second page repeats 50 of the first: 150 rows, 100 to-dos. Both walks see it.
+    const short = [json({ items: page(1, 100), totalCount: 150 }), json({ items: page(51, 50), totalCount: 150 })];
+    const { client, calls } = mk([...short, ...short]);
     expect((await caught(client.queryTodos({}))).code).toBe("bad_response");
+    expect(calls.map((c) => c.body.page), "one retry of the whole walk").toEqual([1, 2, 1, 2]);
+  });
+
+  it("a walk that comes up short is retried once from the first page", async () => {
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, k) => todo(from + k));
+    const { client, calls } = mk([
+      json({ items: page(1, 100), totalCount: 150 }),
+      json({ items: page(51, 50), totalCount: 150 }), // short: repeats 50
+      json({ items: page(1, 100), totalCount: 150 }),
+      json({ items: page(101, 50), totalCount: 150 }),
+    ]);
+    const out = await client.queryTodos({});
+    expect(out).toHaveLength(150);
+    expect(new Set(out.map((t) => t.id)).size).toBe(150);
+    expect(calls.map((c) => c.body.page)).toEqual([1, 2, 1, 2]);
   });
 
   it("a short page before totalCount is bad_response", async () => {

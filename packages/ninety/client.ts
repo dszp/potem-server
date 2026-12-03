@@ -41,6 +41,7 @@ const ROCK_PAGE_SIZE = 100; // the API allows 200
 const COMPANY_PAGE_LIMIT = 100;
 const MAX_PAGES = 1000; // stops a server that never reaches totalCount
 const RETRY_429_MS = 1000;
+const SHORT = Symbol("short walk");
 
 // The only POSTs that read. Everything else that is not a GET is a write.
 const READ_POSTS = new Set(["/todos/query/paged", "/rocks/query/paged"]);
@@ -167,8 +168,17 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
   // Rows are kept once per id. Pages that shift while they are read can
   // repeat a row and skip another; a result with fewer ids than totalCount
   // is refused rather than returned short, because a reader takes a missing
-  // to-do as gone from Ninety.
+  // to-do as gone from Ninety. A short walk is retried once from the first
+  // page, since a shift between two reads is the likely cause.
   async function walkPaged<T extends { id: string }>(path: string, pageSize: number, firstPage: number, request: (page: number) => Json, map: (o: unknown, p: string) => T): Promise<T[]> {
+    const first = await walkOnce(path, pageSize, firstPage, request, map);
+    if (first !== SHORT) return first;
+    const second = await walkOnce(path, pageSize, firstPage, request, map);
+    if (second !== SHORT) return second;
+    throw badResponse(path, "repeated rows before totalCount");
+  }
+
+  async function walkOnce<T extends { id: string }>(path: string, pageSize: number, firstPage: number, request: (page: number) => Json, map: (o: unknown, p: string) => T): Promise<T[] | typeof SHORT> {
     const out = new Map<string, T>();
     let rows = 0;
     for (let n = 0; n < MAX_PAGES; n++) {
@@ -179,7 +189,7 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
       for (const i of items) if (!out.has(i.id)) out.set(i.id, i);
       rows += items.length;
       if (rows >= body.totalCount) {
-        if (out.size < body.totalCount) throw badResponse(path, "repeated rows before totalCount");
+        if (out.size < body.totalCount) return SHORT;
         return [...out.values()];
       }
       if (items.length < pageSize) throw badResponse(path, "short page before totalCount");
