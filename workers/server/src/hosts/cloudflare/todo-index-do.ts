@@ -172,6 +172,17 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   resetIdentity(...a: Parameters<IndexCore["resetIdentity"]>) { return this.#core.resetIdentity(...a); }
   resync(...a: Parameters<IndexCore["resync"]>) { return this.#core.resync(...a); }
   revokeAllGrants(...a: Parameters<IndexCore["revokeAllGrants"]>) { return this.#core.revokeAllGrants(...a); }
+  mintAdapterCredential(...a: Parameters<IndexCore["mintAdapterCredential"]>) { return this.#core.mintAdapterCredential(...a); }
+  commitAdapterCredential(...a: Parameters<IndexCore["commitAdapterCredential"]>) { return this.#core.commitAdapterCredential(...a); }
+  adapterForCredential(...a: Parameters<IndexCore["adapterForCredential"]>) { return this.#core.adapterForCredential(...a); }
+  deleteAdapterCredential(...a: Parameters<IndexCore["deleteAdapterCredential"]>) { return this.#core.deleteAdapterCredential(...a); }
+  adapterScope(...a: Parameters<IndexCore["adapterScope"]>) { return this.#core.adapterScope(...a); }
+  addAdapterScope(...a: Parameters<IndexCore["addAdapterScope"]>) { return this.#core.addAdapterScope(...a); }
+  removeAdapterScope(...a: Parameters<IndexCore["removeAdapterScope"]>) { return this.#core.removeAdapterScope(...a); }
+  markListCreatedByAdapter(...a: Parameters<IndexCore["markListCreatedByAdapter"]>) { return this.#core.markListCreatedByAdapter(...a); }
+  setAdapterState(...a: Parameters<IndexCore["setAdapterState"]>) { return this.#core.setAdapterState(...a); }
+  adapterStates(...a: Parameters<IndexCore["adapterStates"]>) { return this.#core.adapterStates(...a); }
+  deleteAdapter(...a: Parameters<IndexCore["deleteAdapter"]>) { return this.#core.deleteAdapter(...a); }
   runSyncCycle(...a: Parameters<IndexCore["runSyncCycle"]>) { return this.#core.runSyncCycle(...a); }
   search(...a: Parameters<IndexCore["search"]>) { return this.#core.search(...a); }
   searchChecklistItems(...a: Parameters<IndexCore["searchChecklistItems"]>) { return this.#core.searchChecklistItems(...a); }
