@@ -29,13 +29,18 @@ const poolOptions = {
 };
 
 const coreAlias = { "@potem/core": new URL("./packages/core", import.meta.url).pathname };
+const packageAliases = {
+  ...coreAlias,
+  "@potem/ninety": new URL("./packages/ninety", import.meta.url).pathname,
+  "@potem/adapters": new URL("./packages/adapters", import.meta.url).pathname,
+};
 
 export default defineConfig({
   test: {
     projects: [
       {
         plugins: [cloudflareTest(poolOptions)],
-        resolve: { alias: coreAlias },
+        resolve: { alias: packageAliases },
         test: {
           name: "workers",
           include: ["workers/server/test/**/*.test.ts"],
@@ -45,7 +50,7 @@ export default defineConfig({
       {
         test: {
           name: "node",
-          include: ["workers/server/test-node/**/*.test.ts", "scripts/deployment/test/**/*.test.ts", "scripts/test/**/*.test.ts"],
+          include: ["workers/server/test-node/**/*.test.ts", "scripts/deployment/test/**/*.test.ts", "scripts/test/**/*.test.ts", "packages/ninety/**/*.test.ts", "packages/adapters/**/*.test.ts"],
           environment: "node",
           pool: "forks",
           // node_modules are externalized (loaded by Node, not Vite), which
@@ -55,7 +60,7 @@ export default defineConfig({
         },
         resolve: {
           alias: {
-            ...coreAlias,
+            ...packageAliases,
             "cloudflare:workers": new URL("./workers/server/src/hosts/node/cloudflare-workers-shim.ts", import.meta.url).pathname,
           },
         },
@@ -66,7 +71,7 @@ export default defineConfig({
           include: ["workers/web/**/*.test.ts"],
           environment: "node",
         },
-        resolve: { alias: coreAlias },
+        resolve: { alias: packageAliases },
       },
     ],
   },
