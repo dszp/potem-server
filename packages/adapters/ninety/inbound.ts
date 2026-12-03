@@ -220,7 +220,7 @@ class InboundRun {
       if (items.length === 0) break;
       await this.send(items);
     }
-    await this.feed.forgetDeletions();
+    await this.feed.forgetDeletions(this.known());
     for (const s of this.snaps.values()) if (s.state === "live" && s.missing) this.report.missing++;
   }
 
@@ -229,7 +229,7 @@ class InboundRun {
   // Pulls, judges the deletion records of tasks with a live snapshot, then
   // flags each live snapshot missing or back.
   private async pull(): Promise<void> {
-    await this.feed.pull();
+    if (await this.feed.pull()) await this.feed.prune(this.known());
     await this.feed.settleDeletions(async (sid) => {
       const s = this.snapOfTask(sid);
       if (!s) return false;
@@ -241,6 +241,11 @@ class InboundRun {
       const missing = !this.mirror.tasks[s.task_sid];
       if (missing !== !!s.missing) await this.save({ ...s, missing });
     }
+  }
+
+  // The task sids a snapshot holds, whose last lists are kept.
+  private known(): Set<string> {
+    return new Set([...this.snaps.values()].map((s) => s.task_sid));
   }
 
   // The url and ownership lookups for one planning round.
@@ -432,9 +437,11 @@ class InboundRun {
   // --- planning ---
 
   private async plan(p: Prepared): Promise<Item | null> {
-    const raw = await this.d.store.getMeta(pendingKey(p.snapId));
-    if (raw) return this.pendingItem(p, JSON.parse(raw) as Pending);
     let snap = this.snaps.get(p.snapId) ?? null;
+    const raw = await this.d.store.getMeta(pendingKey(p.snapId));
+    // A pending mutation waits while its task is out of the feed; it stays
+    // stored and is sent as it was once the task is back.
+    if (raw) return snap?.missing ? null : this.pendingItem(p, JSON.parse(raw) as Pending);
     if (!snap) {
       const owned = this.ownedTask(p);
       if (owned) snap = await this.takeBack(p, owned);
@@ -481,6 +488,10 @@ class InboundRun {
     if (p.todo.archived) return null;
     if (snap.missing) return null;
     const m = this.mirror.tasks[snap.task_sid];
+    // The owner moved it out of every mapped list (spec, Ninety to Potem):
+    // left alone while it is there, synced again once it is back in one.
+    // The adapter's feed carries only its scope lists.
+    if (m && (!m.list || !this.mirror.lists[m.list])) return null;
     // Only once the server has read the task's links: until then a missing
     // mark may only be unread.
     if (m && m.owner === ADAPTER && m.complete && !m.links.some((l) => l.external_id === p.mark)) {
@@ -571,9 +582,9 @@ class InboundRun {
           await this.save(this.newSnapshot(p, sid, task.list_id?.toLowerCase() ?? list, base, base));
           this.report.created++;
         } else if (o.rejected === "deleted") {
-          // The task this create made was deleted before the adapter stored it.
-          await this.save({ ...this.newSnapshot(p, sid, list, p.hashes, p.hashes), state: "owner_deleted" });
-          this.report.owner_deleted++;
+          // The sid this create would make was made and deleted before the
+          // adapter stored it: judged like any vanished task.
+          await this.vanished(p, sid, list);
         } else if (o.rejected) {
           await this.reject(p.snapId, list, o.rejected);
         } else {

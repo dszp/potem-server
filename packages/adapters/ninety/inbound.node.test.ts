@@ -673,4 +673,75 @@ describe("syncInbound against the Node handler", () => {
     expect(attempts).toBe(2);
     await h.handler.drain();
   });
+
+  it("a task the owner moved out of the mapped lists is left alone, and resumes when moved back", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    const outside = sid(970);
+    await h.core.applyStandalone({ op: "list.create", sid: outside, name: "Elsewhere" });
+    await h.core.applyStandalone({ op: "task.move", task: createdFor(1), list: outside });
+    const before = h.ops().length;
+    const away = await h.run([todo(1, { title: "Renamed" })]);
+    expect(away).toMatchObject({ updated: 0, moved: 0, owner_deleted: 0, errors: [] });
+    expect(h.ops().length).toBe(before);
+    expect((await h.store.snapshot(`todo-${todoId(1)}`))?.state).toBe("live");
+    await h.core.applyStandalone({ op: "task.move", task: createdFor(1), list: LIST_A });
+    expect(await h.run([todo(1, { title: "Renamed" })])).toMatchObject({ updated: 1 });
+    expect(h.task(createdFor(1))?.title).toBe("Renamed");
+    await h.handler.drain();
+  });
+
+  it("a create answered deleted is judged like any other vanished task", async () => {
+    const h = await setup();
+    h.potem.mutateHook = () => {
+      throw new Error("crash after the server answered");
+    };
+    await expect(h.run([todo(1)])).rejects.toThrow("crash");
+    h.potem.mutateHook = undefined;
+    await h.core.applyStandalone({ op: "task.delete", task: createdFor(1) });
+    // A later attempt under a new id finds the sid deleted.
+    await h.store.putMeta(`rejections:todo-${todoId(1)}`, JSON.stringify({ n: 1, list: LIST_A, settings_rev: 1, resets: 0, at: 0, error: "x" }));
+    const r = await h.run([todo(1)]);
+    expect(h.sent.at(-1)?.[0]).toMatchObject({ id: `ninety-create-todo-${todoId(1)}-r1` });
+    // The feed never showed the task live, so no last list: not owner_deleted.
+    expect(r).toMatchObject({ owner_deleted: 0, missing: 1, errors: [] });
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ state: "live", missing: true });
+    await h.handler.drain();
+  });
+
+  it("forgets the last list of a task no longer seen anywhere", async () => {
+    const h = await setup();
+    const plain = sid(30);
+    await h.core.applyStandalone({ op: "task.create", sid: plain, list: LIST_A, fields: { title: "Owner's" }, order: "2026-12-01T00:00:00Z", now_ms: NOW.getTime() });
+    await h.run([todo(1)]);
+    const feed = async () => JSON.parse((await h.store.getMeta("inbound_feed"))!) as { cursor: string | null; last_list: Record<string, string> };
+    expect(Object.keys((await feed()).last_list)).toContain(plain);
+    await h.core.applyStandalone({ op: "task.delete", task: plain });
+    await h.store.putMeta("inbound_feed", JSON.stringify({ ...(await feed()), cursor: null }));
+    await h.run([todo(1)]);
+    expect(Object.keys((await feed()).last_list)).toEqual([createdFor(1)]);
+    await h.handler.drain();
+  });
+
+  it("a pending mutation for a missing task waits, and is sent again when it is back", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    h.potem.mutateHook = (batch) => {
+      if (batch.some((m) => m.op === "task.update")) throw new Error("crash after the server answered");
+    };
+    await expect(h.run([todo(1, { title: "Edited" })])).rejects.toThrow("crash");
+    h.potem.mutateHook = undefined;
+    const pending = await h.store.getMeta(`pending:todo-${todoId(1)}`);
+    expect(pending).toBeTruthy();
+    await h.core.updateListsConfig({ overrides: { [LIST_A]: "excluded" } });
+    const before = h.ops().length;
+    expect(await h.run([todo(1, { title: "Edited" })])).toMatchObject({ missing: 1, errors: [] });
+    expect(h.ops().length).toBe(before);
+    expect(await h.store.getMeta(`pending:todo-${todoId(1)}`)).toBe(pending);
+    await h.core.updateListsConfig({ overrides: { [LIST_A]: "todo" } });
+    expect(await h.run([todo(1, { title: "Edited" })])).toMatchObject({ updated: 1, missing: 0 });
+    expect(h.ops().slice(before).map((m) => m.id)).toEqual([`ninety-todo-${todoId(1)}-1`]);
+    expect(await h.store.getMeta(`pending:todo-${todoId(1)}`)).toBe("");
+    await h.handler.drain();
+  });
 });

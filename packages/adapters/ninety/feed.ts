@@ -150,11 +150,24 @@ export class Feed {
     return this.mirror.deleted.includes(sid);
   }
 
-  async forgetDeletions(): Promise<void> {
-    if (this.mirror.deleted.length === 0) return;
-    for (const sid of this.mirror.deleted) delete this.mirror.last_list[sid];
+  // Forgets the noted deletions, then prunes (keeping `keep`).
+  async forgetDeletions(keep: Set<string>): Promise<void> {
     this.mirror.deleted = [];
-    await this.save();
+    await this.prune(keep);
+  }
+
+  // Keeps the last list only of tasks in the mirror, noted as deleted, or in
+  // `keep` (the inbound's snapshots); a task that left the feed without a
+  // deletion record (a full pull, a 410 restart) is otherwise kept forever.
+  async prune(keep: Set<string>): Promise<void> {
+    const deleted = new Set(this.mirror.deleted);
+    let dropped = false;
+    for (const sid of Object.keys(this.mirror.last_list)) {
+      if (this.mirror.tasks[sid] || deleted.has(sid) || keep.has(sid)) continue;
+      delete this.mirror.last_list[sid];
+      dropped = true;
+    }
+    if (dropped) await this.save();
   }
 
   // The owner deleted it: its last list is still in the feed (so it wasn't
