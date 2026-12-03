@@ -262,6 +262,23 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
     out["remove with the adapter answering never takes the server-only path"] =
       answered.join() === "200,409" && (await intact(token));
     answer = () => Response.json({ ok: true });
+
+    // A server-only removal that lands while an enable waits on the adapter.
+    await seed();
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+    let removal: Response | undefined;
+    answer = async () => {
+      if (new URL(seen[seen.length - 1]!.url).pathname === "/actions/remove") throw new Error("unreachable");
+      removal = await remove({ confirm: "Example" });
+      return Response.json({ ok: true });
+    };
+    seen.length = 0;
+    const raced = await asOwner("/adapters/example/actions/enable", { method: "POST" });
+    const rowAfter = await stateOf();
+    answer = () => Response.json({ ok: true });
+    const next = await asOwner("/adapters/example/actions/enable", { method: "POST" });
+    out["a server-only removal during an enable leaves no row the next enable trips on"] =
+      removal?.status === 200 && raced.status === 409 && rowAfter === undefined && next.status === 200;
   }
 
   return out;
