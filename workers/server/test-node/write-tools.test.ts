@@ -703,14 +703,16 @@ describe("adapter marks and the MCP link tools", () => {
     on("DELETE", `${G}/L1/tasks/T1/linkedResources/k1`, noContent),
   ];
   const linkWrites = (calls: Call[]) => calls.filter((c) => c.url.includes("/linkedResources") && c.method !== "GET");
-  // The task has no task_source row, so removing the adapter leaves it.
+  // What adapter removal (Task 17) acts on: the task has no task_source row,
+  // and after deleteAdapter it is still in the index and owned by no one.
   const unowned = async (h: Awaited<ReturnType<typeof harness>>) => {
-    const none = (await h.core.taskOwner("T1")) === null;
+    const rows = () => (h.db.prepare("SELECT count(*) AS n FROM task_source").get() as { n: number }).n;
+    const before = (await h.core.taskOwner("T1")) === null && rows() === 0;
     await h.core.deleteAdapter("ninety");
-    return none && h.tasks().length === 1;
+    return before && (await h.core.taskOwner("T1")) === null && rows() === 0 && h.tasks().some((t) => (t as { id: string }).id === "T1");
   };
 
-  it("MCP create_linked_resource with ninety: is adapter_reserved_prefix", async () => {
+  it("MCP create_linked_resource with ninety: is adapter_reserved_prefix; the task stays unowned through deleteAdapter", async () => {
     const h = await harness({ routes: linkRoutes, vars: { ADAPTERS } });
     h.core.upsertTask(task("T1") as never, "L1");
     const r = await h.call("create_linked_resource", { list: "L1", task_id: "T1", application_name: "App", web_url: "https://app.example.com/1", external_id: "ninety:1" });
@@ -719,7 +721,7 @@ describe("adapter marks and the MCP link tools", () => {
     expect(await unowned(h)).toBe(true);
   });
 
-  it("MCP update_linked_resource with ninety: is adapter_reserved_prefix", async () => {
+  it("MCP update_linked_resource with ninety: is adapter_reserved_prefix; the task stays unowned through deleteAdapter", async () => {
     const h = await harness({ routes: linkRoutes, vars: { ADAPTERS } });
     h.core.upsertTask(task("T1") as never, "L1");
     const r = await h.call("update_linked_resource", { list: "L1", task_id: "T1", resource_id: "k1", external_id: "ninety:1" });
@@ -741,7 +743,7 @@ describe("adapter marks and the MCP link tools", () => {
     const h = await harness({ routes: linkRoutes, vars: { ADAPTERS } });
     h.core.upsertTask(task("T1") as never, "L1");
     h.core.upsertLinkedResource("T1", "L1", { id: "k1", webUrl: "https://app.example.com/1", externalId: "ninety:1" } as never);
-    await h.core.claimTaskSource(h.sid("T1")!, "ninety", "1");
+    await h.core.claimTaskSource(h.sid("T1")!, "ninety", "1", "T1");
     const del = await h.call("delete_linked_resource", { list: "L1", task_id: "T1", resource_id: "k1" });
     const upd = await h.call("update_linked_resource", { list: "L1", task_id: "T1", resource_id: "k1", display_name: "D" });
     const extract = await h.call("extract_links", { list: "L1", task_id: "T1" });
@@ -749,10 +751,50 @@ describe("adapter marks and the MCP link tools", () => {
     expect(linkWrites(h.calls)).toEqual([]);
   });
 
-  for (const [name, rule] of [
-    ["link rule default externalId is skipped", { id: "marks", pattern: "ninety:\\w+", url_template: "https://app.example.com/$0" }],
-    ["link rule template is skipped", { id: "tickets", pattern: "TKT-(\\d+)", url_template: "https://app.example.com/$1", external_id_template: "ninety:$1" }],
-  ] as const) {
+  it("with ADAPTERS empty, MCP update_linked_resource with a mark-shaped value is written", async () => {
+    const h = await harness({ routes: linkRoutes });
+    h.core.upsertTask(task("T1") as never, "L1");
+    const r = await h.call("update_linked_resource", { list: "L1", task_id: "T1", resource_id: "k1", external_id: "ninety:1" });
+    expect(r.isError).toBe(false);
+    expect(linkWrites(h.calls).map((c) => [c.method, (c.body as { externalId?: string }).externalId])).toEqual([["PATCH", "ninety:1"]]);
+    expect(await unowned(h)).toBe(true);
+  });
+
+  it("with ADAPTERS empty, extract_links writes a mark-shaped link as before", async () => {
+    const h = await harness({
+      routes: [
+        on("GET", `${G}/L1/tasks/T1?%24expand=linkedResources`, () => json(task("T1", { title: "See ninety:abc", linkedResources: [] }))),
+        ...linkRoutes,
+      ],
+    });
+    h.core.upsertTask(task("T1", { title: "See ninety:abc" }) as never, "L1");
+    const { storeLinkRules } = await import("@potem/core/config/loader");
+    await storeLinkRules(h.env, { rules: [{ id: "marks", flags: "", application_name: "Rules", pattern: "ninety:\\w+", url_template: "https://app.example.com/$0" }] } as never);
+    const r = await h.call("extract_links", { list: "L1", task_id: "T1" });
+    expect(r.isError).toBe(false);
+    expect(linkWrites(h.calls).map((c) => (c.body as { externalId?: string }).externalId)).toEqual(["ninety:abc"]);
+    expect(await unowned(h)).toBe(true);
+  });
+
+  const RULES = [
+    ["link rule default externalId", { id: "marks", pattern: "ninety:\\w+", url_template: "https://app.example.com/$0" }, "ninety:abc"],
+    ["link rule template", { id: "tickets", pattern: "TKT-(\\d+)", url_template: "https://app.example.com/$1", external_id_template: "ninety:$1" }, "ninety:7"],
+  ] as const;
+  for (const [name, rule, externalId] of RULES) {
+    it(`with ADAPTERS empty, a ${name} producing a mark is written`, async () => {
+      const h = await harness({
+        routes: [on("POST", `${G}/L1/tasks`, (b) => json(task("T1", b as Record<string, unknown>), 201)), ...linkRoutes],
+      });
+      const { storeLinkRules } = await import("@potem/core/config/loader");
+      await storeLinkRules(h.env, { rules: [{ flags: "", application_name: "Rules", ...rule }] } as never);
+      const r = await h.call("create_task", { list: "L1", title: "See ninety:abc and TKT-7" });
+      expect(r.isError).toBe(false);
+      expect(linkWrites(h.calls).map((c) => (c.body as { externalId?: string }).externalId)).toEqual([externalId]);
+      expect(await unowned(h)).toBe(true);
+    });
+  }
+
+  for (const [name, rule] of RULES.map(([n, r]) => [`${n} is skipped`, r] as const)) {
     it(name, async () => {
       const h = await harness({
         routes: [

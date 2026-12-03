@@ -255,13 +255,14 @@ async function finishSourceCreate(
   };
   let claim: Awaited<ReturnType<OpsContext["index"]["claimTaskSource"]>>;
   try {
-    claim = await ctx.index.claimTaskSource(sid, source.adapter_id, source.external_id);
+    claim = await ctx.index.claimTaskSource(sid, source.adapter_id, source.external_id, task.id);
   } catch (e) {
     await undo(false);
     throw e;
   }
   if (claim !== "ok") {
     await undo(false);
+    if (claim === "unmapped") throw new Error("adapter_sid_not_reserved");
     return err(claim === "duplicate" ? "duplicate_link" : "sid_in_use", { list_id });
   }
   await upsertTask(ctx, task, list_id);
@@ -284,27 +285,27 @@ async function finishSourceCreate(
   return ok({ list_id, task, link_rules: { created: [], skipped: [], failed: [] } });
 }
 
-// An earlier attempt of an adapter's create made `task_id` and lost its
-// response: make sure it is the adapter's and carries its link.
+// An earlier attempt of an adapter's create may have made `task_id` and lost
+// its response. The task is taken only with proof that this create made it:
+// it already carries the create's marked link. A task with the same title
+// and no mark may be one the owner typed by hand, and claiming it would let
+// the adapter's removal delete it, so that answers ambiguous_create and
+// nothing changes. A create without a link has no proof to find.
 export function finishFoundSourceTask(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; sid: string; source: TaskSourceInput },
 ): Promise<ToolResult<{ task_id: string }>> {
   const { list_id, task_id, sid, source } = input;
   return ctx.writes.run(async () => {
-    const claim = await ctx.index.claimTaskSource(sid, source.adapter_id, source.external_id);
-    if (claim !== "ok") return err(claim === "duplicate" ? "duplicate_link" : "sid_in_use", { list_id });
-    if (!source.link || ctx.source === "standalone") return ok({ task_id });
+    if (!source.link) return err("ambiguous_create", { list_id });
     const found = await getTaskWithSubresources(ctx.graph, list_id, task_id);
-    if ((found.linkedResources ?? []).length === 0) {
-      const link = await createLinkedResource(ctx.graph, list_id, task_id, {
-        applicationName: source.link.application_name,
-        displayName: source.link.title,
-        externalId: source.link.external_id,
-        webUrl: source.link.url,
-      });
-      await bestEffort("index_upsert_linked_resource_failed", { task_id }, () => ctx.index.upsertLinkedResource(task_id, list_id, link));
-    }
+    const marked = (found.linkedResources ?? []).some((l) => l.externalId === source.link?.external_id);
+    if (!marked) return err("ambiguous_create", { list_id });
+    await reserveSid(ctx, "task", sid, task_id);
+    await upsertTask(ctx, found, list_id);
+    const claim = await ctx.index.claimTaskSource(sid, source.adapter_id, source.external_id, task_id);
+    if (claim === "unmapped") return err("ambiguous_create", { list_id });
+    if (claim !== "ok") return err(claim === "duplicate" ? "duplicate_link" : "sid_in_use", { list_id });
     return ok({ task_id });
   });
 }
@@ -471,7 +472,9 @@ const after = (iso: string | undefined, sinceMs: number) => !!iso && Date.parse(
 // caller can adopt it.
 export async function findCreatedTasks(
   ctx: OpsContext,
-  input: { list_id: string; title: string; since_ms: number; sid?: string },
+  // `claim: false` leaves a single match unreserved: the caller decides
+  // whether it is this create's (an adapter's create, finishFoundSourceTask).
+  input: { list_id: string; title: string; since_ms: number; sid?: string; claim?: boolean },
 ): Promise<TodoTask[]> {
   // A standalone create is atomic: there is never an earlier attempt to find.
   if (ctx.source === "standalone") return [];
@@ -491,7 +494,7 @@ export async function findCreatedTasks(
   // A task another mutation made (its sid was the app's) is not this one's.
   const owned = titled.length ? await ctx.index.createCandidates("task", titled.map((t) => t.id)) : {};
   const found = titled.filter((t) => !owned[t.id]?.app_owned);
-  if (found.length === 1) {
+  if (found.length === 1 && input.claim !== false) {
     await reserveSid(ctx, "task", input.sid, found[0].id);
     await upsertTask(ctx, found[0], input.list_id);
   }

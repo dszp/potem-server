@@ -186,6 +186,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   taskSource(...a: Parameters<IndexCore["taskSource"]>) { return this.#core.taskSource(...a); }
   taskOwner(...a: Parameters<IndexCore["taskOwner"]>) { return this.#core.taskOwner(...a); }
   claimTaskSource(...a: Parameters<IndexCore["claimTaskSource"]>) { return this.#core.claimTaskSource(...a); }
+  taskSourceSid(...a: Parameters<IndexCore["taskSourceSid"]>) { return this.#core.taskSourceSid(...a); }
   taskSourceExternalIdTaken(...a: Parameters<IndexCore["taskSourceExternalIdTaken"]>) { return this.#core.taskSourceExternalIdTaken(...a); }
   forgetCreatedTask(...a: Parameters<IndexCore["forgetCreatedTask"]>) { return this.#core.forgetCreatedTask(...a); }
   setTaskSourceComments(...a: Parameters<IndexCore["setTaskSourceComments"]>) { return this.#core.setTaskSourceComments(...a); }

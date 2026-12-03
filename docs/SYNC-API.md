@@ -1129,11 +1129,17 @@ every task it owns.
 `status` in an adapter's `task.update` is `completed` or `reopen` (any other value is
 `invalid_field:status`). `completed` remembers the status it replaces; `reopen` puts
 that status back, or `notStarted`, and changes nothing on a task that isn't completed.
-`reopen` from the owner's apps is `invalid_field:status`.
+`reopen` from the owner's apps is `invalid_field:status`. An adapter can't send
+`completed_at` (`invalid_field:completed_at`): completion goes through `status`. The
+`url` of an adapter's `link.create` must match its link pattern (`invalid_field:url`).
 
 **`task.create`.** The server creates the task, writes the ownership row, then creates
 the link. If the link can't be created, the server deletes the task again and the
-mutation fails; a later attempt with the same `sid` starts over. A mark another task
+mutation fails; a later attempt with the same `sid` starts over. When a retry of the
+same mutation finds a task with the same title (section 5.4), it takes that task only
+if the task already carries the create's marked link. Otherwise, or when the create has
+no link, the retry is `rejected` with `ambiguous_create` and the task stays the owner's:
+it may be one the owner made by hand. A mark another task
 already holds, or a link `url` already on a live task in the adapter's scope, is
 `rejected` with `duplicate_link`. A `sid` of a task the adapter owns answers `sid_in_use`
 while the task exists and `deleted` after.

@@ -108,7 +108,7 @@ describe("the adapter entry and the public /api/v1 (node)", () => {
     });
     for (const h of handlers) await h.drain();
     expect(Object.entries(r).filter(([, ok]) => !ok).map(([name]) => name)).toEqual([]);
-  }, 30_000);
+  }, 15_000);
 
   it("checks each mutation against the adapter's scope and ownership", async () => {
     for (const [name, ok] of Object.entries(await runAdapterScopeRuleChecks())) expect([name, ok]).toEqual([name, true]);

@@ -642,11 +642,23 @@ export class IndexCore implements TokenProvider {
 
   // Makes a task the adapter's. "ok" also when this exact row is already
   // there (a retry); "owned" when the task has a row of another adapter or
-  // upstream id; "duplicate" when the upstream id already names another task.
-  async claimTaskSource(taskSid: string, adapterId: string, externalId: string): Promise<"ok" | "owned" | "duplicate"> {
+  // upstream id; "duplicate" when the upstream id already names another task;
+  // "unmapped" when the sid doesn't name `taskGraphId` (the sid's reservation
+  // is best-effort, so a row keyed by it could otherwise own nothing, or
+  // another task).
+  async claimTaskSource(
+    taskSid: string,
+    adapterId: string,
+    externalId: string,
+    taskGraphId: string,
+  ): Promise<"ok" | "owned" | "duplicate" | "unmapped"> {
     requireAdapterId(adapterId);
     const sid = taskSid.toLowerCase();
     return this.#transact(() => {
+      const mapped = this.#sql
+        .exec("SELECT 1 FROM entity_map WHERE kind = 'task' AND sid = ? AND graph_id = ?", sid, taskGraphId)
+        .toArray().length > 0;
+      if (!mapped) return "unmapped";
       const mine = this.#sql
         .exec<{ adapter_id: string; external_id: string }>("SELECT adapter_id, external_id FROM task_source WHERE task_sid = ?", sid)
         .toArray()[0];
@@ -663,6 +675,15 @@ export class IndexCore implements TokenProvider {
 
   async taskSourceExternalIdTaken(adapterId: string, externalId: string): Promise<boolean> {
     return this.#externalIdTaken(adapterId, externalId);
+  }
+
+  // The task sid an adapter's upstream id names, or null.
+  async taskSourceSid(adapterId: string, externalId: string): Promise<string | null> {
+    return (
+      this.#sql
+        .exec<{ task_sid: string }>("SELECT task_sid FROM task_source WHERE adapter_id = ? AND external_id = ?", adapterId, externalId)
+        .toArray()[0]?.task_sid ?? null
+    );
   }
 
   // Undoes an adapter task.create whose task was deleted again before it was

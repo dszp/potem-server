@@ -281,16 +281,23 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
       const t = completion(taskFields(taskOnly), today(ctx));
       const source = ctx.adapter ? adapterSource(ctx.adapter, fields) : undefined;
       if (ctx.adapter && source) {
-        // One task per upstream record (section 5.7).
-        if (await ctx.index.taskSourceExternalIdTaken(source.adapter_id, source.external_id)) return rejected("duplicate_link");
-        if (source.link && (await ctx.index.adapterLinkTaken(source.adapter_id, source.link.url))) return rejected("duplicate_link");
+        // One task per upstream record (section 5.7). A row this sid already
+        // holds is this create's own earlier attempt, not a duplicate.
+        const holder = await ctx.index.taskSourceSid(source.adapter_id, source.external_id);
+        const ownEarlier = holder !== null && holder === input.sid.toLowerCase();
+        if (holder !== null && !ownEarlier) return rejected("duplicate_link");
+        if (!ownEarlier && source.link && (await ctx.index.adapterLinkTaken(source.adapter_id, source.link.url))) return rejected("duplicate_link");
       }
       if (input.priorAttemptMs !== undefined) {
         // An earlier attempt may have made it (section 5.4).
-        const found = await findCreatedTasks(ctx, { list_id, title, since_ms: input.priorAttemptMs, sid: input.sid });
-        if (found.length === 1 && source) {
-          const r = await finishFoundSourceTask(ctx, { list_id, task_id: found[0].id, sid: input.sid, source });
-          return r.ok ? applied(found[0].id) : rejected(r.reason);
+        const found = await findCreatedTasks(ctx, { list_id, title, since_ms: input.priorAttemptMs, sid: input.sid, claim: !source });
+        if (source && found.length > 0) {
+          // Only a task carrying this create's mark is this create's.
+          const r = found.length === 1
+            ? await finishFoundSourceTask(ctx, { list_id, task_id: found[0].id, sid: input.sid, source })
+            : null;
+          if (r?.ok) return applied(found[0].id);
+          return rejected(r && r.reason !== "ambiguous_create" ? r.reason : "ambiguous_create");
         }
         if (found.length === 1) return applied(found[0].id);
         if (found.length > 1) return rejected("ambiguous_create");
@@ -445,6 +452,8 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
 
     case "link.create": {
       const task_id = ref("task_id");
+      // An adapter's link points at its own records.
+      if (ctx.adapter && !(typeof fields.url === "string" && ctx.adapter.linkPattern.test(fields.url))) invalid("url");
       const list_id = await listOfTask(ctx, task_id);
       if (!list_id) return rejected("unknown_task");
       if (input.priorAttemptMs !== undefined) {
@@ -570,6 +579,8 @@ function adapterSource(adapter: AdapterEntry, fields: Record<string, unknown>): 
 async function adapterTaskUpdate(ctx: OpsContext, input: ExecInput, list_id: string): Promise<ExecOutcome> {
   const graphId = input.graphId ?? "";
   const { source_comments, status, ...rest } = input.fields;
+  // Completion goes through status, which keeps the owner's prior status.
+  if ("completed_at" in rest) invalid("completed_at");
   const comments = source_comments === undefined ? undefined : (parseSourceComments(source_comments) ?? invalid("source_comments"));
   if (status !== undefined && status !== "completed" && status !== "reopen") invalid("status");
   const t = completion(taskFields(rest), today(ctx));
@@ -628,7 +639,7 @@ async function adoptLink(
   if (owner === null) {
     // The link the adapter names must be the one the task has.
     if (link.web_url !== url) return rejected("adapter_scope");
-    const claim = await ctx.index.claimTaskSource(taskSid, adapter.id, parsed.external_id);
+    const claim = await ctx.index.claimTaskSource(taskSid, adapter.id, parsed.external_id, parent.task_id);
     if (claim === "duplicate") return rejected("duplicate_link");
     if (claim !== "ok") return rejected("adapter_scope");
   } else if (owner !== adapter.id || (await ctx.index.taskSource(taskSid))?.external_id !== parsed.external_id) {

@@ -226,19 +226,21 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     out["a delta-ingested example: link creates no row"] = (await core.taskSource(sids.T2)) === null && (await core.taskOwner("T2")) === null;
 
     out["claimTaskSource writes one row per task and per upstream id"] =
-      (await core.claimTaskSource(sids.T1, "example", "1")) === "ok" &&
-      (await core.claimTaskSource(sids.T1, "example", "1")) === "ok" &&
-      (await core.claimTaskSource(sids.T1, "other_one", "1")) === "owned" &&
-      (await core.claimTaskSource(sids.T2, "example", "1")) === "duplicate" &&
+      (await core.claimTaskSource(sids.T1, "example", "1", "T1")) === "ok" &&
+      (await core.claimTaskSource(sids.T1, "example", "1", "T1")) === "ok" &&
+      (await core.claimTaskSource(sids.T1, "other_one", "1", "T1")) === "owned" &&
+      (await core.claimTaskSource(sids.T2, "example", "1", "T2")) === "duplicate" &&
       (await core.taskOwner("T1")) === "example" && (await core.taskSource(sids.T1.toUpperCase()))?.external_id === "1";
 
     core.moveTask("T1", "L1", "T1-copy");
     out["copy-move keeps task_source on the new sid"] =
       (await core.taskOwner("T1-copy")) === "example" && core.syncTaskSids(["T1-copy"])["T1-copy"] === sids.T1;
 
+    out["claimTaskSource refuses a sid that doesn't name the task"] =
+      (await core.claimTaskSource(sids.T2, "example", "2", "T1-copy")) === "unmapped" && (await core.taskSource(sids.T2)) === null;
     await core.forgetCreatedTask(sids.T1, "not-this-task", { adapter_id: "example", external_id: "1" });
     out["forgetCreatedTask leaves a sid that names another task"] = core.syncTaskSids(["T1-copy"])["T1-copy"] === sids.T1;
-    await core.claimTaskSource(sids.T1, "example", "1");
+    await core.claimTaskSource(sids.T1, "example", "1", "T1-copy");
 
     core.deleteTask("T1-copy");
     out["task_source outlives its task's delete"] = (await core.taskSource(sids.T1))?.adapter_id === "example";
@@ -754,7 +756,7 @@ function fakeGraph() {
     }
     if (seg.length === 2 && method === "GET") return Response.json({ value: [...list.values()].map((t) => shape(t, false)) });
     if (seg.length === 2 && method === "POST") {
-      const t: FakeTask = { id: `T-made-${++state.n}`, status: "notStarted", ...body, lastModifiedDateTime: now(), links: [] };
+      const t: FakeTask = { id: `T-made-${++state.n}`, status: "notStarted", ...body, createdDateTime: now(), lastModifiedDateTime: now(), links: [] };
       list.set(t.id, t);
       return Response.json(shape(t, false), { status: 201 });
     }
@@ -818,6 +820,7 @@ export async function runAdapterWriteChecks(h: AdapterApiHarness): Promise<Recor
     { id: "T-plain", title: "Plain" },
     { id: "T-adopt", title: "Adopt me", link: { id: "K-adopt", webUrl: "https://app.example.com/r/9", applicationName: "Example", displayName: "R9", externalId: "R-9" } },
     { id: "T-foreign", title: "Foreign link", link: { id: "K-foreign", webUrl: "https://elsewhere.example.org/9", applicationName: "Other", externalId: "E-9" } },
+    { id: "T-adopt2", title: "Adopt two", link: { id: "K-adopt2", webUrl: "https://app.example.com/r/12", applicationName: "Example", externalId: "R-12" } },
     { id: "T-gone", title: "Link gone", link: { id: "K-gone", webUrl: "https://app.example.com/r/10", applicationName: "Example", externalId: "R-10" } },
   ]);
   await seed("L-out", "Outside", [
@@ -970,8 +973,61 @@ export async function runAdapterWriteChecks(h: AdapterApiHarness): Promise<Recor
       links[0].externalId === "example:r10" && (await index.taskSource(gone))?.external_id === "r10";
   }
   {
-    const r = await adapter("link.update", linkSid("Adopt me"), { external_id: mark("r1"), url: "https://app.example.com/r/a1" });
-    out["adoption with a mark another task holds is refused"] = r?.status === "rejected" && (await index.taskSource(taskSid("Adopt me")))?.external_id === "r9";
+    // sid(1) holds example:a1.
+    const r = await adapter("link.update", linkSid("Adopt two"), { external_id: mark("a1"), url: "https://app.example.com/r/12" });
+    out["adoption with a mark another task holds is refused"] =
+      isRejected(r, "duplicate_link") && (await unowned(taskSid("Adopt two"))) && graphTask("Adopt two")?.links[0].externalId === "R-12";
+  }
+
+  // -- Retries of an adapter create ------------------------------------------------------
+  // The first attempt fails after Graph may have written (a 500 on the link),
+  // so the resend of the same mutation looks for what it made.
+  const sendAgain = async (m: ReturnType<typeof mut>) =>
+    (await send((r) => h.adapterFetch(on, r), minted.token, "adapter-example", [m]))[0];
+  const failedFirst = async (k: number, title: string, id: string) => {
+    const first = mut("task.create", sid(k), { list_id: LIN, title, source_external_id: mark(id), link: link(id) });
+    graph.state.failLinks = true;
+    await sendAgain(first);
+    graph.state.failLinks = false;
+    return first;
+  };
+  const handMade = (id: string, title: string, links: FakeLink[] = []) =>
+    graph.lists.get("L-in")!.set(id, { id, title, status: "notStarted", createdDateTime: new Date(Date.now() + 1000).toISOString(), lastModifiedDateTime: new Date().toISOString(), links });
+  {
+    const first = await failedFirst(30, "Same title", "h1");
+    // The owner types the same to-do by hand before the retry.
+    handMade("T-hand", "Same title");
+    const again = await sendAgain(first);
+    out["a retried adapter create never claims a hand-made task with the same title"] =
+      isRejected(again, "ambiguous_create") && (await index.taskOwner("T-hand")) === null &&
+      (await unowned(sid(30))) && graphTask("Same title")?.links.length === 0;
+  }
+  {
+    const first = await failedFirst(31, "Marked retry", "h2");
+    handMade("T-marked", "Marked retry", [{ id: "K-marked", webUrl: "https://app.example.com/r/h2", applicationName: "Example", externalId: mark("h2") }]);
+    const again = await sendAgain(first);
+    out["a retried create whose task already carries the mark finishes as applied"] =
+      again?.status === "applied" && (await index.taskSource(sid(31)))?.external_id === "h2" &&
+      (await index.taskOwner("T-marked")) === "example" && graphTask("Marked retry")?.links.length === 1;
+  }
+  {
+    // The earlier attempt claimed the mark and posted the link, then lost the
+    // sid's mapping and its response.
+    const first = await failedFirst(32, "Claimed retry", "h3");
+    handMade("T-claimed", "Claimed retry", [{ id: "K-claimed", webUrl: "https://app.example.com/r/h3", applicationName: "Example", externalId: mark("h3") }]);
+    await index.reserveSid("task", sid(32), "T-claimed");
+    await index.claimTaskSource(sid(32), "example", "h3", "T-claimed");
+    await index.forgetCreatedTask(sid(32), "T-claimed");
+    const again = await sendAgain(first);
+    out["a retry after the claim and link succeeded answers applied"] =
+      again?.status === "applied" && (await index.taskOwner("T-claimed")) === "example" && graphTask("Claimed retry")?.links.length === 1;
+  }
+  {
+    const r = await adapter("task.update", sid(5), { completed_at: "2026-11-30" });
+    const clear = await adapter("task.update", sid(5), { completed_at: null });
+    out["adapter completed_at is refused"] = isRejected(r, "invalid_field:completed_at") && isRejected(clear, "invalid_field:completed_at");
+    const k = await adapter("link.create", sid(40), { task_id: sid(5), url: "https://elsewhere.example.org/x" });
+    out["adapter link.create outside link_pattern is invalid"] = isRejected(k, "invalid_field:url") && graphTask("No link")?.links.length === 0;
   }
 
   // -- Comments ----------------------------------------------------------------------
