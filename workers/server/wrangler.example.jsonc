@@ -120,6 +120,8 @@
     // "standalone" (the index is). Read once, on an empty index; after that the stored value wins,
     // and a different value here stops sync and fails /health with sync_source_mismatch.
     "SYNC_SOURCE": "graph",
+    // The adapters this server knows: a JSON array of { "id", "name", "icon", "link_pattern" }. Off when empty.
+    "ADAPTERS": "",
     // Cloudflare Access team domain, `<team>.cloudflareaccess.com`. Access checks are off when empty; set with ACCESS_AUD.
     "ACCESS_TEAM_DOMAIN": "",
     // Audience (AUD) tag of the Access application. Off when empty.

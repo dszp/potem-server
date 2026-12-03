@@ -46,6 +46,8 @@ import {
   type SyncStatusReport,
 } from "./sql";
 import { applyMigrations, seedAppSettings } from "./migrations";
+import { isAdapterId, isAdapterState, type AdapterStateName } from "../adapters/registry";
+import { hashCredential, hashesEqual, isCredentialHash, looksLikeCredential, newCredential } from "../adapters/credentials";
 import { parseSyncSource, type SyncSource } from "./sync-source";
 import {
   bareDate,
@@ -449,12 +451,146 @@ export class IndexCore implements TokenProvider {
     return { epoch, reauth };
   }
 
-  // Invalidate every outstanding MCP grant. Returns the new epoch.
+  // Invalidate every outstanding MCP grant and every adapter credential (the
+  // revoke_all_connections tool). Adapter scope and state stay, so an adapter
+  // is re-enabled with a new credential rather than set up again. Returns the
+  // new epoch.
   async revokeAllGrants(): Promise<string> {
     const epoch = await this.#newEpoch();
+    this.#sql.exec("DELETE FROM adapter_credentials");
     log.warn("mcp_grants_revoked", {});
     this.#notifier?.closeAll("revoked");
     return epoch;
+  }
+
+  // -- Adapters (packages/core/adapters) ---------------------------------------
+  // A credential is minted and handed to the adapter first, and committed only
+  // once the adapter has accepted it, so a failed hand-over leaves the old
+  // credential working. Only the token's SHA-256 is stored.
+
+  async mintAdapterCredential(id: string): Promise<{ token: string; pendingHash: string }> {
+    requireAdapterId(id);
+    const { token, hash } = await newCredential();
+    return { token, pendingHash: hash };
+  }
+
+  async commitAdapterCredential(id: string, pendingHash: string): Promise<void> {
+    requireAdapterId(id);
+    if (!isCredentialHash(pendingHash)) throw new Error("adapter_credential_invalid_hash");
+    this.#sql.exec(
+      `INSERT INTO adapter_credentials (adapter_id, hash, created_ms) VALUES (?, ?, ?)
+         ON CONFLICT (adapter_id) DO UPDATE SET hash = excluded.hash, created_ms = excluded.created_ms`,
+      id,
+      pendingHash,
+      Date.now(),
+    );
+  }
+
+  // The adapter a token belongs to, or null. Every stored hash is compared in
+  // full, so the answer's timing doesn't depend on which one matched.
+  async adapterForCredential(token: string): Promise<string | null> {
+    if (!looksLikeCredential(token)) return null;
+    const hash = await hashCredential(token);
+    let found: string | null = null;
+    for (const row of this.#sql.exec<{ adapter_id: string; hash: string }>("SELECT adapter_id, hash FROM adapter_credentials").toArray()) {
+      if (hashesEqual(row.hash, hash)) found = row.adapter_id;
+    }
+    return found;
+  }
+
+  async deleteAdapterCredential(id: string): Promise<void> {
+    this.#sql.exec("DELETE FROM adapter_credentials WHERE adapter_id = ?", id);
+  }
+
+  async adapterScope(id: string): Promise<{ list_sid: string; created_by_adapter: boolean }[]> {
+    return this.#sql
+      .exec<{ list_sid: string; created_by_adapter: number }>(
+        "SELECT list_sid, created_by_adapter FROM adapter_scopes WHERE adapter_id = ? ORDER BY list_sid",
+        id,
+      )
+      .toArray()
+      .map((r) => ({ list_sid: r.list_sid, created_by_adapter: r.created_by_adapter === 1 }));
+  }
+
+  // Lists the owner put in scope. A list already in scope keeps its row, so a
+  // list the adapter created stays marked as its own.
+  async addAdapterScope(id: string, listSids: string[]): Promise<void> {
+    requireAdapterId(id);
+    this.#transact(() => {
+      for (const sid of listSids) {
+        this.#sql.exec(
+          "INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 0)",
+          id,
+          sid.toLowerCase(),
+        );
+      }
+    });
+  }
+
+  async removeAdapterScope(id: string, listSids: string[]): Promise<void> {
+    this.#transact(() => {
+      for (const sid of listSids) {
+        this.#sql.exec("DELETE FROM adapter_scopes WHERE adapter_id = ? AND list_sid = ?", id, sid.toLowerCase());
+      }
+    });
+  }
+
+  // Only the adapter's own list.create calls this, once the list is made: it
+  // joins the adapter's scope as one it made. A list already in scope keeps
+  // its row as it is, so this can never mark the owner's list as the adapter's.
+  async markListCreatedByAdapter(id: string, listSid: string): Promise<void> {
+    requireAdapterId(id);
+    this.#sql.exec(
+      "INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 1)",
+      id,
+      listSid.toLowerCase(),
+    );
+  }
+
+  async setAdapterState(id: string, s: { state: AdapterStateName; synced_fields: string[] }): Promise<void> {
+    requireAdapterId(id);
+    if (!isAdapterState(s.state)) throw new Error("adapter_state_invalid");
+    if (!Array.isArray(s.synced_fields) || !s.synced_fields.every((f) => typeof f === "string")) {
+      throw new Error("adapter_synced_fields_invalid");
+    }
+    this.#sql.exec(
+      `INSERT INTO adapter_state (adapter_id, state, synced_fields) VALUES (?, ?, ?)
+         ON CONFLICT (adapter_id) DO UPDATE SET state = excluded.state, synced_fields = excluded.synced_fields`,
+      id,
+      s.state,
+      JSON.stringify(s.synced_fields),
+    );
+  }
+
+  async adapterStates(): Promise<{ id: string; state: AdapterStateName; synced_fields: string[] }[]> {
+    return this.#sql
+      .exec<{ adapter_id: string; state: string; synced_fields: string }>(
+        "SELECT adapter_id, state, synced_fields FROM adapter_state ORDER BY adapter_id",
+      )
+      .toArray()
+      .map((r) => ({ id: r.adapter_id, state: r.state as AdapterStateName, synced_fields: JSON.parse(r.synced_fields) as string[] }));
+  }
+
+  // Everything the server holds for one adapter.
+  async deleteAdapter(id: string): Promise<void> {
+    this.#transact(() => {
+      // Migration v16 adds task_source, whose rows for this adapter go here too.
+      for (const table of ["adapter_credentials", "adapter_scopes", "adapter_state"]) {
+        this.#sql.exec(`DELETE FROM ${table} WHERE adapter_id = ?`, id);
+      }
+    });
+  }
+
+  // Every adapter id with a row in any adapter table, including one no longer in ADAPTERS.
+  #storedAdapterIds(): string[] {
+    return this.#sql
+      .exec<{ adapter_id: string }>(
+        `SELECT adapter_id FROM adapter_credentials
+         UNION SELECT adapter_id FROM adapter_scopes
+         UNION SELECT adapter_id FROM adapter_state`,
+      )
+      .toArray()
+      .map((r) => r.adapter_id);
   }
 
   async markReauthRequired(reason: string, claims?: string): Promise<void> {
@@ -2329,33 +2465,51 @@ export class IndexCore implements TokenProvider {
 
   // Claims a mutation id. `done` returns the stored result (a retry); a live
   // `pending` row means another request is running it now; an expired one is
-  // taken over.
+  // taken over. `conflict`: the id was first sent by another caller (an
+  // adapter versus the owner, or another adapter), or with another op or sid
+  // (`claim`); the stored row is left as it is.
   mutationBegin(
     id: string,
     principal: string,
     nowMs: number,
     leaseMs: number,
-  ): { state: "new"; prior_at_ms?: number } | { state: "done"; result: unknown } | { state: "leased" } {
+    claim?: { op: string; sid: string },
+  ): { state: "new"; prior_at_ms?: number } | { state: "done"; result: unknown } | { state: "leased" } | { state: "conflict" } {
     return this.#transact(() => {
       const row = this.#sql
-        .exec<{ state: string; result_json: string | null; lease_until: number | null; at_ms: number }>(
-          "SELECT state, result_json, lease_until, at_ms FROM applied_mutations WHERE mutation_id = ?",
+        .exec<{
+          state: string;
+          result_json: string | null;
+          lease_until: number | null;
+          at_ms: number;
+          principal: string | null;
+          op: string | null;
+          sid: string | null;
+        }>(
+          "SELECT state, result_json, lease_until, at_ms, principal, op, sid FROM applied_mutations WHERE mutation_id = ?",
           id,
         )
         .toArray()[0];
+      if (row) {
+        const otherCaller = callerOf(row.principal) !== callerOf(principal);
+        const otherTarget = claim !== undefined && ((row.op !== null && row.op !== claim.op) || (row.sid !== null && row.sid !== claim.sid));
+        if (otherCaller || otherTarget) return { state: "conflict" as const };
+      }
       if (row?.state === "done") return { state: "done" as const, result: JSON.parse(row.result_json ?? "null") };
       if (row && (row.lease_until ?? 0) > nowMs) return { state: "leased" as const };
       // A pending row whose lease is free is an earlier attempt that may have
       // written (released as ambiguous, or crashed): keep its first at_ms and
       // hand it to the caller.
       this.#sql.exec(
-        `INSERT INTO applied_mutations (mutation_id, state, principal, lease_until, at_ms) VALUES (?, 'pending', ?, ?, ?)
+        `INSERT INTO applied_mutations (mutation_id, state, principal, lease_until, at_ms, op, sid) VALUES (?, 'pending', ?, ?, ?, ?, ?)
          ON CONFLICT(mutation_id) DO UPDATE SET state = 'pending', principal = excluded.principal,
-           lease_until = excluded.lease_until`,
+           lease_until = excluded.lease_until, op = COALESCE(op, excluded.op), sid = COALESCE(sid, excluded.sid)`,
         id,
         principal,
         nowMs + leaseMs,
         nowMs,
+        claim?.op ?? null,
+        claim?.sid ?? null,
       );
       return row ? { state: "new" as const, prior_at_ms: row.at_ms } : { state: "new" as const };
     });
@@ -3133,6 +3287,9 @@ export class IndexCore implements TokenProvider {
     this.#sql.exec("DELETE FROM lists");
     this.#sql.exec("DELETE FROM sync_state");
     this.#sql.exec("DELETE FROM subscriptions");
+    // The adapters wrote into the old owner's lists with credentials the old
+    // owner enabled; the new owner sets them up again.
+    for (const id of this.#storedAdapterIds()) await this.deleteAdapter(id);
     // A different owner: no client may continue from a cursor into the old
     // owner's data. Drop the change log and stable IDs (the deletes above
     // logged tombstones) and replace the epoch.
@@ -4135,6 +4292,19 @@ const CLOCKED: Record<string, { table: string; key: string; fields: Record<strin
   step: { table: "checklist_items", key: "item_id", fields: { title: ["display_name"], checked: ["is_checked"] } },
   link: { table: "linked_resources", key: "link_id", fields: { url: ["web_url"], title: ["display_name"] } },
 };
+
+function requireAdapterId(id: string): void {
+  if (!isAdapterId(id)) throw new Error("adapter_id_invalid");
+}
+
+// Who a mutation's principal is, for telling callers apart: each adapter
+// (`adapter:<id>`), or the owner. Every other principal is the owner's: the
+// server has one user, and the owner's principal changes form between grants
+// (`iss|sub`, or the address for a grant from before the principal stamp), so
+// an honest retry from a newer grant must still find its own row.
+function callerOf(principal: string | null): string {
+  return principal?.startsWith("adapter:") ? principal : "owner";
+}
 
 // Every public method — the RPC surface the Cloudflare shell delegates and
 // core callers use via ownerIndex(). bootstrap() is host lifecycle, not surface.

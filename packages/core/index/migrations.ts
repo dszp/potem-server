@@ -739,6 +739,45 @@ const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 15,
+    apply: (sql) => {
+      // Adapters (packages/core/adapters). One credential per adapter, stored
+      // as the SHA-256 of the token only; the lists each adapter may write
+      // (created_by_adapter marks a list the adapter's own list.create made);
+      // and each adapter's state as the settings screen shows it.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS adapter_credentials (
+          adapter_id TEXT PRIMARY KEY,
+          hash       TEXT NOT NULL,
+          created_ms INTEGER NOT NULL
+        )
+      `);
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS adapter_scopes (
+          adapter_id         TEXT NOT NULL,
+          list_sid           TEXT NOT NULL,
+          created_by_adapter INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (adapter_id, list_sid)
+        )
+      `);
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS adapter_state (
+          adapter_id    TEXT PRIMARY KEY,
+          state         TEXT NOT NULL,
+          synced_fields TEXT NOT NULL DEFAULT '[]'
+        )
+      `);
+      // A mutation id is bound to the op and sid it was first sent with, so a
+      // replay of the id with another op, another sid or by another caller is
+      // refused rather than answered with the stored result. Rows from before
+      // have NULL here and are matched on principal alone.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(applied_mutations)").toArray().map((c) => c.name);
+      for (const col of ["op", "sid"]) {
+        if (!cols.includes(col)) sql.exec(`ALTER TABLE applied_mutations ADD COLUMN ${col} TEXT`);
+      }
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in

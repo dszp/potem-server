@@ -13,6 +13,7 @@ import type { Props } from "@potem/core/types";
 import { clientStamp, sameStamp } from "@potem/core/auth/client-stamp";
 import { authHandler, isAuthUiPath, type ProviderEnv } from "./auth-handler";
 import { accessRefusalResponse, checkAccess } from "@potem/core/auth/access";
+import { refusePublicAdapterToken } from "@potem/core/adapters/auth";
 import {
   APP_SIGNIN_PATH,
   HANDOFF_PROP,
@@ -148,6 +149,7 @@ const resourceMetadataPath = (path: string) => `/.well-known/oauth-protected-res
 //
 //   /authorize, /auth/*                our authorization flow (auth-handler.ts)
 //   /mcp[/…] and its metadata          the /mcp resource server → grant gate → MCP
+//   /api/v1[/…] with a pad_ bearer     401: adapter credentials work only at the adapter entry
 //   GET /api/v1/sync/info, no bearer   public probe: { server_id } only
 //   /api/v1[/…] and its metadata       the /api/v1 resource server → core/api router
 //   anything else                      the authorization server: AS metadata,
@@ -227,6 +229,7 @@ export function oauthFront<E>(opts: {
     // With Cloudflare Access configured, the upgrade must also carry a valid
     // Access token, as every /api/v1 request must.
     async authorizeSocket(headers: Headers, env: E): Promise<{ exp: number } | null> {
+      if (refusePublicAdapterToken(headers)) return null;
       const access = await checkAccess(headers, toAppEnv(env), { cookie: false, path: SOCKET_PATH });
       if (access.state === "refused") return null;
       const m = /^Bearer\s+(\S+)$/i.exec(headers.get("authorization") ?? "");
@@ -248,6 +251,13 @@ export function oauthFront<E>(opts: {
       if (path === APP_SIGNIN_PATH) {
         const res = await handleAppSignin(req, toAppEnv(env), origin);
         if (res) return res;
+      }
+      // An adapter credential is refused here, from the header alone, before
+      // Access, the resource server or the index: it is good only at the
+      // adapter entry (core/adapters/auth.ts), which nothing public reaches.
+      if (under(path, API_PATH)) {
+        const refused = refusePublicAdapterToken(req.headers);
+        if (refused) return refused;
       }
       // Cloudflare Access, when configured, gates every /api/v1 path before
       // anything else runs: the anonymous info probe, every route (including

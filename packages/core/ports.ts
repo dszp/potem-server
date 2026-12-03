@@ -93,6 +93,9 @@ export interface AppEnv {
   // "graph" (default) or "standalone"; seeds an empty index once, see index/sync-source.ts.
   SYNC_SOURCE?: string;
   CHECKLIST_SCAN_MAX_TASKS_PER_CYCLE?: string;
+  // Optional: the adapters this server knows, a JSON array (core/adapters/registry.ts).
+  // Empty or unset turns every adapter path off.
+  ADAPTERS?: string;
   MS_TENANT_ID: string;
   MS_CLIENT_ID: string;
   MS_CLIENT_SECRET: string;
