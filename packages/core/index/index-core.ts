@@ -47,6 +47,7 @@ import {
 } from "./sql";
 import { applyMigrations, seedAppSettings } from "./migrations";
 import { isAdapterId, isAdapterState, type AdapterStateName } from "../adapters/registry";
+import { parseMark } from "../adapters/mark";
 import { hashCredential, hashesEqual, isCredentialHash, looksLikeCredential, newCredential } from "../adapters/credentials";
 import { capComments, type SourceComment } from "../adapters/comments";
 import { cutGraphBody } from "../adapters/comments-body";
@@ -618,6 +619,10 @@ export class IndexCore implements TokenProvider {
 
   async setAdapterState(id: string, s: { state: AdapterStateName; synced_fields: string[] }): Promise<void> {
     requireAdapterId(id);
+    this.#writeAdapterState(id, s);
+  }
+
+  #writeAdapterState(id: string, s: { state: AdapterStateName; synced_fields: string[] }): void {
     if (!isAdapterState(s.state)) throw new Error("adapter_state_invalid");
     if (!Array.isArray(s.synced_fields) || !s.synced_fields.every((f) => typeof f === "string")) {
       throw new Error("adapter_synced_fields_invalid");
@@ -708,23 +713,50 @@ export class IndexCore implements TokenProvider {
   // What GET /adapter/self reports beside the adapter's state: the tasks its
   // feed carries whose steps, links and attachments the server hasn't read
   // yet, and the look-alikes: tasks in its scope lists whose link carries its
-  // mark (`<id>:<1 to 200 characters>`) but that no adapter owns.
+  // mark (parseMark, the one grammar) but that no adapter owns. The SQL walks
+  // from the scope and keeps only links with the adapter's prefix.
   adapterSelfStatus(id: string): { backfill_remaining: number; look_alike: number } {
-    const lookAlike = this.#sql
-      .exec<{ n: number }>(
-        `SELECT count(DISTINCT t.task_id) AS n
-           FROM tasks t
+    const rows = this.#sql
+      .exec<{ task_id: string; external_id: string }>(
+        `SELECT t.task_id, r.external_id
+           FROM adapter_scopes sc
+           JOIN entity_map lm ON lm.kind = 'list' AND lower(lm.sid) = sc.list_sid
+           JOIN tasks t ON t.list_id = lm.graph_id
            JOIN linked_resources r ON r.task_id = t.task_id
-           JOIN entity_map lm ON lm.kind = 'list' AND lm.graph_id = t.list_id
            JOIN entity_map tm ON tm.kind = 'task' AND tm.graph_id = t.task_id
-          WHERE lower(lm.sid) IN (SELECT list_sid FROM adapter_scopes WHERE adapter_id = ?)
+          WHERE sc.adapter_id = ?
             AND substr(r.external_id, 1, length(?) + 1) = ? || ':'
-            AND length(r.external_id) BETWEEN length(?) + 2 AND length(?) + 201
             AND NOT EXISTS (SELECT 1 FROM task_source s WHERE s.task_sid = tm.sid)`,
-        id, id, id, id, id,
+        id, id, id,
       )
-      .one().n;
+      .toArray();
+    const lookAlike = new Set(rows.filter((r) => parseMark(r.external_id)?.adapter === id).map((r) => r.task_id)).size;
     return { backfill_remaining: backfillRemaining(this.#sql, id), look_alike: lookAlike };
+  }
+
+  // PUT /adapter/self: the adapter's own report, in one transaction. Refused
+  // while an enable is waiting on the adapter (and isn't yet stale): the
+  // report would end it, and the enable's credential, already in the
+  // adapter's hands, would never be committed.
+  async reportAdapterSelf(
+    id: string,
+    s: { state: AdapterStateName; synced_fields: string[] },
+    staleAfterMs: number,
+  ): Promise<{ ok: true } | { ok: false; state: AdapterStateName }> {
+    requireAdapterId(id);
+    return this.#transact(() => {
+      const row = this.#sql
+        .exec<{ enable_started_ms: number | null }>(
+          "SELECT enable_started_ms FROM adapter_state WHERE adapter_id = ? AND state = 'enabling'",
+          id,
+        )
+        .toArray()[0];
+      if (row?.enable_started_ms != null && row.enable_started_ms > Date.now() - staleAfterMs) {
+        return { ok: false as const, state: "enabling" as const };
+      }
+      this.#writeAdapterState(id, s);
+      return { ok: true as const };
+    });
   }
 
   // The enable in progress, or null.

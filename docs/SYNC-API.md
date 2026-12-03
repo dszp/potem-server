@@ -1334,6 +1334,15 @@ isn't kept.
 Every other action reaches the adapter whatever the state, so the owner can `pause` or
 `remove` an adapter that is stuck in `enabling`.
 
+When the adapter can't answer a `remove` (503 `adapter_unavailable` or 502
+`adapter_bad_response`), the owner can still remove it from the server. To do so, send
+the body `{ "confirm": "<name>" }`, with the adapter's `name` from `ADAPTERS`. The server
+then deletes what it holds for the adapter: its credential, scope, ownership rows,
+remembered form and state. It answers 200 `{ "removed": "server_only" }`. The tasks and
+lists stay. The adapter's own copy of its credential and settings isn't touched, but
+the credential no longer opens anything on the server. Without a matching `confirm`, or
+when the adapter answers, the owner gets the usual answer.
+
 #### `GET /api/v1/adapter/self`
 
 Answers the adapter's own state and what it needs to know before it writes:
@@ -1357,14 +1366,17 @@ that no adapter owns (section 5.7).
 #### `PUT /api/v1/adapter/self`
 
 The adapter reports its state as `{ "state", "synced_fields", "removed"? }`, where
-`removed` is optional. `state` is
-one of the six states. `synced_fields` lists the fields it keeps in step, each at most
-once, from `title`, `body`, `due` and `status`. Any other key or value is
-400 `bad_self`, and a body over 16 KiB is 413 `body_too_large`. A report the server accepts
-answers 204.
+`removed` is optional. `state` is one of the six states other than `enabling`, which
+only the server's `enable` enters. `synced_fields` lists the fields it keeps in step,
+each at most once, from `title`, `body`, `due` and `status`. Any other key or value is
+400 `bad_self`, and a body over 16 KiB is 413 `body_too_large`. A report the server
+accepts answers 204.
 
-A report of any state other than `enabling` ends an enable in progress. To finish a
-remove, the adapter sends `{ "state": "off", "synced_fields": [], "removed": true }`.
+While an `enable` waits on the adapter, a report is 409 `invalid_state` with `state`
+`enabling`. The adapter reports again after it has answered the enable. An enable cut
+off for over 30 seconds no longer blocks a report.
+
+To finish a remove, the adapter sends `{ "state": "off", "synced_fields": [], "removed": true }`.
 The server then deletes everything it holds for the adapter: its scope, its ownership
 rows, its remembered form, its state and its credential. `removed: true` with another
 state is 400 `bad_self`.

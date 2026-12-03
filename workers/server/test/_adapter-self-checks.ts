@@ -15,7 +15,7 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
   const out: Record<string, boolean> = {};
   stubMicrosoft("test-owner@example.com");
   const seen: Request[] = [];
-  let answer: () => Response = () => Response.json({ ok: true });
+  let answer: () => Response | Promise<Response> = () => Response.json({ ok: true });
   const transport: AdapterTransport = async (_id, req) => {
     seen.push(req);
     return answer();
@@ -36,6 +36,7 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
     ["ST3", "SL2", "example:3"], // marked but outside scope
     ["ST4", "SL1", "other_one:4"], // another adapter's prefix
     ["ST5", "SL1", "examplex:5"], // a longer id that starts the same
+    ["ST6", "SL1", "example:6\nx"], // not a mark: the tail holds a newline
   ] as const) {
     await index.upsertTask(task(t), list);
     await index.upsertLinkedResource(t, list, link(`K${t}`, ext));
@@ -103,6 +104,7 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
       (await putSelf({ state: "active", synced_fields: [], extra: 1 })).status,
       (await putSelf({ state: "active", synced_fields: [], removed: "yes" })).status,
       (await putSelf("active")).status,
+      (await putSelf({ state: "enabling", synced_fields: [] })).status,
     ];
     const st = await stateOf();
     out["self route rejects an unknown state or field"] =
@@ -127,6 +129,24 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
       reported.status === 204 &&
       (await stateOf())?.state === "active" &&
       (await index.adapterEnableInProgress("example")) === null;
+
+    // A report that arrives while an enable waits on the adapter is refused, and the enable commits.
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+    let during: Response | undefined;
+    answer = async () => {
+      // The credential the adapter holds from the enable above.
+      during = await putSelf({ state: "active", synced_fields: [] }, token);
+      return Response.json({ ok: true });
+    };
+    seen.length = 0;
+    const enabledAgain = await asOwner("/adapters/example/actions/enable", { method: "POST" });
+    const fresh = seen[0]?.headers.get("x-potem-adapter-credential") ?? "";
+    answer = () => Response.json({ ok: true });
+    out["a self-report during an uncommitted enable is refused and the enable still commits"] =
+      during?.status === 409 &&
+      ((await during.json()) as { error?: string; state?: string }).state === "enabling" &&
+      enabledAgain.status === 200 &&
+      (await index.adapterForCredential(fresh)) === "example";
 
     // The owner's way out of enabling: pause and remove reach the adapter whatever the state.
     await index.setAdapterState("example", { state: "enabling", synced_fields: [] });
@@ -173,6 +193,75 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
       (await index.adapterListRefPaths("example")) === null &&
       (await index.adapterForCredential(minted.token)) === null &&
       (await stateOf()) === undefined;
+  }
+
+  // -- remove when the adapter can't answer ----------------------------------------------
+  {
+    const seed = async () => {
+      await index.addAdapterScope("example", [L1]);
+      await index.claimTaskSource(T2, "example", "2", "ST2");
+      await index.rememberAdapterListRefPaths("example", ["personal.todos"]);
+      await index.setAdapterState("example", { state: "active", synced_fields: ["title"] });
+      const c = await index.mintAdapterCredential("example");
+      await index.commitAdapterCredential("example", c.pendingHash);
+      return c.token;
+    };
+    const intact = async (token: string) =>
+      (await index.adapterScope("example")).length === 1 &&
+      (await index.taskSource(T2)) !== null &&
+      (await index.adapterListRefPaths("example")) !== null &&
+      (await index.adapterForCredential(token)) === "example";
+    const cleared = async (token: string) => {
+      const all = await index.syncChanges({ scope: "all" });
+      const stillThere =
+        all.ok &&
+        all.page.changes.some((c) => c.id === T2 && !c.deleted) &&
+        all.page.changes.some((c) => c.id === L1 && !c.deleted);
+      return (
+        stillThere &&
+        (await index.adapterScope("example")).length === 0 &&
+        (await index.taskSource(T2)) === null &&
+        (await index.adapterListRefPaths("example")) === null &&
+        (await index.adapterForCredential(token)) === null
+      );
+    };
+    const remove = (body?: unknown) =>
+      asOwner("/adapters/example/actions/remove", {
+        method: "POST",
+        ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+      });
+
+    let token = await seed();
+    const unreachable = () => {
+      throw new Error("unreachable");
+    };
+    answer = unreachable;
+    const statuses = [
+      (await remove()).status,
+      (await remove({ confirm: "example" })).status,
+      (await remove({ confirm: "Other" })).status,
+    ];
+    out["remove with the adapter unreachable and without a matching confirm changes nothing"] =
+      statuses.every((s) => s === 503) && (await intact(token));
+
+    const gone = await remove({ confirm: "Example" });
+    const goneBody = (await gone.json()) as { removed?: string };
+    const unreachableCleared = gone.status === 200 && goneBody.removed === "server_only" && (await cleared(token));
+    token = await seed();
+    answer = () => new Response("oops", { status: 500 });
+    const bad = await remove({ confirm: "Example" });
+    out["remove with the adapter unreachable and a matching confirm clears scope, sources and credential"] =
+      unreachableCleared && bad.status === 200 && (await cleared(token));
+
+    token = await seed();
+    const answered: number[] = [];
+    for (const a of [() => Response.json({ ok: true }), () => Response.json({ error: "busy" }, { status: 409 })]) {
+      answer = a;
+      answered.push((await remove({ confirm: "Example" })).status);
+    }
+    out["remove with the adapter answering never takes the server-only path"] =
+      answered.join() === "200,409" && (await intact(token));
+    answer = () => Response.json({ ok: true });
   }
 
   return out;

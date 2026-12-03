@@ -187,6 +187,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   commitAdapterEnable(...a: Parameters<IndexCore["commitAdapterEnable"]>) { return this.#core.commitAdapterEnable(...a); }
   adapterEnableInProgress(...a: Parameters<IndexCore["adapterEnableInProgress"]>) { return this.#core.adapterEnableInProgress(...a); }
   adapterSelfStatus(...a: Parameters<IndexCore["adapterSelfStatus"]>) { return this.#core.adapterSelfStatus(...a); }
+  reportAdapterSelf(...a: Parameters<IndexCore["reportAdapterSelf"]>) { return this.#core.reportAdapterSelf(...a); }
   abortAdapterEnable(...a: Parameters<IndexCore["abortAdapterEnable"]>) { return this.#core.abortAdapterEnable(...a); }
   deleteAdapter(...a: Parameters<IndexCore["deleteAdapter"]>) { return this.#core.deleteAdapter(...a); }
   adapterListChoices(...a: Parameters<IndexCore["adapterListChoices"]>) { return this.#core.adapterListChoices(...a); }

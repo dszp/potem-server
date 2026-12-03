@@ -52,6 +52,7 @@ const unavailable = (): AdapterAnswer => ({
 const badResponse = (): AdapterAnswer => ({ kind: "failed", response: json({ error: "adapter_bad_response" }, 502) });
 const forbidden = () => json({ error: "adapter_forbidden" }, 403);
 const notFound = () => json({ error: "not_found" }, 404);
+const noContent = () => new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 const saved = (r: AdapterAnswer) => r.kind === "answer" && (r.status === 200 || r.status === 204);
 
 export interface AdapterSummary {
@@ -138,7 +139,8 @@ export async function putAdapterSelf(req: Request, env: AppEnv, caller: Caller):
   const extra = Object.keys(body).filter((k) => !SELF_KEYS.has(k));
   if (extra.length) return bad(`unknown keys: ${extra.join(", ")}`);
   const { state, synced_fields, removed } = body as Record<string, unknown>;
-  if (!isAdapterState(state)) return bad("state");
+  // Only the server's enable enters enabling.
+  if (!isAdapterState(state) || state === "enabling") return bad("state");
   if (
     !Array.isArray(synced_fields) ||
     !synced_fields.every((f) => (SELF_SYNCED_FIELDS as readonly unknown[]).includes(f)) ||
@@ -151,10 +153,11 @@ export async function putAdapterSelf(req: Request, env: AppEnv, caller: Caller):
   if (removed) {
     if (state !== "off") return bad("removed needs state off");
     await index.deleteAdapter(caller.adapterId);
-    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+    return noContent();
   }
-  await index.setAdapterState(caller.adapterId, { state, synced_fields: synced_fields as string[] });
-  return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  const reported = await index.reportAdapterSelf(caller.adapterId, { state, synced_fields: synced_fields as string[] }, ENABLE_STALE_MS);
+  if (!reported.ok) return json({ error: "invalid_state", state: reported.state }, 409);
+  return noContent();
 }
 
 // The relay's deadline for one adapter call; tests shorten it.
@@ -179,6 +182,19 @@ export async function adapterAction(
   if (body instanceof Response) return body;
   const forward = (headers: Record<string, string> = {}) =>
     callAdapter(env.adapterTransport, adapter.id, adapterRequest(`/actions/${action}`, req, body, headers), opts.timeoutMs);
+  if (action === "remove") {
+    const result = await forward();
+    // The owner's way out when the adapter can't answer: with the adapter's
+    // name typed as confirm, the server forgets the adapter on its own. Tasks
+    // and lists stay; the adapter's own copy of its credential and settings
+    // isn't reached, and the credential no longer opens anything.
+    if (result.kind === "failed" && confirmsName(body, adapter.name)) {
+      await ownerIndex(env).deleteAdapter(adapter.id);
+      log.warn("adapter_removed_server_only", { adapter: adapter.id });
+      return json({ removed: "server_only" });
+    }
+    return answer(result);
+  }
   if (action !== "enable") return answer(await forward());
 
   // enable: only from off or error, moved to enabling in one step so two
@@ -210,6 +226,17 @@ export async function adapterAction(
     return json({ error: "invalid_state", state: "enabling" }, 409);
   }
   return answer(result);
+}
+
+// Whether the owner's body is a JSON object whose `confirm` is `name`.
+function confirmsName(body: Uint8Array<ArrayBuffer> | null, name: string): boolean {
+  if (!body) return false;
+  try {
+    const v = JSON.parse(new TextDecoder().decode(body)) as unknown;
+    return typeof v === "object" && v !== null && (v as { confirm?: unknown }).confirm === name;
+  } catch {
+    return false;
+  }
 }
 
 // GET /api/v1/adapters/{id}/settings.
@@ -384,6 +411,6 @@ async function readAnswer(id: string, res: Response): Promise<AdapterAnswer> {
 // Cache-Control: no-store).
 function answer(result: AdapterAnswer): Response {
   if (result.kind === "failed") return result.response;
-  if (result.status === 204) return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  if (result.status === 204) return noContent();
   return json(result.body, result.status);
 }
