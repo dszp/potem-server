@@ -165,7 +165,8 @@ async function taskBySid(rawSid: string, env: AppEnv, caller: Caller): Promise<R
   const task = await index.syncTask(sid);
   if (task && caller.kind === "adapter") {
     const scope = await index.adapterScope(caller.adapterId);
-    if (!scope.some((s) => s.list_sid === task.data.list_id)) return error("not_found", 404);
+    const list = task.data.list_id?.toLowerCase();
+    if (!scope.some((s) => s.list_sid.toLowerCase() === list)) return error("not_found", 404);
   }
   return task ? json({ kind: "task", ...task }) : error("not_found", 404);
 }

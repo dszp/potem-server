@@ -999,7 +999,7 @@ per-mutation results are what the app acts on.
 |---|---|---|
 | `applied` | Written to Graph and the mirror. `superseded_fields` lists fields skipped because a newer edit already set them (section 6). | Drop from the queue. |
 | `duplicate` | This `id` was already applied. The stored result is returned. | Drop from the queue. |
-| `rejected` | Will never succeed: validation error, unknown `sid`, entity deleted, or `list_excluded` (it touches an excluded list, section 1.2). `error` names the reason. | Drop, and revert the local change by pulling. |
+| `rejected` | Will never succeed: validation error, unknown `sid`, entity deleted, `list_excluded` (it touches an excluded list, section 1.2), or `mutation_id_conflict` (this `id` was already used by another caller, or for another `op` or `sid`; section 5.4). `error` names the reason. | Drop, and revert the local change by pulling. |
 | `failed` | Not applied. `retry: true` for throttling or Graph outages; `false` otherwise. | Retry later if `retry`, else treat as rejected. |
 | `skipped` | An earlier mutation in this batch for the same entity failed, so this one wasn't tried. | Retry with the batch. |
 
@@ -1016,12 +1016,17 @@ CREATE TABLE applied_mutations (
   state       TEXT NOT NULL,      -- 'pending' | 'done'
   result_json TEXT,
   principal   TEXT NOT NULL,      -- who sent it (section 15.2); "edited by" for sharing
-  at_ms       INTEGER NOT NULL
+  at_ms       INTEGER NOT NULL,
+  op          TEXT,               -- the op and sid the id was first sent with
+  sid         TEXT
 );
 ```
 
 1. Before any Graph call, the server inserts the mutation as `pending`. If the row is
-   already `done`, it returns the stored result as `duplicate`.
+   already `done`, it returns the stored result as `duplicate`. An `id` already used
+   by another caller (an adapter versus the owner's apps, or another adapter), or with
+   another `op` or `sid`, is `rejected` with `mutation_id_conflict` instead, and the
+   stored row is left as it is. All the owner's apps count as one caller.
 2. After the Graph call and the mirror write, it stores the result and marks the row
    `done`, in the same SQLite transaction as the mirror write.
 3. Rows are kept for 30 days, longer than the app keeps an unsent edit.

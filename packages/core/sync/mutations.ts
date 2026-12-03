@@ -130,10 +130,13 @@ export interface MutationStore {
   // `prior_at_ms` is set when an earlier attempt of this id may have written
   // to Graph (it was released as ambiguous, or its lease ran out): the time it
   // first began.
-  mutationBegin(id: string, principal: string, nowMs: number, leaseMs: number): Promise<
+  // `claim`: the op and sid the id is sent with. `conflict` when the id was
+  // first sent by another caller or with another op or sid (section 5.4).
+  mutationBegin(id: string, principal: string, nowMs: number, leaseMs: number, claim?: { op: string; sid: string }): Promise<
     | { state: "new"; prior_at_ms?: number }
     | { state: "done"; result: unknown }
     | { state: "leased" }
+    | { state: "conflict" }
   >;
   mutationFinish(
     id: string,
@@ -173,13 +176,16 @@ export type ExecOutcome =
 export type Executor = (input: ExecInput) => Promise<ExecOutcome>;
 
 // What a caller other than the owner may do (an adapter: adapters/scope.ts).
-// `refuse` runs on each valid mutation before anything is resolved or
-// written, and its error is the mutation's `rejected` result. `applied` runs
-// after a mutation applied, and again when a retry finds it already applied,
-// so the follow-up it does must be safe to repeat.
+// `refuse` runs on each valid mutation the caller hasn't already had answered,
+// before anything is resolved or written, and its error is the mutation's
+// `rejected` result. `retry` is set when an earlier attempt of this same
+// mutation (same caller, op and sid) may have written. `created` runs when
+// this mutation's create made the entity: after the executor created it, or on
+// a retry whose earlier attempt did. Never for a duplicate (the stored result
+// is only reported) or a create whose sid was already someone else's.
 export interface CallerRules {
-  refuse(m: MutationIn): Promise<string | null>;
-  applied(m: MutationIn): Promise<void>;
+  refuse(m: MutationIn, attempt: { retry: boolean }): Promise<string | null>;
+  created(m: MutationIn): Promise<void>;
 }
 
 const SID_RE = /^[0-9a-f]{32}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -321,7 +327,6 @@ export async function applyBatch(
       continue;
     }
     const r = await applyOne(store, exec, m, principal, now(), opts.rules);
-    if (opts.rules && wasApplied(r)) await opts.rules.applied(m);
     if (r.status !== "applied" && r.status !== "duplicate") {
       blocked.add(key(self));
       if (isCreate(m.op)) uncreated.add(key(self));
@@ -330,12 +335,6 @@ export async function applyBatch(
     logMutation(m, r);
   }
   return { cursor: await store.syncCursor(), results };
-}
-
-// Applied now, or by an earlier attempt whose stored result a retry got back.
-function wasApplied(r: MutationResult): boolean {
-  if (r.status === "applied") return true;
-  return r.status === "duplicate" && (r.result as { status?: unknown } | null)?.status === "applied";
 }
 
 // One line per mutation: its op, ids and outcome, never its fields (the
@@ -378,7 +377,10 @@ async function applyOne(
   nowMs: number,
   rules: CallerRules | undefined,
 ): Promise<MutationResult> {
-  const begun = await store.mutationBegin(m.id, principal, nowMs, MUTATION_LEASE_MS);
+  const begun = await store.mutationBegin(m.id, principal, nowMs, MUTATION_LEASE_MS, { op: m.op, sid: m.sid });
+  // The id is another caller's, or was sent for another op or sid: its stored
+  // result isn't this request's to see, and its row is left alone.
+  if (begun.state === "conflict") return { id: m.id, status: "rejected", error: "mutation_id_conflict" };
   if (begun.state === "done") return { id: m.id, status: "duplicate", result: begun.result };
   if (begun.state === "leased") return { id: m.id, status: "failed", error: "in_progress", retry: true };
 
@@ -390,7 +392,8 @@ async function applyOne(
   };
 
   // Before any sid is resolved, so a refused caller can't tell which exist.
-  const refusal = await rules?.refuse(m);
+  const priorAttempt = begun.prior_at_ms !== undefined;
+  const refusal = await rules?.refuse(m, { retry: priorAttempt });
   if (refusal) return finish({ id: m.id, status: "rejected", error: refusal });
 
   const kind = kindOf(m.op);
@@ -414,12 +417,18 @@ async function applyOne(
     // The app chose this sid. One that already names a live entity means this
     // create already ran (its result row was lost) or the sid collides; either
     // way nothing new is made.
-    if (self.live) return finish({ id: m.id, status: "applied", sid: m.sid });
+    if (self.live) {
+      if (priorAttempt) await rules?.created(m);
+      return finish({ id: m.id, status: "applied", sid: m.sid });
+    }
     // A sid with a Graph ID but no mirror row, on a retry of this same
     // mutation: the earlier attempt created the entity and reserved the sid,
     // then stopped before the mirror write. Graph has it; delta (or the
     // sub-resource scan, for a step or link) brings the row.
-    if (self.graph_id && begun.prior_at_ms !== undefined) return finish({ id: m.id, status: "applied", sid: m.sid });
+    if (self.graph_id && priorAttempt) {
+      await rules?.created(m);
+      return finish({ id: m.id, status: "applied", sid: m.sid });
+    }
     if (self.graph_id) return finish({ id: m.id, status: "rejected", error: "sid_in_use" });
   } else if (!self.graph_id) {
     return finish({ id: m.id, status: "rejected", error: "unknown_sid" });
@@ -460,6 +469,9 @@ async function applyOne(
     // it on its next pull.
     return finish({ id: m.id, status: "rejected", error: "sid_in_use" });
   }
+  // Before the result is stored: a crash between the two leaves the row
+  // pending, and the retry runs this again.
+  if (isCreate(m.op)) await rules?.created(m);
   const res: MutationResult = superseded.length
     ? { id: m.id, status: "applied", sid: m.sid, superseded_fields: superseded }
     : { id: m.id, status: "applied", sid: m.sid };

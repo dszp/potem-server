@@ -67,6 +67,9 @@ export async function uploadAttachment(req: Request, env: AppEnv, props: Partial
   const begun = await index.mutationBegin(mutationId, principal, Date.now(), MUTATION_LEASE_MS);
   if (begun.state === "done") return repeated(begun.result, sid, index);
   if (begun.state === "leased") return json({ error: "in_progress", retry: true }, 409);
+  // Only an adapter's or another op's claim on this id conflicts; neither can
+  // reach the upload route, so this is the type's completeness.
+  if (begun.state === "conflict") return json({ error: "mutation_id_conflict" }, 409);
 
   const self = resolved[`attachment:${sid}`];
   if (self?.graph_id && (self.live || begun.prior_at_ms !== undefined)) {

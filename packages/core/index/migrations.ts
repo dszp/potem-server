@@ -768,6 +768,14 @@ const MIGRATIONS: Migration[] = [
           synced_fields TEXT NOT NULL DEFAULT '[]'
         )
       `);
+      // A mutation id is bound to the op and sid it was first sent with, so a
+      // replay of the id with another op, another sid or by another caller is
+      // refused rather than answered with the stored result. Rows from before
+      // have NULL here and are matched on principal alone.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(applied_mutations)").toArray().map((c) => c.name);
+      for (const col of ["op", "sid"]) {
+        if (!cols.includes(col)) sql.exec(`ALTER TABLE applied_mutations ADD COLUMN ${col} TEXT`);
+      }
     },
   },
 ];

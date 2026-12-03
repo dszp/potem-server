@@ -137,24 +137,33 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
   // -- Scope ---------------------------------------------------------------------
   {
     const { core } = await make();
-    await core.addAdapterScope("example", ["L1", "L2"]);
-    await core.addAdapterScope("other_one", ["L3"]);
+    await core.addAdapterScope("example", ["l1", "l2"]);
+    await core.addAdapterScope("other_one", ["l3"]);
     const byList = async (id: string) =>
       Object.fromEntries((await core.adapterScope(id)).map((r) => [r.list_sid, r.created_by_adapter]));
     out["scope is per adapter"] =
-      JSON.stringify(await byList("example")) === JSON.stringify({ L1: false, L2: false }) &&
-      JSON.stringify(await byList("other_one")) === JSON.stringify({ L3: false });
+      JSON.stringify(await byList("example")) === JSON.stringify({ l1: false, l2: false }) &&
+      JSON.stringify(await byList("other_one")) === JSON.stringify({ l3: false });
 
-    await core.markListCreatedByAdapter("example", "L4");
-    await core.markListCreatedByAdapter("example", "L1");
-    await core.addAdapterScope("example", ["L1", "L4", "L5"]);
+    await core.markListCreatedByAdapter("example", "l4");
+    await core.addAdapterScope("example", ["l1", "l4", "l5"]);
     const s = await byList("example");
-    out["addAdapterScope never sets created_by_adapter"] = s.L5 === false && s.L2 === false;
-    out["addAdapterScope leaves existing rows untouched"] = s.L1 === true && s.L4 === true;
+    out["addAdapterScope never sets created_by_adapter"] = s.l5 === false && s.l2 === false;
+    out["addAdapterScope leaves existing rows untouched"] = s.l1 === false && s.l4 === true;
 
-    await core.removeAdapterScope("example", ["L1", "L5", "missing"]);
+    await core.markListCreatedByAdapter("example", "l2");
+    out["markListCreatedByAdapter never upgrades an existing row"] = (await byList("example")).l2 === false;
+    await core.addAdapterScope("example", ["MiXeD"]);
+    await core.markListCreatedByAdapter("example", "NeW");
+    const lower = await byList("example");
+    out["scope writes store sids lowercase"] = lower.mixed === false && lower.new === true && !("MiXeD" in lower) && !("NeW" in lower);
+    await core.removeAdapterScope("example", ["MIXED", "NEW"]);
+    const removed = await byList("example");
+    out["removeAdapterScope matches sids in any case"] = !("mixed" in removed) && !("new" in removed);
+
+    await core.removeAdapterScope("example", ["l1", "l5", "missing"]);
     out["removeAdapterScope removes only the named lists of that adapter"] =
-      JSON.stringify(Object.keys(await byList("example")).sort()) === JSON.stringify(["L2", "L4"]) &&
+      JSON.stringify(Object.keys(await byList("example")).sort()) === JSON.stringify(["l2", "l4"]) &&
       (await core.adapterScope("other_one")).length === 1;
   }
 
@@ -219,6 +228,8 @@ const EXAMPLE_ADAPTERS = JSON.stringify([
 ]);
 // Made-up sids the adapter chooses.
 const NEW_LIST = "0190a1b2-c3d4-7e5f-8a9b-0000000000a1";
+const OWNER_LIST = "0190a1b2-c3d4-7e5f-8a9b-0000000000b1";
+const REPLAY_LIST = "0190a1b2-c3d4-7e5f-8a9b-0000000000b2";
 const NEW_TASK = "0190a1b2-c3d4-7e5f-8a9b-0000000000a2";
 const OTHER = "0190a1b2-c3d4-7e5f-8a9b-0000000000a3";
 // The shape of a credential that was never minted.
@@ -262,7 +273,10 @@ export async function runAdapterApiChecks(h: AdapterApiHarness): Promise<Record<
     const method = init?.method ?? "GET";
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
     const now = new Date().toISOString();
-    if (method === "POST" && url === G) return Response.json({ id: "L-adapter", displayName: body.displayName }, { status: 201 });
+    if (method === "POST" && url === G) {
+      const id = body.displayName === "Adapter list" ? "L-adapter" : `L-${body.displayName.replace(/\W/g, "")}`;
+      return Response.json({ id, displayName: body.displayName }, { status: 201 });
+    }
     if (method === "POST" && url === `${G}/L-adapter/tasks`) {
       return Response.json({ id: "T-adapter", status: "notStarted", lastModifiedDateTime: now, ...body }, { status: 201 });
     }
@@ -417,7 +431,8 @@ export async function runAdapterApiChecks(h: AdapterApiHarness): Promise<Record<
   }
 
   // Reads.
-  await index.addAdapterScope("example", [L1]);
+  // Written in another case than the feed's: sids compare without case.
+  await index.addAdapterScope("example", [L1.toUpperCase()]);
   {
     const inScope = await adapter(`/api/v1/tasks/${T1}`);
     const outOfScope = await adapter(`/api/v1/tasks/${T2}`);
@@ -466,6 +481,67 @@ export async function runAdapterApiChecks(h: AdapterApiHarness): Promise<Record<
     out["an adapter's mutations are recorded under adapter:<id>"] = (await h.principalOf(create.id)) === "adapter:example";
   }
 
+  // list.create can't take over a list that already exists.
+  {
+    const own = await scoped(m("list.create", L1, { name: "One again" }));
+    const outside = await scoped(m("list.create", L2, { name: "Two again" }));
+    const scope = Object.fromEntries((await index.adapterScope("example")).map((s) => [s.list_sid, s.created_by_adapter]));
+    out["list.create naming an existing owner list doesn't take it over"] = own && scope[L1] === false;
+    out["list.create naming a list outside scope doesn't add it to scope"] = outside && !(L2 in scope);
+    const again = await one(m("list.create", NEW_LIST, { name: "Adapter list" }));
+    out["a retried own list.create still answers applied"] = again?.status === "applied";
+  }
+
+  // A mutation id belongs to the caller that first sent it, for that op and sid.
+  {
+    const ownerSend = async (mutations: unknown[]) => {
+      const res = await h.publicFetch(
+        h.env,
+        req("/api/v1/sync/mutations", ownerToken, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ client_id: "owner-device", mutations }),
+        }),
+      );
+      return ((await res.json()) as { results: MutationResultOut[] }).results;
+    };
+    const ownerCreate = { id: "owner-m-1", at: new Date().toISOString(), op: "list.create", sid: OWNER_LIST, fields: { name: "Owner list" } };
+    const first = (await ownerSend([ownerCreate]))[0];
+    const replay = (await mutate([ownerCreate])).results[0];
+    const scope = (await index.adapterScope("example")).map((s) => s.list_sid);
+    out["an adapter replaying an owner's mutation id is rejected"] =
+      first?.status === "applied" && replay?.status === "rejected" && replay.error === "mutation_id_conflict" && !scope.includes(OWNER_LIST);
+    const ownerAgain = (await ownerSend([ownerCreate]))[0];
+    out["a same-principal same-op replay is still duplicate"] = ownerAgain?.status === "duplicate";
+
+    const mine = m("list.create", REPLAY_LIST, { name: "Replay list" });
+    const made = await one(mine);
+    const otherSid = (await mutate([{ ...mine, sid: OTHER }])).results[0];
+    const otherOp = (await mutate([{ ...mine, op: "task.create", fields: { list_id: REPLAY_LIST } }])).results[0];
+    out["a replay with a different op or sid is rejected"] =
+      made?.status === "applied" &&
+      otherSid?.status === "rejected" && otherSid.error === "mutation_id_conflict" &&
+      otherOp?.status === "rejected" && otherOp.error === "mutation_id_conflict";
+
+    await index.removeAdapterScope("example", [REPLAY_LIST]);
+    const dup = await one(mine);
+    const after = (await index.adapterScope("example")).map((s) => s.list_sid);
+    out["duplicate never runs the list.create follow-up"] = dup?.status === "duplicate" && !after.includes(REPLAY_LIST);
+  }
+
+  // No answer tells an adapter whether a task outside its scope exists.
+  {
+    const shape = (r: MutationResultOut | undefined) => JSON.stringify({ ...r, id: undefined });
+    const outsideList = (await mutate([m("task.create", OTHER, { list_id: L2, title: "x" })])).results[0];
+    const besideOutside = (await mutate([m("task.create", OTHER, { list_id: L1, title: "x" }, { before: T2 })])).results[0];
+    const takenSid = (await mutate([m("task.create", T2, { list_id: L1, title: "x" })])).results[0];
+    const refused = (r: MutationResultOut | undefined) => r?.status === "rejected" && r.error === "adapter_scope";
+    out["task.create positioned next to a task outside scope is adapter_scope"] = refused(besideOutside);
+    out["task.create with the sid of a task outside scope is adapter_scope"] = refused(takenSid);
+    out["the two refusals are indistinguishable from an out-of-scope list refusal"] =
+      refused(outsideList) && shape(besideOutside) === shape(outsideList) && shape(takenSid) === shape(outsideList);
+  }
+
   // A pending Microsoft re-auth stops adapters as it stops owners. Last: nothing here clears it.
   {
     await index.markReauthRequired("test");
@@ -483,18 +559,38 @@ export async function runAdapterScopeRuleChecks(): Promise<Record<string, boolea
   const owned = new Set(["t-owned", "t-owned-out"]);
   const lists: Record<string, string> = { "t-owned": "l-in", "t-owned-out": "l-out", "t-other": "l-in" };
   const parents: Record<string, string> = { "s-owned": "t-owned", "k-owned": "t-owned", "s-other": "t-other" };
+  const knownSids = new Set(["l-in", "l-in-2", "l-out", "l-own", "t-owned", "t-owned-out", "t-other", "t-theirs", "s-owned", "k-owned", "s-other"]);
   const ctx = {
     adapterId: "example",
-    scope: new Set(["l-in", "l-in-2"]),
+    scope: new Set(["l-in", "l-in-2", "l-own"]),
+    ownLists: new Set(["l-own"]),
     ownerOf: async (t: string) => (owned.has(t) ? "example" : t === "t-theirs" ? "other_one" : null),
     listOf: async (t: string) => lists[t] ?? null,
     taskOf: async (_kind: "step" | "link", sid: string) => parents[sid] ?? null,
+    known: async (_kind: "list" | "task", sid: string) => knownSids.has(sid),
   };
-  const mut = (op: string, sid: string, fields: Record<string, unknown> = {}) =>
-    ({ id: "x", at: "2026-12-03T00:00:00Z", op, sid, fields }) as Parameters<typeof checkAdapterMutation>[0];
-  const allows = async (op: string, sid: string, fields?: Record<string, unknown>) => (await checkAdapterMutation(mut(op, sid, fields), ctx)) === null;
-  const refuses = async (op: string, sid: string, fields?: Record<string, unknown>) =>
-    (await checkAdapterMutation(mut(op, sid, fields), ctx))?.error === "adapter_scope";
+  const mut = (op: string, sid: string, fields: Record<string, unknown> = {}, position?: unknown) =>
+    ({ id: "x", at: "2026-12-03T00:00:00Z", op, sid, fields, ...(position ? { position } : {}) }) as Parameters<typeof checkAdapterMutation>[0];
+  const allows = async (op: string, sid: string, fields?: Record<string, unknown>, position?: unknown, retry = false) =>
+    (await checkAdapterMutation(mut(op, sid, fields, position), ctx, { retry })) === null;
+  const refuses = async (op: string, sid: string, fields?: Record<string, unknown>, position?: unknown, retry = false) =>
+    (await checkAdapterMutation(mut(op, sid, fields, position), ctx, { retry }))?.error === "adapter_scope";
+
+  out["rules: list.create of a sid already in use is refused"] =
+    (await refuses("list.create", "l-in", { name: "n" })) && (await refuses("list.create", "l-out", { name: "n" }));
+  out["rules: list.create of the adapter's own list, or a retry of its own create, is allowed"] =
+    (await allows("list.create", "l-own", { name: "n" })) && (await allows("list.create", "l-in", { name: "n" }, undefined, true));
+  out["rules: task.create with a sid already in use is refused"] = await refuses("task.create", "t-other", { list_id: "l-in" });
+  out["rules: task.create retrying its own earlier attempt is allowed"] = await allows("task.create", "t-new-2", { list_id: "l-in" }, undefined, true);
+  out["rules: a task position next to a task in a scope list is allowed"] =
+    (await allows("task.create", "t-new", { list_id: "l-in" }, { before: "t-other" })) &&
+    (await allows("task.reorder", "t-owned", undefined, { after: "t-other" }));
+  out["rules: a task position next to a task outside scope, or unknown, is refused"] =
+    (await refuses("task.create", "t-new", { list_id: "l-in" }, { before: "t-owned-out-x" })) &&
+    (await refuses("task.reorder", "t-owned", undefined, { after: "t-unknown" }));
+  out["rules: a step position next to another task's step is refused"] =
+    (await refuses("step.reorder", "s-owned", undefined, { before: "s-other" })) &&
+    (await allows("step.reorder", "s-owned", undefined, { top: true }));
 
   out["rules: task.create into a scope list is allowed"] = await allows("task.create", "t-new", { list_id: "l-in" });
   out["rules: task.create outside scope is refused"] = await refuses("task.create", "t-new", { list_id: "l-out" });

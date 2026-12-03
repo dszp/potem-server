@@ -518,25 +518,32 @@ export class IndexCore implements TokenProvider {
     requireAdapterId(id);
     this.#transact(() => {
       for (const sid of listSids) {
-        this.#sql.exec("INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 0)", id, sid);
+        this.#sql.exec(
+          "INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 0)",
+          id,
+          sid.toLowerCase(),
+        );
       }
     });
   }
 
   async removeAdapterScope(id: string, listSids: string[]): Promise<void> {
     this.#transact(() => {
-      for (const sid of listSids) this.#sql.exec("DELETE FROM adapter_scopes WHERE adapter_id = ? AND list_sid = ?", id, sid);
+      for (const sid of listSids) {
+        this.#sql.exec("DELETE FROM adapter_scopes WHERE adapter_id = ? AND list_sid = ?", id, sid.toLowerCase());
+      }
     });
   }
 
-  // Only the adapter's own list.create calls this: the list joins its scope as one it made.
+  // Only the adapter's own list.create calls this, once the list is made: it
+  // joins the adapter's scope as one it made. A list already in scope keeps
+  // its row as it is, so this can never mark the owner's list as the adapter's.
   async markListCreatedByAdapter(id: string, listSid: string): Promise<void> {
     requireAdapterId(id);
     this.#sql.exec(
-      `INSERT INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 1)
-         ON CONFLICT (adapter_id, list_sid) DO UPDATE SET created_by_adapter = 1`,
+      "INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 1)",
       id,
-      listSid,
+      listSid.toLowerCase(),
     );
   }
 
@@ -2458,33 +2465,51 @@ export class IndexCore implements TokenProvider {
 
   // Claims a mutation id. `done` returns the stored result (a retry); a live
   // `pending` row means another request is running it now; an expired one is
-  // taken over.
+  // taken over. `conflict`: the id was first sent by another caller (an
+  // adapter versus the owner, or another adapter), or with another op or sid
+  // (`claim`); the stored row is left as it is.
   mutationBegin(
     id: string,
     principal: string,
     nowMs: number,
     leaseMs: number,
-  ): { state: "new"; prior_at_ms?: number } | { state: "done"; result: unknown } | { state: "leased" } {
+    claim?: { op: string; sid: string },
+  ): { state: "new"; prior_at_ms?: number } | { state: "done"; result: unknown } | { state: "leased" } | { state: "conflict" } {
     return this.#transact(() => {
       const row = this.#sql
-        .exec<{ state: string; result_json: string | null; lease_until: number | null; at_ms: number }>(
-          "SELECT state, result_json, lease_until, at_ms FROM applied_mutations WHERE mutation_id = ?",
+        .exec<{
+          state: string;
+          result_json: string | null;
+          lease_until: number | null;
+          at_ms: number;
+          principal: string | null;
+          op: string | null;
+          sid: string | null;
+        }>(
+          "SELECT state, result_json, lease_until, at_ms, principal, op, sid FROM applied_mutations WHERE mutation_id = ?",
           id,
         )
         .toArray()[0];
+      if (row) {
+        const otherCaller = callerOf(row.principal) !== callerOf(principal);
+        const otherTarget = claim !== undefined && ((row.op !== null && row.op !== claim.op) || (row.sid !== null && row.sid !== claim.sid));
+        if (otherCaller || otherTarget) return { state: "conflict" as const };
+      }
       if (row?.state === "done") return { state: "done" as const, result: JSON.parse(row.result_json ?? "null") };
       if (row && (row.lease_until ?? 0) > nowMs) return { state: "leased" as const };
       // A pending row whose lease is free is an earlier attempt that may have
       // written (released as ambiguous, or crashed): keep its first at_ms and
       // hand it to the caller.
       this.#sql.exec(
-        `INSERT INTO applied_mutations (mutation_id, state, principal, lease_until, at_ms) VALUES (?, 'pending', ?, ?, ?)
+        `INSERT INTO applied_mutations (mutation_id, state, principal, lease_until, at_ms, op, sid) VALUES (?, 'pending', ?, ?, ?, ?, ?)
          ON CONFLICT(mutation_id) DO UPDATE SET state = 'pending', principal = excluded.principal,
-           lease_until = excluded.lease_until`,
+           lease_until = excluded.lease_until, op = COALESCE(op, excluded.op), sid = COALESCE(sid, excluded.sid)`,
         id,
         principal,
         nowMs + leaseMs,
         nowMs,
+        claim?.op ?? null,
+        claim?.sid ?? null,
       );
       return row ? { state: "new" as const, prior_at_ms: row.at_ms } : { state: "new" as const };
     });
@@ -4270,6 +4295,15 @@ const CLOCKED: Record<string, { table: string; key: string; fields: Record<strin
 
 function requireAdapterId(id: string): void {
   if (!isAdapterId(id)) throw new Error("adapter_id_invalid");
+}
+
+// Who a mutation's principal is, for telling callers apart: each adapter
+// (`adapter:<id>`), or the owner. Every other principal is the owner's: the
+// server has one user, and the owner's principal changes form between grants
+// (`iss|sub`, or the address for a grant from before the principal stamp), so
+// an honest retry from a newer grant must still find its own row.
+function callerOf(principal: string | null): string {
+  return principal?.startsWith("adapter:") ? principal : "owner";
 }
 
 // Every public method — the RPC surface the Cloudflare shell delegates and

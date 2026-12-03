@@ -55,39 +55,45 @@ describe("adapter methods through the Node host's index surface", () => {
   });
 });
 
-describe("the adapter entry and the public /api/v1 (node)", async () => {
-  vi.spyOn(console, "log").mockImplementation(() => {});
-  vi.spyOn(console, "warn").mockImplementation(() => {});
-  vi.spyOn(console, "error").mockImplementation(() => {});
-  const db = openDatabase(":memory:");
-  const { env } = buildNodeEnv(db, {
+describe("the adapter entry and the public /api/v1 (node)", () => {
+  const vars = {
     TIMEZONE: "UTC",
     OWNER_EMAIL: "test-owner@example.com",
     MS_TENANT_ID: "test-tenant",
     MS_CLIENT_ID: "test-client",
     MS_CLIENT_SECRET: "test-secret",
-  });
-  const handlers: ReturnType<typeof createHandler>[] = [];
-  const handler = (e: NodeEnv) => {
-    const h = createHandler(e, { publicOrigin: ORIGIN });
-    handlers.push(h);
-    return h;
   };
-  const r = await runAdapterApiChecks({
-    env,
-    publicFetch: (e, req) => handler(e as NodeEnv).fetch(req),
-    adapterFetch: (e, req) => handler(e as NodeEnv).adapterApi(req),
-    principalOf: async (id) =>
-      ((db.prepare("SELECT principal FROM applied_mutations WHERE mutation_id = ?").get(id) as { principal?: string } | undefined)?.principal ??
-        null),
+
+  it("accepts pad_ credentials only through the adapter entry, with the route allowlist and scope", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = openDatabase(":memory:");
+    const { env } = buildNodeEnv(db, vars);
+    const handlers: ReturnType<typeof createHandler>[] = [];
+    const handler = (e: NodeEnv) => {
+      const h = createHandler(e, { publicOrigin: ORIGIN });
+      handlers.push(h);
+      return h;
+    };
+    const r = await runAdapterApiChecks({
+      env,
+      publicFetch: (e, req) => handler(e as NodeEnv).fetch(req),
+      adapterFetch: (e, req) => handler(e as NodeEnv).adapterApi(req),
+      principalOf: async (id) =>
+        ((db.prepare("SELECT principal FROM applied_mutations WHERE mutation_id = ?").get(id) as { principal?: string } | undefined)
+          ?.principal ?? null),
+    });
+    for (const h of handlers) await h.drain();
+    for (const [name, ok] of Object.entries(r)) expect([name, ok]).toEqual([name, true]);
   });
-  for (const h of handlers) await h.drain();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-  for (const [name, ok] of Object.entries(r)) it(`adapter entry: ${name}`, () => expect(ok).toBe(true));
-  for (const [name, ok] of Object.entries(await runAdapterScopeRuleChecks())) it(`adapter scope: ${name}`, () => expect(ok).toBe(true));
+
+  it("checks each mutation against the adapter's scope and ownership", async () => {
+    for (const [name, ok] of Object.entries(await runAdapterScopeRuleChecks())) expect([name, ok]).toEqual([name, true]);
+  });
 
   it("a pad_ token on the Node socket upgrade is refused before the index", async () => {
+    const { env } = buildNodeEnv(openDatabase(":memory:"), vars);
     let calls = 0;
     const e = { ...env, ownerIndex: () => (calls++, env.ownerIndex()) } as NodeEnv;
     const h = createHandler(e, { publicOrigin: ORIGIN });
