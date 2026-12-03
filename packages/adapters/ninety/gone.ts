@@ -18,9 +18,18 @@
 //   (spec rule 5).
 // - The circuit breaker: a pass that would delete more than 5 tasks, or more
 //   than 10 % of the live snapshots, deletes nothing and is held (meta
-//   deletions:held, its to-do ids) until the owner confirms that exact count
-//   (confirmDeletions). The confirmed pass deletes only if it finds exactly
-//   the held to-dos; any other pass drops the confirmation and is held anew.
+//   deletions:held, its snapshot ids) until the owner confirms that exact
+//   count (confirmDeletions). The confirmed pass deletes only if it finds
+//   exactly the held records; any other pass drops the confirmation and is
+//   held anew. Rocks and milestones count with the to-dos.
+// Rocks and milestones (rocks.ts) follow the same rules, by id only: GET
+// /rocks/{id} or /milestones/{id}; a 404 counts on two ticks in a row (meta
+// gone:404:records, by snapshot id), a record marked deleted that is the
+// caller's is deleted, another owner is reassigned, anything else is present,
+// and a failed read is unknown. The company listings GET /rocks/company and
+// /milestones/company exist too, but rocks are few, so the per-id read is
+// enough. Only snapshots the tick actually read can be judged (covers): a
+// failed or partial rock read judges none of them.
 // The caller runs this only after the tick's identity check passed, so the
 // self user id is known.
 
@@ -38,6 +47,7 @@ const MAX_PASS = 5;
 const MAX_SHARE = 0.1;
 const MAX_BATCH = 25;
 const NOT_FOUND_META = "gone:404";
+const RECORDS_NOT_FOUND_META = "gone:404:records";
 
 const unauthorized = (e: unknown) => e instanceof NinetyError && e.code === "unauthorized";
 
@@ -76,8 +86,33 @@ export async function resolveGone(ids: string[], d: { ninety: NinetyClient; self
   return done();
 }
 
+// Rocks and milestones by snapshot id (rock-<id>, milestone-<id>); the
+// answer is keyed the same way.
+export async function resolveRecordsGone(snapIds: string[], d: { ninety: NinetyClient; selfUserId: string; store: AdapterStore }): Promise<Map<string, GoneState>> {
+  const out = new Map<string, GoneState>(snapIds.map((id) => [id, "unknown"]));
+  const raw = await d.store.getMeta(RECORDS_NOT_FOUND_META);
+  const lastNotFound = new Set<string>(raw ? (JSON.parse(raw) as string[]) : []);
+  const notFound: string[] = [];
+  for (const snapId of snapIds) {
+    const milestone = snapId.startsWith("milestone-");
+    const id = snapId.slice(snapId.indexOf("-") + 1);
+    try {
+      const r = milestone ? await d.ninety.getMilestone(id) : await d.ninety.getRock(id);
+      if (r === null) {
+        notFound.push(snapId);
+        if (lastNotFound.has(snapId)) out.set(snapId, "deleted");
+      } else if (r.userId !== d.selfUserId) out.set(snapId, "reassigned");
+      else out.set(snapId, ("isDeleted" in r ? r.isDeleted : r.deleted) === true ? "deleted" : "present");
+    } catch (e) {
+      if (!(e instanceof NinetyError) || unauthorized(e)) throw e;
+    }
+  }
+  if (notFound.length > 0 || lastNotFound.size > 0) await d.store.putMeta(RECORDS_NOT_FOUND_META, notFound.length ? JSON.stringify(notFound) : "");
+  return out;
+}
+
 interface Pass {
-  ids: string[]; // to-do ids, sorted
+  ids: string[]; // snapshot ids, sorted
   count: number;
 }
 
@@ -115,22 +150,31 @@ export interface GoneResult {
 
 const todoIdOf = (s: Snapshot) => s.id.slice("todo-".length);
 
-// One deletion pass. `present`: the ids of the to-dos the caller's query
-// returned this tick.
-export async function deleteGone(d: GoneDeps, present: Set<string>): Promise<GoneResult> {
+// What this tick read: the snapshot ids of the records it returned, and
+// which snapshots it can judge (to-dos always; rocks and milestones per
+// rocks.ts rockCoverage).
+export interface Seen {
+  present: Set<string>;
+  covers: (s: Snapshot) => boolean;
+}
+
+// One deletion pass.
+export async function deleteGone(d: GoneDeps, seen: Seen): Promise<GoneResult> {
   const result: GoneResult = { deleted: 0, errors: [] };
   const snaps = await d.store.snapshots();
   // A missing snapshot's task isn't in the feed: it counts as nothing here
   // and is never deleted.
   const live = snaps.filter((s) => s.state === "live" && !s.missing);
-  const candidates = live.filter((s) => s.kind === "todo" && !present.has(todoIdOf(s)));
-  const states = await resolveGone(candidates.map(todoIdOf), d);
+  const candidates = live.filter((s) => seen.covers(s) && !seen.present.has(s.id));
+  const todos = candidates.filter((s) => s.kind === "todo");
+  const todoStates = await resolveGone(todos.map(todoIdOf), d);
+  const recordStates = await resolveRecordsGone(candidates.filter((s) => s.kind !== "todo").map((s) => s.id), d);
   const doomed = candidates.filter((s) => {
-    const g = states.get(todoIdOf(s));
+    const g = s.kind === "todo" ? todoStates.get(todoIdOf(s)) : recordStates.get(s.id);
     return g === "deleted" || g === "reassigned";
   });
 
-  const pass: Pass = { ids: doomed.map(todoIdOf).sort(), count: doomed.length };
+  const pass: Pass = { ids: doomed.map((s) => s.id).sort(), count: doomed.length };
   if (pass.count > MAX_PASS || pass.count > live.length * MAX_SHARE) {
     const confirmed = await readPass(d.store, CONFIRMED_META);
     if (!confirmed || confirmed.ids.join() !== pass.ids.join()) {
@@ -154,12 +198,15 @@ export async function deleteGone(d: GoneDeps, present: Set<string>): Promise<Gon
     const raw = await d.store.getMeta(pendingKey(s.id));
     const p = raw ? (JSON.parse(raw) as { kind: string; mutations: Mutation[] }) : null;
     if (p?.kind !== "delete") continue;
-    if (present.has(todoIdOf(s))) await d.store.putMeta(pendingKey(s.id), "");
+    if (seen.present.has(s.id)) await d.store.putMeta(pendingKey(s.id), "");
     else send.push({ snapId: s.id, m: p.mutations[0] });
   }
   for (const s of doomed) {
     const counter = s.counter + 1;
-    const m: Mutation = { id: mutationId(s.id, counter), at: d.now.toISOString(), op: "task.delete", sid: s.task_sid, fields: {} };
+    // A milestone kept as a step loses only its step; the rock's task stays.
+    const m: Mutation = s.step
+      ? { id: mutationId(s.id, counter), at: d.now.toISOString(), op: "step.delete", sid: s.step, fields: {} }
+      : { id: mutationId(s.id, counter), at: d.now.toISOString(), op: "task.delete", sid: s.task_sid, fields: {} };
     // Nothing else for this to-do will be sent again.
     await d.store.putMeta(rejectionsKey(s.id), "");
     // The stored delete is written before the snapshot is flagged: a flagged

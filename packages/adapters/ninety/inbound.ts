@@ -24,6 +24,9 @@
 // back; owner_deleted, which is final, needs a deletion record, a 404 and a
 // last list still in the feed.
 //
+// Rocks and milestones (rocks.ts) are records like to-dos and go through the
+// same planning; a milestone kept as a step plans step ops instead.
+//
 // Nothing is created or adopted while any list in the adapter's scope may hold
 // a task whose links the server hasn't read (subresources_complete false), the
 // server reads no sub-resources at all (sub_resources false; Graph mode needs
@@ -31,19 +34,20 @@
 // to-do's own, and creating beside it would duplicate it.
 
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
-import type { NinetyComment, NinetyTodo, NinetyUser } from "@potem/ninety/types";
+import type { NinetyComment, NinetyUser } from "@potem/ninety/types";
 import { Feed, type MirrorTask } from "./feed";
 import { deleteGone } from "./gone";
 import { checkTickIdentity, readOwnTodos } from "./identity";
 import { ADAPTER, createdSid, mutationId, pendingKey, rejectionsKey, uuidFrom } from "./ids";
-import { listFor } from "./mapping";
-import { descriptionToMarkdown, htmlToText } from "./markdown";
-import type { AdapterStore, FeedComment, FeedTask, Mutation, MutationResult, NinetySettings, PotemApi, Snapshot, SyncedField } from "./ports";
+import { todoUpstream, type Upstream } from "./mapping";
+import { htmlToText } from "./markdown";
+import type { AdapterStore, FeedComment, FeedTask, ListRef, Mutation, MutationResult, NinetySettings, PotemApi, Snapshot, SyncedField } from "./ports";
 import { CredentialRevoked, PotemError } from "./potem-api";
 
 export { createdSid, mutationId } from "./ids";
 import { errorCode, outcome } from "./results";
 import { changed, hashNinety, hashPotem, type FieldValues } from "./snapshot";
+import { readRocks, rockCoverage, rockRecords, rocksWanted, stepHashes, stepTitle, type RockRead } from "./rocks";
 
 export interface InboundDeps {
   potem: PotemApi;
@@ -105,14 +109,11 @@ interface Rejection {
   error: string;
 }
 
-// --- one to-do, prepared ----------------------------------------------------
+// --- one Ninety record, prepared ----------------------------------------------
 
-interface Prepared {
-  todo: NinetyTodo;
-  snapId: string;
+interface Prepared extends Omit<Upstream, "comments" | "hashes"> {
   mark: string;
-  url: string;
-  // The list sid, null when the to-do's team is mapped to none, undefined
+  // The list sid, null when the record's team is mapped to none, undefined
   // when its list is a new one that doesn't exist yet.
   target: string | null | undefined;
   comments: FeedComment[];
@@ -121,8 +122,8 @@ interface Prepared {
 
 // A mutation stored before sending, sent again as it was until it settles.
 interface Pending {
-  // delete: written by gone.ts.
-  kind: "update" | "move" | "repair" | "delete";
+  // delete: written by gone.ts. link: a milestone task's link to its rock.
+  kind: "update" | "move" | "repair" | "link" | "delete";
   mutations: Mutation[];
   // update: the Ninety hashes of the fields it carries.
   ninety?: Partial<FieldValues>;
@@ -136,9 +137,7 @@ interface Item {
   settle(results: Map<string, MutationResult>): Promise<void>;
 }
 
-const titleOf = (t: NinetyTodo) => (t.title.trim() === "" ? "Untitled" : t.title);
-const dueOf = (t: { dueDate?: string | null }) => /^\d{4}-\d{2}-\d{2}/.exec(t.dueDate ?? "")?.[0] ?? null;
-const bodyOf = (t: NinetyTodo) => descriptionToMarkdown(t.description ?? "");
+const titleOf = (p: { title: string }) => (p.title.trim() === "" ? "Untitled" : p.title);
 
 function iso(s: string | null | undefined): string | null {
   const ms = Date.parse(s ?? "");
@@ -190,9 +189,19 @@ class InboundRun {
 
     await this.feed.load();
     for (const s of await store.snapshots()) this.remember(s);
+    const self = who.identity.userId;
+    const rocks: RockRead | null = rocksWanted(this.settings, this.snaps.values()) ? await readRocks(ninety, self) : null;
+    if (rocks) this.report.errors.push(...rocks.errors);
     await this.pull();
 
-    const gone = await deleteGone({ ...this.d, selfUserId: who.identity.userId }, new Set(todos.map((t) => t.id)));
+    const rockSeen = rocks ? rockCoverage(rocks) : null;
+    const gone = await deleteGone(
+      { ...this.d, selfUserId: self },
+      {
+        present: new Set([...todos.map((t) => `todo-${t.id}`), ...(rockSeen?.present ?? [])]),
+        covers: (s) => s.kind === "todo" || (rockSeen?.covers(s) ?? false),
+      },
+    );
     this.report.deleted += gone.deleted;
     this.report.errors.push(...gone.errors);
     if (gone.held !== undefined) {
@@ -203,16 +212,19 @@ class InboundRun {
     for (const s of await store.snapshots()) this.remember(s);
 
     const info = await potem.info();
-    const prepared: Prepared[] = [];
+    const records: Upstream[] = [];
     for (const todo of [...todos].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
       if (!HEX24.test(todo.id) || !HEX24.test(todo.companyId)) {
         this.report.errors.push("bad_todo_id");
         continue;
       }
-      prepared.push(await this.prepare(todo));
+      records.push(todoUpstream(todo, this.settings));
     }
+    if (rocks?.ok) records.push(...rockRecords(rocks, this.settings));
+    const prepared: Prepared[] = [];
+    for (const u of records) prepared.push(await this.prepare(u));
     await this.createLists(prepared);
-    for (const p of prepared) if (p.target === undefined) p.target = this.resolve(p.todo);
+    for (const p of prepared) if (p.target === undefined) p.target = this.resolve(p.ref);
 
     this.blockLists(prepared, info);
 
@@ -282,7 +294,8 @@ class InboundRun {
 
   private remember(s: Snapshot): void {
     this.snaps.set(s.id, s);
-    this.byTask.set(s.task_sid, s.id);
+    // A step snapshot's task_sid is its rock's task, which is the rock's.
+    if (!s.step) this.byTask.set(s.task_sid, s.id);
   }
 
   private async save(s: Snapshot): Promise<void> {
@@ -303,26 +316,20 @@ class InboundRun {
   }
 
   private newSnapshot(p: Prepared, taskSid: string, list: string, ninety: FieldValues, potem: FieldValues): Snapshot {
-    return { id: p.snapId, kind: "todo", task_sid: taskSid, list_sid: list, ninety, potem, baseline_ms: {}, counter: 0, state: "live" };
+    const s: Snapshot = { id: p.snapId, kind: p.kind, task_sid: taskSid, list_sid: list, ninety, potem, baseline_ms: {}, counter: 0, state: "live" };
+    if (p.parent) s.parent = p.parent;
+    if (p.step) s.step = p.step.sid;
+    return s;
   }
 
-  // --- preparing to-dos ---
+  // --- preparing records ---
 
-  private async prepare(todo: NinetyTodo): Promise<Prepared> {
-    const comments = await this.comments(todo.comments ?? []);
-    return {
-      todo,
-      snapId: `todo-${todo.id}`,
-      mark: `${ADAPTER}:${todo.id}`,
-      url: `https://app.ninety.io/company/${todo.companyId}/todos/${todo.id}`,
-      target: this.resolve(todo),
-      comments,
-      hashes: hashNinety(todo, comments),
-    };
+  private async prepare(u: Upstream): Promise<Prepared> {
+    const comments = await this.comments(u.comments);
+    return { ...u, mark: `${ADAPTER}:${u.external}`, target: this.resolve(u.ref), comments, hashes: u.hashes ?? hashNinety(u.record, comments) };
   }
 
-  private resolve(todo: NinetyTodo): string | null | undefined {
-    const ref = listFor(todo, this.settings);
+  private resolve(ref: ListRef | null): string | null | undefined {
     if (ref === null) return null;
     if (typeof ref === "string") return ref.toLowerCase();
     return this.newLists.get(ref.new);
@@ -363,10 +370,7 @@ class InboundRun {
   // server applies it.
   private async createLists(prepared: Prepared[]): Promise<void> {
     const names = new Set<string>();
-    for (const p of prepared) {
-      const ref = listFor(p.todo, this.settings);
-      if (ref !== null && typeof ref === "object") names.add(ref.new);
-    }
+    for (const p of prepared) if (p.ref !== null && typeof p.ref === "object") names.add(p.ref.new);
     const creates: Mutation[] = [];
     const byId = new Map<string, string>();
     for (const name of names) {
@@ -459,16 +463,40 @@ class InboundRun {
       return snap?.missing || snap?.state === "deleted_by_adapter" ? null : this.pendingItem(p, pending);
     }
     if (!snap) {
-      const owned = this.ownedTask(p);
+      const owned = p.step ? null : this.ownedTask(p);
       if (owned) snap = await this.takeBack(p, owned);
+      else if (p.step) snap = await this.takeBackStep(p);
     }
     return snap ? this.planExisting(p, snap) : this.planNew(p);
   }
 
-  // A task the feed says is this to-do's, with no snapshot: its create or
+  // A task the feed says is this record's, with no snapshot: its create or
   // adoption applied and the adapter stopped before storing it.
   private ownedTask(p: Prepared): string | null {
-    return this.byExternal.get(p.todo.id) ?? null;
+    return this.byExternal.get(p.external) ?? null;
+  }
+
+  // The same for a milestone kept as a step: its step is on the rock's task.
+  // Only the adapter makes that sid, so the step is the snapshot's baseline
+  // for every field, read with its due suffix stripped.
+  private async takeBackStep(p: Prepared): Promise<Snapshot | null> {
+    const rock = this.snaps.get(p.step!.rockSnapId);
+    const task = rock ? await this.task(rock.task_sid) : null;
+    const step = task?.steps.find((x) => x.id.toLowerCase() === p.step!.sid);
+    if (!rock || !step) return null;
+    const base = stepHashes(step);
+    const snap = this.newSnapshot(p, rock.task_sid, rock.list_sid, base, base);
+    await this.save(snap);
+    return snap;
+  }
+
+  // What the feed shows for a snapshot's task, or its step.
+  private async readBack(snap: Snapshot): Promise<FieldValues | null> {
+    const task = await this.task(snap.task_sid);
+    if (!task) return null;
+    if (!snap.step) return hashPotem(task);
+    const step = task.steps.find((x) => x.id.toLowerCase() === snap.step);
+    return step ? stepHashes(step) : null;
   }
 
   // A task the adapter created (its sid is createdSid) takes the task as the
@@ -487,7 +515,9 @@ class InboundRun {
 
   private async planExisting(p: Prepared, snap: Snapshot): Promise<Item | null> {
     if (snap.state === "owner_deleted" || snap.state === "deleted_by_adapter") return null;
-    if (p.target === null) {
+    // A milestone made in the other form (milestones switched between tasks
+    // and steps) is kept as it is and no longer updated, like an unmapped team.
+    if (p.target === null || !snap.step !== !p.step) {
       if (snap.state === "live") {
         await this.save({ ...snap, state: "released" });
         this.report.released++;
@@ -501,8 +531,9 @@ class InboundRun {
       await this.save(snap);
     }
     // Ninety archives completed to-dos in its weekly meeting; that isn't an edit.
-    if (p.todo.archived) return null;
+    if (p.archived) return null;
     if (snap.missing) return null;
+    if (p.step) return this.planStep(p, snap);
     const m = this.mirror.tasks[snap.task_sid];
     // The owner moved it out of every mapped list (spec, Ninety to Potem):
     // left alone while it is there, synced again once it is back in one.
@@ -510,21 +541,44 @@ class InboundRun {
     if (m && (!m.list || !this.mirror.lists[m.list])) return null;
     // Only once the server has read the task's links: until then a missing
     // mark may only be unread.
-    if (m && m.owner === ADAPTER && m.complete && !m.links.some((l) => l.external_id === p.mark)) {
+    if (p.url && m && m.owner === ADAPTER && m.complete && !m.links.some((l) => l.external_id === p.mark)) {
       const r = await this.rejected(p.snapId);
       if (r && this.wait(r, snap.list_sid)) return this.leave(p.snapId, r.error);
       return this.repairItem(p, snap, m);
+    }
+    // A milestone task's plain link to its rock, once the rock has a
+    // snapshot (rocks.ts): added, and added back, like a missing mark.
+    const rockLink = p.rockLink;
+    if (rockLink && m && m.owner === ADAPTER && m.complete && this.snaps.has(rockLink.rockSnapId) && !m.links.some((l) => l.url === rockLink.url)) {
+      const r = await this.rejected(p.snapId);
+      if (r && this.wait(r, snap.list_sid)) return this.leave(p.snapId, r.error);
+      const link = uuidFrom(`${p.snapId}|link|${snap.counter + 1}`);
+      return this.stored(p, snap, { kind: "link" }, [{ op: "link.create", sid: link, fields: { task_id: snap.task_sid, url: rockLink.url } }]);
     }
     if (p.target !== snap.list_sid) return this.stored(p, snap, { kind: "move", list: p.target }, [{ op: "task.move", sid: snap.task_sid, fields: { list_id: p.target } }]);
     const fields = changed(snap.ninety, p.hashes);
     return fields.length ? this.updateItem(p, snap, fields) : null;
   }
 
+  // A milestone kept as a step. A step gone from its rock's task, once the
+  // server has read the task's steps, was deleted by the owner: never made
+  // again. The rock's task moving takes its steps along.
+  private async planStep(p: Prepared, snap: Snapshot): Promise<Item | null> {
+    const task = await this.task(snap.task_sid);
+    if (!task) return null;
+    if (task.subresources_complete && !task.steps.some((x) => x.id.toLowerCase() === snap.step)) {
+      await this.ownerDeleted(snap);
+      return null;
+    }
+    const fields = changed(snap.ninety, p.hashes);
+    return fields.length ? this.updateItem(p, snap, fields) : null;
+  }
+
   private async planNew(p: Prepared): Promise<Item | null> {
-    const t = p.todo;
-    if (t.archived || typeof p.target !== "string") return null;
+    if (p.archived || typeof p.target !== "string") return null;
     if (this.createsBlocked) return null;
-    const candidates = this.byUrl.get(p.url) ?? [];
+    if (p.step) return this.planNewStep(p);
+    const candidates = p.url ? (this.byUrl.get(p.url) ?? []) : [];
     if (candidates.length > 1) return this.leave(p.snapId, "ambiguous_adoption");
     const r = await this.rejected(p.snapId);
     if (r && this.wait(r, p.target)) return this.leave(p.snapId, r.error);
@@ -533,12 +587,21 @@ class InboundRun {
     // Completed to-dos are imported only within import_completed_days. An
     // existing linked task (above) is adopted whatever its age: that links
     // a task the owner already has, it doesn't import one.
-    if (t.completed) {
+    if (p.completed) {
       const days = this.settings.import_completed_days;
-      const doneMs = Date.parse(t.completedDate ?? t.updatedDate);
-      if (days <= 0 || Number.isNaN(doneMs) || doneMs < this.d.now.getTime() - days * DAY_MS) return null;
+      if (days <= 0 || Number.isNaN(p.doneMs) || p.doneMs < this.d.now.getTime() - days * DAY_MS) return null;
     }
     return this.createItem(p, suffix);
+  }
+
+  // A step waits for its rock's task. Done milestones are steps too: they
+  // are the rock's progress, not an import.
+  private async planNewStep(p: Prepared): Promise<Item | null> {
+    const rock = this.snaps.get(p.step!.rockSnapId);
+    if (!rock || rock.state !== "live" || rock.missing || !this.mirror.tasks[rock.task_sid]) return null;
+    const r = await this.rejected(p.snapId);
+    if (r && this.wait(r, p.target as string)) return this.leave(p.snapId, r.error);
+    return this.stepCreateItem(p, rock, r ? `-r${r.n}` : "");
   }
 
   // A fixed id (create, adoption) that the server rejected stays rejected for
@@ -573,15 +636,14 @@ class InboundRun {
   }
 
   private createItem(p: Prepared, suffix: string): Item {
-    const t = p.todo;
     const sid = createdSid(p.snapId);
     const list = p.target as string;
-    const fields: Record<string, unknown> = { list_id: list, title: titleOf(t), source_external_id: p.mark, link: { url: p.url, external_id: p.mark } };
-    const body = bodyOf(t);
-    if (body.trim() !== "") fields.body = body;
-    const due = dueOf(t);
-    if (due) fields.due = due;
-    if (t.completed) fields.status = "completed";
+    const fields: Record<string, unknown> = { list_id: list, title: titleOf(p), source_external_id: p.mark };
+    // No marked link (a milestone): the task is owned through the mark alone.
+    if (p.url) fields.link = { url: p.url, external_id: p.mark };
+    if (p.body.trim() !== "") fields.body = p.body;
+    if (p.due) fields.due = p.due;
+    if (p.completed) fields.status = "completed";
     const m = this.mutation(`${ADAPTER}-create-${p.snapId}${suffix}`, "task.create", sid, fields);
     return {
       snapId: p.snapId,
@@ -603,6 +665,36 @@ class InboundRun {
           await this.vanished(p, sid, list);
         } else if (o.rejected) {
           await this.reject(p.snapId, list, o.rejected);
+        } else {
+          this.done.add(p.snapId);
+        }
+      },
+    };
+  }
+
+  // A milestone's step on its rock's task, under a sid derived from the
+  // milestone, so a resend makes one step and the owner's own steps (other
+  // sids) are never touched.
+  private stepCreateItem(p: Prepared, rock: Snapshot, suffix: string): Item {
+    const sid = p.step!.sid;
+    const m = this.mutation(`${ADAPTER}-create-${p.snapId}${suffix}`, "step.create", sid, { task_id: rock.task_sid, title: stepTitle(titleOf(p), p.due), checked: p.completed });
+    return {
+      snapId: p.snapId,
+      mutations: [m],
+      settle: async (results) => {
+        const o = outcome(results.get(m.id));
+        const snap = () => this.newSnapshot(p, rock.task_sid, rock.list_sid, p.hashes, p.hashes);
+        if (o.ok) {
+          const s = snap();
+          const base = (await this.readBack(s)) ?? p.hashes;
+          await this.save({ ...s, ninety: base, potem: base });
+          this.report.created++;
+        } else if (o.rejected === "deleted") {
+          // Made and deleted before the adapter stored it: the owner's delete.
+          await this.ownerDeleted(snap());
+          this.done.add(p.snapId);
+        } else if (o.rejected) {
+          await this.reject(p.snapId, p.target as string, o.rejected);
         } else {
           this.done.add(p.snapId);
         }
@@ -646,17 +738,22 @@ class InboundRun {
   }
 
   private updateItem(p: Prepared, snap: Snapshot, fields: SyncedField[]): Promise<Item> {
-    const t = p.todo;
     const f: Record<string, unknown> = {};
     const ninety: Partial<FieldValues> = {};
+    for (const field of fields) ninety[field] = p.hashes[field];
+    if (snap.step) {
+      // The due date lives in the step's title.
+      if (fields.includes("title") || fields.includes("due")) f.title = stepTitle(titleOf(p), p.due);
+      if (fields.includes("completed")) f.checked = p.completed;
+      return this.stored(p, snap, { kind: "update", ninety }, [{ op: "step.update", sid: snap.step, fields: f }]);
+    }
     for (const field of fields) {
-      ninety[field] = p.hashes[field];
-      if (field === "title") f.title = titleOf(t);
-      else if (field === "body") f.body = bodyOf(t);
-      else if (field === "due") f.due = dueOf(t);
+      if (field === "title") f.title = titleOf(p);
+      else if (field === "body") f.body = p.body;
+      else if (field === "due") f.due = p.due;
       // Only completion: the owner's inProgress or waitingOnOthers is never
       // written, and reopen puts back what completion replaced.
-      else if (field === "completed") f.status = t.completed ? "completed" : "reopen";
+      else if (field === "completed") f.status = p.completed ? "completed" : "reopen";
       else if (field === "comments") f.source_comments = p.comments;
     }
     return this.stored(p, snap, { kind: "update", ninety }, [{ op: "task.update", sid: snap.task_sid, fields: f }]);
@@ -705,8 +802,7 @@ class InboundRun {
           if (!snap) return;
           const next: Snapshot = { ...snap, ninety: { ...snap.ninety }, potem: { ...snap.potem } };
           if (pending.kind === "update") {
-            const task = await this.task(snap.task_sid);
-            const potem = task ? hashPotem(task) : null;
+            const potem = await this.readBack(snap);
             for (const f of Object.keys(pending.ninety ?? {}) as SyncedField[]) {
               next.ninety[f] = pending.ninety![f]!;
               // Only the fields written: an owner's edit to another field
@@ -717,7 +813,7 @@ class InboundRun {
           } else if (pending.kind === "move") {
             next.list_sid = pending.list!;
             this.report.moved++;
-          } else {
+          } else if (pending.kind === "repair") {
             this.report.repaired++;
           }
           await this.save(next);
@@ -728,7 +824,7 @@ class InboundRun {
           const snap = this.snaps.get(p.snapId);
           // A refused repair would be planned again every run: it waits like
           // a refused create.
-          if (pending.kind === "repair" && code === "adapter_scope" && snap) return this.reject(p.snapId, snap.list_sid, code);
+          if ((pending.kind === "repair" || pending.kind === "link") && code === "adapter_scope" && snap) return this.reject(p.snapId, snap.list_sid, code);
           this.report.errors.push(`${p.snapId}: ${code}`);
           this.done.add(p.snapId);
         } else {

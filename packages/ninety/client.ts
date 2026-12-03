@@ -30,8 +30,11 @@ export interface NinetyClient {
   queryTodos(q: Omit<GetTodosQuery, "page" | "pageSize" | "sort">): Promise<NinetyTodo[]>;
   getTodo(id: string): Promise<NinetyTodo | null>;
   companyTodos(o: { deleted: boolean }): Promise<NinetyTodoSummary[]>;
-  queryRocks(q: { userIds?: string[] }): Promise<NinetyRock[]>;
+  // Active rocks, or archived ones with archived: true; every future scope.
+  queryRocks(q: { userIds?: string[]; archived?: boolean }): Promise<NinetyRock[]>;
+  getRock(id: string): Promise<NinetyRock | null>;
   rockMilestones(rockId: string): Promise<NinetyMilestone[]>;
+  getMilestone(id: string): Promise<NinetyMilestone | null>;
   updateTodo(id: string, patch: UpdateTodo): Promise<NinetyTodo>;
 }
 
@@ -237,7 +240,10 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
       throw badResponse("/todos/company", "too many pages");
     },
     queryRocks(q) {
-      const filter: Json = q.userIds && q.userIds.length ? { userIds: q.userIds.join(",") } : {};
+      // Every future scope: the spec gives futureScope no default, and a rock
+      // planned for a later quarter missing from the results would read as gone.
+      const filter: Json = { futureScope: "all", ...(q.archived !== undefined ? { archived: q.archived } : {}) };
+      if (q.userIds && q.userIds.length) filter.userIds = q.userIds.join(",");
       return walkPaged(
         "/rocks/query/paged",
         ROCK_PAGE_SIZE,
@@ -246,9 +252,19 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
         toRock,
       );
     },
+    async getRock(id) {
+      const body = await call("GET", `/rocks/${checkId(id, "rock")}`, { notFoundNull: true });
+      return body === null ? null : toRock(body, "/rocks/{id}");
+    },
     async rockMilestones(rockId) {
-      const path = `/rocks/${checkId(rockId, "rock")}/milestones`;
-      return list(await call("GET", path), "/rocks/{id}/milestones", toMilestone);
+      const body = await call("GET", `/rocks/${checkId(rockId, "rock")}/milestones`);
+      // The spec's schema is one MilestoneResponseDTO, its description "all
+      // Milestones for a Rock": an array is read as such, a lone object as one.
+      return list(isObject(body) ? [body] : body, "/rocks/{id}/milestones", toMilestone);
+    },
+    async getMilestone(id) {
+      const body = await call("GET", `/milestones/${checkId(id, "milestone")}`, { notFoundNull: true });
+      return body === null ? null : toMilestone(body, "/milestones/{id}");
     },
     async updateTodo(id, patch) {
       const body = await call("PATCH", `/todos/${checkId(id, "to-do")}`, { body: patch });

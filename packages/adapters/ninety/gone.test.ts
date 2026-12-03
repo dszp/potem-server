@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
-import type { NinetyTodo, NinetyTodoSummary } from "@potem/ninety/types";
-import { confirmDeletions, resolveGone } from "./gone";
+import type { NinetyMilestone, NinetyRock, NinetyTodo, NinetyTodoSummary } from "@potem/ninety/types";
+import { confirmDeletions, resolveGone, resolveRecordsGone } from "./gone";
 import { createMemoryStore } from "./memory-store";
 
 const ME = "aaaaaaaaaaaaaaaaaaaaaaa9";
@@ -114,6 +114,39 @@ describe("resolveGone", () => {
   it("a 401 stops the pass", async () => {
     const { c } = client({ company: forbidden, get: { [id(1)]: new NinetyError("unauthorized", "x", 401) } });
     await expect(resolveGone([id(1)], { ninety: c, selfUserId: ME, store: store() })).rejects.toMatchObject({ code: "unauthorized" });
+  });
+});
+
+describe("resolveRecordsGone", () => {
+  it("reads rocks and milestones by id: deleted flag, owner, two 404s, failures kept", async () => {
+    const s = store();
+    const calls: string[] = [];
+    const rocks: Record<string, NinetyRock | null | NinetyError> = {
+      [id(1)]: { id: id(1), userId: ME, deleted: true } as NinetyRock,
+      [id(2)]: { id: id(2), userId: SOMEONE, deleted: false } as NinetyRock,
+      [id(3)]: { id: id(3), userId: ME, deleted: false, archived: true } as NinetyRock,
+      [id(4)]: null,
+      [id(5)]: new NinetyError("server", "x", 503),
+    };
+    const milestones: Record<string, NinetyMilestone | null> = { [id(6)]: { id: id(6), userId: ME, isDeleted: true } as NinetyMilestone, [id(7)]: null };
+    const c = {
+      getRock: async (r: string) => {
+        calls.push(`rock ${r}`);
+        const v = rocks[r];
+        if (v instanceof NinetyError) throw v;
+        return v;
+      },
+      getMilestone: async (m: string) => {
+        calls.push(`milestone ${m}`);
+        return milestones[m];
+      },
+    } as unknown as NinetyClient;
+    const ids = [...[1, 2, 3, 4, 5].map((n) => `rock-${id(n)}`), `milestone-${id(6)}`, `milestone-${id(7)}`];
+    const first = await resolveRecordsGone(ids, { ninety: c, selfUserId: ME, store: s });
+    expect([...first.values()]).toEqual(["deleted", "reassigned", "present", "unknown", "unknown", "deleted", "unknown"]);
+    expect(calls).toEqual([...[1, 2, 3, 4, 5].map((n) => `rock ${id(n)}`), `milestone ${id(6)}`, `milestone ${id(7)}`]);
+    const second = await resolveRecordsGone([`rock-${id(4)}`, `milestone-${id(7)}`], { ninety: c, selfUserId: ME, store: s });
+    expect([...second.values()]).toEqual(["deleted", "deleted"]);
   });
 });
 

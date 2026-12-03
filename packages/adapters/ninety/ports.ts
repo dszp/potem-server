@@ -3,10 +3,10 @@
 // reaches Potem and its storage only through them.
 
 import type { AdapterStateName } from "@potem/core/adapters/registry";
-import type { FeedComment, FeedList, FeedPage, FeedTask } from "@potem/core/index/feed-types";
+import type { FeedComment, FeedList, FeedPage, FeedStep, FeedTask } from "@potem/core/index/feed-types";
 import type { MutationIn, MutationResult } from "@potem/core/sync/mutations";
 
-export type { AdapterStateName, FeedComment, FeedList, FeedPage, FeedTask, MutationResult };
+export type { AdapterStateName, FeedComment, FeedList, FeedPage, FeedStep, FeedTask, MutationResult };
 export type Mutation = MutationIn;
 
 // The server's /api/v1, called with the adapter's credential.
@@ -43,6 +43,11 @@ export interface Snapshot {
   // without it, ownership lost), but nothing shows the owner deleted it:
   // nothing is planned for it until it is back.
   missing?: boolean;
+  // A milestone: its rock's id.
+  parent?: string;
+  // A milestone kept as a step of its rock's task (milestones: "steps"): the
+  // step's sid. task_sid is then the rock's task.
+  step?: string;
 }
 
 // putSettings was given a rev other than the stored one: another device saved first.

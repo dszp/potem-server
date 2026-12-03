@@ -86,15 +86,16 @@ export function canonicalPotem(t: FeedTask): FieldValues {
   };
 }
 
-const hashAll = (v: FieldValues): FieldValues =>
+// Hashes canonical values field by field.
+export const hashValues = (v: FieldValues): FieldValues =>
   Object.fromEntries(SNAPSHOT_FIELDS.map((f) => [f, sha256Hex(v[f])])) as FieldValues;
 
 export function hashNinety(t: NinetyTodo | NinetyRock | NinetyMilestone, comments: readonly FeedComment[]): FieldValues {
-  return hashAll(canonicalNinety(t, comments));
+  return hashValues(canonicalNinety(t, comments));
 }
 
 export function hashPotem(t: FeedTask): FieldValues {
-  return hashAll(canonicalPotem(t));
+  return hashValues(canonicalPotem(t));
 }
 
 // The fields whose hashes differ, in SNAPSHOT_FIELDS order.

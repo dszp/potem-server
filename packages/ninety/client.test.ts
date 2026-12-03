@@ -189,6 +189,35 @@ describe("NinetyClient", () => {
     expect(m).not.toHaveProperty("ownedByUserId");
   });
 
+  it("queryRocks sends archived and every future scope", async () => {
+    const { client, calls } = mk([json({ items: [], totalCount: 0 })]);
+    await client.queryRocks({ userIds: [ID(90)], archived: true });
+    expect(calls[0].body).toMatchObject({ archived: true, futureScope: "all", userIds: ID(90) });
+  });
+
+  it("rockMilestones takes an array or the single object the spec documents", async () => {
+    const m = (n: number) => ({ _id: ID(n), rockId: ID(3), companyId: ID(91), teamId: ID(5), ownedByUserId: ID(90), title: `M${n}`, dueDate: "2026-02-01T00:00:00.000Z", isDone: false, isDeleted: false });
+    // The spec types GET /rocks/{id}/milestones as one MilestoneResponseDTO while
+    // describing it as "all Milestones"; both shapes are read.
+    expect((await mk([json(m(7))]).client.rockMilestones(ID(3))).map((x) => x.id)).toEqual([ID(7)]);
+    expect((await mk([json([m(7), m(8)])]).client.rockMilestones(ID(3))).map((x) => x.id)).toEqual([ID(7), ID(8)]);
+    expect((await caught(mk([json("nope")]).client.rockMilestones(ID(3)))).code).toBe("bad_response");
+  });
+
+  it("getRock and getMilestone read by id and return null on 404", async () => {
+    const rock = { _id: ID(3), userId: ID(90), teamId: ID(5), companyId: ID(91), title: "R", archived: false, deleted: false, completed: false, dueDate: "2026-03-31T00:00:00.000Z", statusCode: "ON_TRACK" };
+    const ms = { _id: ID(7), rockId: ID(3), companyId: ID(91), teamId: ID(5), ownedByUserId: ID(90), title: "M", dueDate: "2026-02-01T00:00:00.000Z", isDone: false, isDeleted: false };
+    const a = mk([json(rock)]);
+    expect(await a.client.getRock(ID(3))).toMatchObject({ id: ID(3), userId: ID(90) });
+    expect(a.calls[0]).toMatchObject({ method: "GET", path: `/rocks/${ID(3)}` });
+    const b = mk([json(ms)]);
+    expect(await b.client.getMilestone(ID(7))).toMatchObject({ id: ID(7), userId: ID(90) });
+    expect(b.calls[0]).toMatchObject({ method: "GET", path: `/milestones/${ID(7)}` });
+    expect(await mk([json({}, 404)]).client.getRock(ID(3))).toBeNull();
+    expect(await mk([json({}, 404)]).client.getMilestone(ID(7))).toBeNull();
+    expect((await caught(mk([]).client.getRock("bad"))).code).toBe("bad_request");
+  });
+
   it("maps 401 to unauthorized and never retries it", async () => {
     const { client, calls, sleeps } = mk([json({}, 401)]);
     expect((await caught(client.teams())).code).toBe("unauthorized");
@@ -305,6 +334,7 @@ describe("NinetyClient", () => {
       if (c.path === "/todos/query/paged" || c.path === "/rocks/query/paged") return json({ items: [], totalCount: 0 });
       if (c.path === "/todos/company") return json({ data: [], pagination: { nextToken: null } });
       if (c.path === `/todos/${ID(1)}`) return json(todo(1));
+      if (c.path === `/rocks/${ID(3)}` || c.path === `/milestones/${ID(7)}`) return json({}, 404);
       return json([]);
     });
     const methods: Array<[string, () => Promise<unknown>]> = [
@@ -315,14 +345,18 @@ describe("NinetyClient", () => {
       ["getTodo", () => client.getTodo(ID(1))],
       ["companyTodos", () => client.companyTodos({ deleted: false })],
       ["queryRocks", () => client.queryRocks({})],
+      ["getRock", () => client.getRock(ID(3))],
       ["rockMilestones", () => client.rockMilestones(ID(3))],
+      ["getMilestone", () => client.getMilestone(ID(7))],
       ["updateTodo", () => client.updateTodo(ID(1), { title: "x" }).catch(() => undefined)],
     ];
     for (const [name, run] of methods) await run().catch((e) => { if (name !== "updateTodo") throw e; });
     // Every method on the interface is in the walk.
     expect(methods.map(([n]) => n).sort()).toEqual(Object.keys(client).sort());
-    const seen = new Set(calls.map((c) => `${c.method} ${c.path.replace(ID(1), "{id}").replace(ID(3), "{id}")}`));
+    const seen = new Set(calls.map((c) => `${c.method} ${c.path.replace(ID(1), "{id}").replace(ID(3), "{id}").replace(ID(7), "{id}")}`));
     expect([...seen].sort()).toEqual([
+      "GET /milestones/{id}",
+      "GET /rocks/{id}",
       "GET /rocks/{id}/milestones",
       "GET /teams",
       "GET /todos/company",
