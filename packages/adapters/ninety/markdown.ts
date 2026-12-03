@@ -269,7 +269,34 @@ function inline(s: string): string {
   return out;
 }
 
+// A note longer than this (UTF-8) goes to Ninety as escaped plain text, not
+// parsed as Markdown: delimiters() builds four Int32 tables per paragraph,
+// which on a note of megabytes costs more memory than the note is worth.
+export const MARKDOWN_HTML_MAX_BYTES = 256 * 1024;
+
+function utf8Length(s: string): number {
+  // Every UTF-16 unit is one to three bytes, so most notes are decided
+  // without encoding.
+  if (s.length > MARKDOWN_HTML_MAX_BYTES || s.length * 3 <= MARKDOWN_HTML_MAX_BYTES) return s.length;
+  return new TextEncoder().encode(s).length;
+}
+
+// The same paragraphs and line breaks as markdownToHtml, every character as text.
+function plainTextToHtml(text: string): string {
+  let out = "";
+  for (const raw of text.replace(/\r\n?/g, "\n").split(/\n[ \t]*\n+/)) {
+    const block = raw.trim();
+    if (block === "") continue;
+    out += `<p>${block
+      .split("\n")
+      .map((l) => escapeHtml(l.trim()))
+      .join("<br>")}</p>`;
+  }
+  return out;
+}
+
 export function markdownToHtml(md: string): string {
+  if (utf8Length(md) > MARKDOWN_HTML_MAX_BYTES) return plainTextToHtml(md);
   const blocks = md.replace(/\r\n?/g, "\n").split(/\n[ \t]*\n+/);
   let out = "";
   for (const raw of blocks) {

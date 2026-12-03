@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { descriptionToMarkdown, htmlToMarkdown, markdownToHtml } from "./markdown";
+import { MARKDOWN_HTML_MAX_BYTES, descriptionToMarkdown, htmlToMarkdown, markdownToHtml } from "./markdown";
 
 describe("htmlToMarkdown", () => {
   it("htmlToMarkdown keeps lists, bold, links", () => {
@@ -102,6 +102,29 @@ describe("markdownToHtml", () => {
     }
     const html = markdownToHtml(docs.join("\n\n"));
     expect(markdownToHtml(htmlToMarkdown(html))).toBe(html);
+  });
+
+  it("renders a note of exactly 256 KB as Markdown", () => {
+    const head = "**bold** & <i>\n";
+    const md = head + "x".repeat(MARKDOWN_HTML_MAX_BYTES - head.length);
+    expect(new TextEncoder().encode(md).length).toBe(MARKDOWN_HTML_MAX_BYTES);
+    expect(markdownToHtml(md).startsWith("<p><strong>bold</strong> &amp; &lt;i&gt;<br>")).toBe(true);
+  });
+
+  it("sends a note over 256 KB as escaped plain text", () => {
+    const head = "**bold** & <i> [a](https://example.com)\nsecond line\n\n- item\n\n";
+    const tail = "x".repeat(MARKDOWN_HTML_MAX_BYTES + 1 - head.length);
+    const md = head + tail;
+    expect(new TextEncoder().encode(md).length).toBe(MARKDOWN_HTML_MAX_BYTES + 1);
+    expect(markdownToHtml(md)).toBe(
+      "<p>**bold** &amp; &lt;i&gt; [a](https://example.com)<br>second line</p><p>- item</p>" + `<p>${tail}</p>`,
+    );
+  });
+
+  it("counts the cap in UTF-8 bytes, not characters", () => {
+    const md = "é".repeat(MARKDOWN_HTML_MAX_BYTES / 2 - 2) + "**a**";
+    expect(new TextEncoder().encode(md).length).toBe(MARKDOWN_HTML_MAX_BYTES + 1);
+    expect(markdownToHtml(md)).toBe(`<p>${"é".repeat(MARKDOWN_HTML_MAX_BYTES / 2 - 2)}**a**</p>`);
   });
 });
 
