@@ -47,6 +47,18 @@ describe("Ninety settings", () => {
     expect(s.teams[TEAM_B]).toEqual({ todos: LIST_1, rocks: null, milestones: "off" });
     expect(ok({ teams: { [TEAM_A]: { rocks: LIST_2, milestones: "steps" } } }).teams[TEAM_A].milestones).toBe("steps");
     expect(errorFields({ teams: { [TEAM_A]: { rocks: LIST_2, milestones: "sometimes" } } })).toEqual([`teams.${TEAM_A}.milestones`]);
+    // Without a rocks list there are no milestones to sync, whatever the row says.
+    for (const m of ["tasks", "steps"]) {
+      expect(ok({ teams: { [TEAM_A]: { todos: LIST_1, rocks: null, milestones: m } } }).teams[TEAM_A].milestones, m).toBe("off");
+    }
+  });
+
+  it("refuses more than 500 teams and reports at most 50 errors", () => {
+    const team = (i: number) => i.toString(16).padStart(24, "0");
+    const many = (n: number, row: unknown) => Object.fromEntries(Array.from({ length: n }, (_, i) => [team(i), row]));
+    expect(Object.keys(ok({ teams: many(500, { todos: LIST_1 }) }).teams)).toHaveLength(500);
+    expect(errorFields({ teams: many(501, { todos: LIST_1 }) })).toEqual(["teams"]);
+    expect(errorFields({ teams: many(200, { todos: "" }) })).toHaveLength(50);
   });
 
   it("writes accepts off, dry_run or a subset of the fields", () => {

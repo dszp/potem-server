@@ -5,7 +5,7 @@
 // clear.
 
 import { describe, expect, it } from "vitest";
-import { StaleSettings, type AdapterStore, type Snapshot } from "./ports";
+import { StaleSettings, type AdapterStore, type SecretName, type Snapshot } from "./ports";
 import { DEFAULT_SETTINGS } from "./settings";
 
 export interface StoreUnderTest {
@@ -14,6 +14,44 @@ export interface StoreUnderTest {
 }
 
 const SECRET = "test-token-not-real-4f1c9e";
+
+// One value per secret, each a whole number of 3-byte groups long, so its
+// base64 has no padding and shows up unchanged inside any longer base64 run.
+export const CONTRACT_SECRETS: Record<SecretName, string> = {
+  token: "test-token-not-real-4f1c9e-0a7",
+  credential: "pad_made-up-credential-not-real-7",
+  private_key: '{"kty":"EC","d":"made-up-d-not-real-3"}',
+};
+
+// The encodings of each secret found in `dump`, as "<name> <encoding>": the
+// raw text, as escaped inside JSON, base64 with and without padding,
+// base64url, and hex in either case.
+export function clearTextLeaks(dump: string, secrets: Record<string, string>): string[] {
+  const found: string[] = [];
+  for (const [name, secret] of Object.entries(secrets)) {
+    for (const [encoding, form] of Object.entries(encodings(secret))) {
+      if (dump.includes(form)) found.push(`${name} ${encoding}`);
+    }
+  }
+  return found;
+}
+
+function encodings(secret: string): Record<string, string> {
+  const bytes = new TextEncoder().encode(secret);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  const base64 = btoa(bin);
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return {
+    raw: secret,
+    json: JSON.stringify(secret).slice(1, -1),
+    base64,
+    "base64 unpadded": base64.replace(/=+$/, ""),
+    base64url: base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+    "hex lower": hex,
+    "hex upper": hex.toUpperCase(),
+  };
+}
 
 function snapshot(id: string, counter = 0): Snapshot {
   const hashes = { title: "t", body: "b", due: "d", completed: "c", comments: "m" };
@@ -83,12 +121,10 @@ export function storeContract(name: string, make: () => Promise<StoreUnderTest>)
     it("never holds a secret in clear", async () => {
       const { store, dump } = await make();
       const before = await dump();
-      await store.putSecret("token", SECRET);
-      await store.putSecret("private_key", `{"kty":"EC","d":"${SECRET}-d"}`);
+      for (const [n, v] of Object.entries(CONTRACT_SECRETS)) await store.putSecret(n as SecretName, v);
       const after = await dump();
       expect(after).not.toBe(before); // the secrets were written somewhere
-      expect(after).not.toContain(SECRET);
-      expect(after).not.toContain(btoa(SECRET));
+      expect(clearTextLeaks(after, CONTRACT_SECRETS)).toEqual([]);
     });
 
     it("keeps snapshots by id", async () => {
@@ -117,12 +153,12 @@ export function storeContract(name: string, make: () => Promise<StoreUnderTest>)
     it("wipe removes settings, secrets, snapshots and meta", async () => {
       const { store } = await make();
       await store.putSettings({ ...DEFAULT_SETTINGS, poll_minutes: 15 }, 0);
-      await store.putSecret("token", SECRET);
+      for (const [n, v] of Object.entries(CONTRACT_SECRETS)) await store.putSecret(n as SecretName, v);
       await store.putSnapshot(snapshot("todo-1"));
       await store.putMeta("cursor", "c1");
       await store.wipe();
       expect(await store.getSettings()).toEqual({ settings: DEFAULT_SETTINGS, rev: 0 });
-      expect(await store.getSecret("token")).toBeNull();
+      for (const n of Object.keys(CONTRACT_SECRETS)) expect(await store.getSecret(n as SecretName), n).toBeNull();
       expect(await store.snapshots()).toEqual([]);
       expect(await store.getMeta("cursor")).toBeNull();
     });

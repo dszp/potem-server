@@ -38,6 +38,9 @@ const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const LIST_NAME_MAX = 255;
 const SID_MAX = 128;
 const EMAIL_MAX = 254;
+// Bounds on what one PUT can make the adapter hold or answer.
+const TEAMS_MAX = 500;
+const ERRORS_MAX = 50;
 
 export function settingsSchema(): AdapterSchema {
   return {
@@ -112,7 +115,7 @@ export function validateSettings(
   if (!isObject(v)) return { errors: [{ field: "", message: "Settings must be an object." }] };
   const errors: FieldError[] = [];
   const fail = (field: string, message: string): null => {
-    errors.push({ field, message });
+    if (errors.length < ERRORS_MAX) errors.push({ field, message });
     return null;
   };
   const has = (k: string) => Object.hasOwn(v, k);
@@ -174,6 +177,7 @@ export function validateSettings(
   const teams: Record<string, TeamMapping> = {};
   if (has("teams")) {
     if (!isObject(v.teams)) fail("teams", "Expected an object.");
+    else if (Object.keys(v.teams).length > TEAMS_MAX) fail("teams", `Map at most ${TEAMS_MAX} teams.`);
     else {
       for (const [id, row] of Object.entries(v.teams)) {
         const at = `teams.${id}`;
@@ -188,11 +192,13 @@ export function validateSettings(
         for (const k of Object.keys(row)) if (!["todos", "rocks", "milestones"].includes(k)) fail(`${at}.${k}`, "Unknown setting.");
         const todos = listRef(`${at}.todos`, row.todos);
         const rocks = listRef(`${at}.rocks`, row.rocks);
-        let milestones: MilestoneMode = rocks === null ? "off" : "tasks";
+        let milestones: MilestoneMode = "tasks";
         if (row.milestones !== undefined) {
           if (!MILESTONE_MODES.includes(row.milestones as MilestoneMode)) fail(`${at}.milestones`, "Choose tasks, steps or off.");
           else milestones = row.milestones as MilestoneMode;
         }
+        // Milestones belong to rocks: with no rocks list there are none to sync.
+        if (rocks === null) milestones = "off";
         teams[id] = { todos, rocks, milestones };
       }
     }

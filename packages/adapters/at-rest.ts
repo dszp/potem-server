@@ -1,8 +1,9 @@
 // Sealing an adapter's secrets at rest, under the host secret ADAPTER_SEAL_KEY
 // (a Worker secret on Cloudflare, an environment variable on Node). Each
-// secret name gets its own key, HKDF-derived with its own `info`, as
-// packages/core/auth/crypto.ts derives the server's keys; the same string is
-// the AES-GCM additional data, so a value moved to another name doesn't open.
+// adapter's secret gets its own key, HKDF-derived with its own `info`
+// (adapter id and secret name), as packages/core/auth/crypto.ts derives the
+// server's keys; the same string is the AES-GCM additional data, so a value
+// moved to another name or adapter doesn't open.
 // Someone who can read the adapter's tables still needs the host secret.
 //
 // This is not the sealing the apps use to send a secret to the adapter
@@ -18,22 +19,25 @@ export function checkSealKey(sealKey: string): void {
   if (typeof sealKey !== "string" || sealKey.length < SEAL_KEY_MIN_LENGTH) throw new Error("adapter_seal_key_invalid");
 }
 
-function info(name: string): string {
-  return `potem-adapter-store/v1|${name}`;
+// "|" separates the parts, so neither part may hold one.
+function info(adapterId: string, name: string): string {
+  if (adapterId === "" || name === "" || adapterId.includes("|") || name.includes("|")) throw new Error("adapter_seal_label_invalid");
+  return `potem-adapter-store/v1|${adapterId}|${name}`;
 }
 
-async function key(sealKey: string, name: string): Promise<CryptoKey> {
+async function key(sealKey: string, label: string): Promise<CryptoKey> {
   checkSealKey(sealKey);
   const ikm = await crypto.subtle.importKey("raw", enc.encode(sealKey), "HKDF", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: SALT, info: enc.encode(info(name)) }, ikm, 256);
+  const bits = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: SALT, info: enc.encode(label) }, ikm, 256);
   return crypto.subtle.importKey("raw", bits, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
 // AES-256-GCM, random 12-byte nonce, stored as "v1:" + base64url(nonce ‖ ciphertext ‖ tag).
-export async function sealAtRest(sealKey: string, name: string, plaintext: string): Promise<string> {
+export async function sealAtRest(sealKey: string, adapterId: string, name: string, plaintext: string): Promise<string> {
+  const label = info(adapterId, name);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(
-    await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(info(name)) }, await key(sealKey, name), enc.encode(plaintext)),
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(label) }, await key(sealKey, label), enc.encode(plaintext)),
   );
   const out = new Uint8Array(iv.length + ct.length);
   out.set(iv);
@@ -41,14 +45,15 @@ export async function sealAtRest(sealKey: string, name: string, plaintext: strin
   return PREFIX + toBase64Url(out);
 }
 
-// Throws on a tampered value, another name, or another seal key.
-export async function openAtRest(sealKey: string, name: string, sealed: string): Promise<string> {
+// Throws on a tampered value, another adapter or name, or another seal key.
+export async function openAtRest(sealKey: string, adapterId: string, name: string, sealed: string): Promise<string> {
+  const label = info(adapterId, name);
   if (!sealed.startsWith(PREFIX)) throw new Error("sealed_value_unreadable");
   const raw = fromBase64Url(sealed.slice(PREFIX.length));
   if (raw.length < 12 + 16) throw new Error("sealed_value_unreadable");
   const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: raw.slice(0, 12), additionalData: enc.encode(info(name)) },
-    await key(sealKey, name),
+    { name: "AES-GCM", iv: raw.slice(0, 12), additionalData: enc.encode(label) },
+    await key(sealKey, label),
     raw.slice(12),
   );
   return new TextDecoder().decode(pt);
@@ -62,7 +67,12 @@ function toBase64Url(bytes: Uint8Array): string {
 
 function fromBase64Url(s: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]*$/.test(s)) throw new Error("sealed_value_unreadable");
-  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4));
+  let bin: string;
+  try {
+    bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4));
+  } catch {
+    throw new Error("sealed_value_unreadable");
+  }
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;

@@ -7,6 +7,8 @@ import { checkSealKey, openAtRest, sealAtRest } from "../at-rest";
 import { StaleSettings, type AdapterStore, type NinetySettings, type SecretName, type Snapshot } from "./ports";
 import { DEFAULT_SETTINGS } from "./settings";
 
+const ADAPTER_ID = "ninety";
+
 export function createMemoryStore(o: { sealKey: string }): { store: AdapterStore; dump(): string } {
   checkSealKey(o.sealKey);
   let settings: { json: string; rev: number } | null = null;
@@ -27,10 +29,10 @@ export function createMemoryStore(o: { sealKey: string }): { store: AdapterStore
     },
     async getSecret(n) {
       const sealed = secrets.get(n);
-      return sealed === undefined ? null : openAtRest(o.sealKey, n, sealed);
+      return sealed === undefined ? null : openAtRest(o.sealKey, ADAPTER_ID, n, sealed);
     },
     async putSecret(n, v) {
-      secrets.set(n, await sealAtRest(o.sealKey, n, v));
+      secrets.set(n, await sealAtRest(o.sealKey, ADAPTER_ID, n, v));
     },
     async deleteSecret(n) {
       secrets.delete(n);
