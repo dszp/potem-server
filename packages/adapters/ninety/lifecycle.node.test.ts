@@ -275,6 +275,32 @@ describe("the first pass after enable", () => {
     await h.handler.drain();
   });
 
+  it("a first pass whose only error is sub_resources_unavailable moves to active", async () => {
+    const { h, n } = await enabling();
+    const info = h.potem.info;
+    h.potem.info = async () => ({ ...(await info()), sub_resources: false });
+    const r = await syncPass(n.deps());
+    expect(r.inbound?.errors).toEqual(["sub_resources_unavailable"]);
+    expect(await localState(h.store)).toBe("active");
+    expect(await serverStates(h)).toEqual(["active"]);
+    await h.handler.drain();
+  });
+
+  it("backfill_pending stays enabling until the backfill drains", async () => {
+    const { h, n } = await enabling();
+    const info = h.potem.info;
+    h.potem.info = async () => ({ ...(await info()), backfill_remaining: 99 });
+    const r = await syncPass(n.deps());
+    expect(r.inbound?.errors).toEqual(["backfill_pending"]);
+    expect(await localState(h.store)).toBe("enabling");
+    expect(await serverStates(h)).not.toContain("active");
+    // Drained: the next pass is clean.
+    h.potem.info = info;
+    expect(await syncPass(n.deps())).toMatchObject({ ran: true, state: "active" });
+    expect(await serverStates(h)).toEqual(["active"]);
+    await h.handler.drain();
+  });
+
   it("a clean first pass moves to active and reports it", async () => {
     const { h, n } = await enabling();
     const r = await syncPass(n.deps());

@@ -177,6 +177,10 @@ export async function settingsContext(store: AdapterStore): Promise<{ dryRunComp
 
 // --- the sync pass --------------------------------------------------------------
 
+// Inbound errors that don't keep an enable from finishing: each describes the
+// server, not the pass, and can last for good.
+const NON_BLOCKING: ReadonlySet<string> = new Set(["sub_resources_unavailable"]);
+
 // ran false: the state doesn't sync (paused, error, off, removing).
 export interface SyncPassResult {
   ran: boolean;
@@ -217,7 +221,7 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   // server's enable leaves it enabling until this report. A pass with any
   // error, or without a confirmed identity, leaves it enabling, and the next
   // tick tries again.
-  const clean = inbound.errors.length === 0 && outbound.errors.length === 0 && (await store.getMeta(IDENTITY_META)) !== null;
+  const clean = inbound.errors.every((e) => NON_BLOCKING.has(e)) && outbound.errors.length === 0 && (await store.getMeta(IDENTITY_META)) !== null;
   const next: AdapterStateName = state === "enabling" && clean ? "active" : state;
   if (next !== state) await setState(store, next);
   try {
