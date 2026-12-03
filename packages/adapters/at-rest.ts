@@ -9,6 +9,8 @@
 // This is not the sealing the apps use to send a secret to the adapter
 // (seal.ts, ECIES to the adapter's public key).
 
+import { fromBase64Url, toBase64Url } from "./base64url";
+
 const enc = new TextEncoder();
 const SALT = enc.encode("potem-adapter-store");
 const PREFIX = "v1:";
@@ -50,30 +52,11 @@ export async function openAtRest(sealKey: string, adapterId: string, name: strin
   const label = info(adapterId, name);
   if (!sealed.startsWith(PREFIX)) throw new Error("sealed_value_unreadable");
   const raw = fromBase64Url(sealed.slice(PREFIX.length));
-  if (raw.length < 12 + 16) throw new Error("sealed_value_unreadable");
+  if (raw === null || raw.length < 12 + 16) throw new Error("sealed_value_unreadable");
   const pt = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: raw.slice(0, 12), additionalData: enc.encode(label) },
     await key(sealKey, label),
     raw.slice(12),
   );
   return new TextDecoder().decode(pt);
-}
-
-function toBase64Url(bytes: Uint8Array): string {
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function fromBase64Url(s: string): Uint8Array {
-  if (!/^[A-Za-z0-9_-]*$/.test(s)) throw new Error("sealed_value_unreadable");
-  let bin: string;
-  try {
-    bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4));
-  } catch {
-    throw new Error("sealed_value_unreadable");
-  }
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
 }

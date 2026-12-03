@@ -14,7 +14,9 @@ function sources(d: string): string[] {
   return readdirSync(d, { withFileTypes: true }).flatMap((e) => {
     const p = join(d, e.name);
     if (e.isDirectory()) return sources(p);
-    return p.endsWith(".ts") && !p.endsWith(".test.ts") ? [p] : [];
+    // *.gen.ts are generators run by hand on Node (seal-vector.gen.ts is the
+    // node:crypto second implementation of the sealing scheme), not adapter code.
+    return p.endsWith(".ts") && !p.endsWith(".test.ts") && !p.endsWith(".gen.ts") ? [p] : [];
   });
 }
 
