@@ -444,6 +444,25 @@ describe("dry-run completion and writes changes", () => {
     await h.handler.drain();
   });
 
+  it("a refused writes change doesn't undo a dry run a pass finished meanwhile", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, [todo(1)]);
+    await n.inbound();
+    await n.setWrites("dry_run");
+    expect(await dryRunCompleted(h.store)).toBe(false);
+    const { settings, rev } = await h.store.getSettings();
+    const put = h.store.putSettings.bind(h.store);
+    h.store.putSettings = async () => {
+      // The first full dry-run pass finishes while the save is in flight.
+      await n.outbound();
+      throw new Error("stale");
+    };
+    await expect(saveSettings(h.store, { ...settings, writes: "off" }, rev)).rejects.toThrow("stale");
+    h.store.putSettings = put;
+    expect(await dryRunCompleted(h.store)).toBe(true);
+    await h.handler.drain();
+  });
+
   it("a dry run with an error doesn't complete", async () => {
     const { h, n } = await synced("dry_run");
     await ownerEdit(h, 1, { title: "Owner title" });

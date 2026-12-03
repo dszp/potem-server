@@ -166,7 +166,9 @@ export async function saveSettings(store: AdapterStore, s: NinetySettings, rev: 
   try {
     next = await store.putSettings(s, rev);
   } catch (e) {
-    if (changed) await store.putMeta(DRY_RUN_DONE_META, prevDone ?? "");
+    // Only over the "" written above: a pass that finished meanwhile wrote the
+    // unchanged generation, which still counts.
+    if (changed && (await store.getMeta(DRY_RUN_DONE_META)) === "") await store.putMeta(DRY_RUN_DONE_META, prevDone ?? "");
     throw e;
   }
   if (changed) await store.putMeta(WRITES_GEN_META, String((await writesGen(store)) + 1));
