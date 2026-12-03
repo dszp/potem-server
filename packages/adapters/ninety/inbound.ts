@@ -38,7 +38,7 @@ import type { NinetyComment, NinetyUser } from "@potem/ninety/types";
 import { Feed, type MirrorTask } from "./feed";
 import { deleteGone } from "./gone";
 import { checkTickIdentity, readOwnTodos } from "./identity";
-import { ADAPTER, createdSid, mutationId, pendingKey, rejectionsKey, uuidFrom } from "./ids";
+import { ADAPTER, createdSid, pendingKey, rejectionsKey, snapMutationId, uuidFrom } from "./ids";
 import { todoUpstream, type Upstream } from "./mapping";
 import { htmlToText } from "./markdown";
 import type { AdapterStore, FeedComment, FeedTask, ListRef, Mutation, MutationResult, NinetySettings, PotemApi, Snapshot, SyncedField } from "./ports";
@@ -813,7 +813,7 @@ class InboundRun {
     ops: { op: Mutation["op"]; sid: string; fields: Record<string, unknown> }[],
   ): Promise<Item> {
     const counter = snap.counter + ops.length;
-    const mutations = ops.map((o, i) => this.mutation(mutationId(p.snapId, snap.counter + i + 1), o.op, o.sid, o.fields));
+    const mutations = ops.map((o, i) => this.mutation(snapMutationId(snap, snap.counter + i + 1), o.op, o.sid, o.fields));
     await this.save({ ...snap, counter });
     const pending: Pending = { ...what, mutations };
     await this.d.store.putMeta(pendingKey(p.snapId), JSON.stringify(pending));
@@ -852,7 +852,9 @@ class InboundRun {
           }
           await this.save(next);
         } else if (rejected && !rejected.ok) {
-          // A rejection is final for this id; the next plan numbers a new one.
+          // A rejection is final for this id; the next plan numbers a new one
+          // (stored() already moved the counter past it). So is
+          // mutation_id_conflict: the op goes again next run under a new id.
           await this.d.store.putMeta(pendingKey(p.snapId), "");
           const code = errorCode(rejected.rejected ?? "rejected");
           const snap = this.snaps.get(p.snapId);

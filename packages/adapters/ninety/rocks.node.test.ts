@@ -618,6 +618,82 @@ describe("rocks and milestones against the Node handler", () => {
     await h.handler.drain();
   });
 
+  it("a milestone back as a task after its rock is reassigned gets ids of its own", async () => {
+    const h = await rockSetup({ settings: withRocks("steps") });
+    h.world.admin = true;
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1)];
+    await h.run();
+    // A step update moves the step snapshot's counter past 0.
+    h.world.milestones[0].title = "Renamed once";
+    expect(await h.run()).toMatchObject({ updated: 1, errors: [] });
+    h.world.rocks = [rock(1, { userId: SOMEONE })];
+    h.ninety.getRock = async () => rock(1, { userId: SOMEONE });
+    await h.run();
+    await h.run();
+    expect(h.task(msTask(1))).toMatchObject({ title: "Renamed once" });
+    // Updates and the delete of the task form reuse none of the step's ids.
+    h.world.milestones[0].title = "Renamed twice";
+    expect(await h.run()).toMatchObject({ updated: 1, errors: [] });
+    expect(h.task(msTask(1))?.title).toBe("Renamed twice");
+    h.world.milestones = [];
+    h.ninety.getMilestone = async () => null;
+    expect(await h.run()).toMatchObject({ deleted: 0, errors: [] });
+    expect(await h.run()).toMatchObject({ deleted: 1, errors: [] });
+    expect(h.task(msTask(1))).toBeNull();
+    const ids = h.sent.flat().map((m) => m.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    await h.handler.drain();
+  });
+
+  it("a delete answered mutation_id_conflict goes again next tick under a new id", async () => {
+    const h = await rockSetup();
+    h.world.rocks = [rock(1)];
+    await h.run();
+    h.world.rocks = [];
+    h.ninety.getRock = async () => null;
+    await h.run();
+    const real = h.potem.mutate;
+    let conflicts = 0;
+    h.potem.mutate = async (batch) => {
+      if (conflicts === 0 && batch.some((m) => m.op === "task.delete")) {
+        conflicts++;
+        return batch.map((m) => ({ id: m.id, status: "rejected", error: "mutation_id_conflict" }));
+      }
+      return real(batch);
+    };
+    const r = await h.run();
+    expect(r).toMatchObject({ deleted: 0 });
+    expect(r.errors).toContain(`rock-${rockId(1)}: mutation_id_conflict`);
+    expect(h.task(rockTask(1))).not.toBeNull();
+    expect(await h.run()).toMatchObject({ deleted: 1 });
+    expect(h.task(rockTask(1))).toBeNull();
+    // The conflicted attempt never reached the server (the stub answered it).
+    const deletes = h.ops("task.delete").map((m) => m.id);
+    expect(deletes).toEqual([`ninety-rock-${rockId(1)}-2`]);
+    await h.handler.drain();
+  });
+
+  it("an update answered mutation_id_conflict goes again next tick under a new id", async () => {
+    const h = await rockSetup();
+    h.world.rocks = [rock(1)];
+    await h.run();
+    h.world.rocks[0].title = "Renamed";
+    const real = h.potem.mutate;
+    let conflicts = 0;
+    h.potem.mutate = async (batch) => {
+      if (conflicts === 0 && batch.some((m) => m.op === "task.update")) {
+        conflicts++;
+        return batch.map((m) => ({ id: m.id, status: "rejected", error: "mutation_id_conflict" }));
+      }
+      return real(batch);
+    };
+    expect((await h.run()).errors).toContain(`rock-${rockId(1)}: mutation_id_conflict`);
+    expect(await h.run()).toMatchObject({ updated: 1, errors: [] });
+    expect(h.task(rockTask(1))?.title).toBe("Renamed");
+    await h.handler.drain();
+  });
+
   it("a rock whose team is mapped off later keeps its task and stops updating", async () => {
     const h = await rockSetup();
     h.world.rocks = [rock(1)];

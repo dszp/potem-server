@@ -52,7 +52,7 @@
 // self user id is known.
 
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
-import { mutationId, pendingKey, rejectionsKey } from "./ids";
+import { pendingKey, rejectionsKey, snapMutationId } from "./ids";
 import type { AdapterStore, Mutation, PotemApi, Snapshot } from "./ports";
 import { errorCode, outcome } from "./results";
 
@@ -288,8 +288,8 @@ export async function deleteGone(d: GoneDeps, seen: Seen): Promise<GoneResult> {
     const counter = s.counter + 1;
     // A milestone kept as a step loses only its step; the rock's task stays.
     const m: Mutation = s.step
-      ? { id: mutationId(s.id, counter), at: d.now.toISOString(), op: "step.delete", sid: s.step, fields: {} }
-      : { id: mutationId(s.id, counter), at: d.now.toISOString(), op: "task.delete", sid: s.task_sid, fields: {} };
+      ? { id: snapMutationId(s, counter), at: d.now.toISOString(), op: "step.delete", sid: s.step, fields: {} }
+      : { id: snapMutationId(s, counter), at: d.now.toISOString(), op: "task.delete", sid: s.task_sid, fields: {} };
     // Nothing else for this to-do will be sent again.
     await d.store.putMeta(rejectionsKey(s.id), "");
     // The stored delete is written before the snapshot is flagged: a flagged
@@ -323,6 +323,15 @@ export async function deleteGone(d: GoneDeps, seen: Seen): Promise<GoneResult> {
         }
       }
       else if (o.rejected) result.errors.push(`${snapId}: ${errorCode(o.rejected)}`);
+      if (!o.ok && o.rejected && errorCode(o.rejected) === "mutation_id_conflict") {
+        // The id was used before for something else, never this delete: the
+        // same delete is stored under the next id and goes next tick.
+        const s = (await d.store.snapshot(snapId))!;
+        const counter = s.counter + 1;
+        await d.store.putMeta(pendingKey(snapId), JSON.stringify({ kind: "delete", mutations: [{ ...m, id: snapMutationId(s, counter) }] }));
+        await d.store.putSnapshot({ ...s, counter });
+        continue;
+      }
       // Answered either way: a rejection is final for this id.
       if (o.ok || o.rejected) await d.store.putMeta(pendingKey(snapId), "");
     }
