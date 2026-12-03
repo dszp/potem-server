@@ -157,8 +157,18 @@ const writesKey = (w: Writes) => JSON.stringify(Array.isArray(w) ? [...w].sort()
 export async function saveSettings(store: AdapterStore, s: NinetySettings, rev: number): Promise<number> {
   const { settings: current } = await store.getSettings();
   const changed = writesKey(current.writes) !== writesKey(s.writes);
+  // Cleared before the save so a crash after it can't leave the old dry run
+  // counting for new writes; put back if the save is refused, since writes and
+  // the generation are then unchanged and a cursor pass would never re-earn it.
+  const prevDone = changed ? await store.getMeta(DRY_RUN_DONE_META) : null;
   if (changed) await store.putMeta(DRY_RUN_DONE_META, "");
-  const next = await store.putSettings(s, rev);
+  let next: number;
+  try {
+    next = await store.putSettings(s, rev);
+  } catch (e) {
+    if (changed) await store.putMeta(DRY_RUN_DONE_META, prevDone ?? "");
+    throw e;
+  }
   if (changed) await store.putMeta(WRITES_GEN_META, String((await writesGen(store)) + 1));
   return next;
 }
@@ -221,7 +231,7 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   // server's enable leaves it enabling until this report. A pass with any
   // error, or without a confirmed identity, leaves it enabling, and the next
   // tick tries again.
-  const clean = inbound.errors.every((e) => NON_BLOCKING.has(e)) && outbound.errors.length === 0 && (await store.getMeta(IDENTITY_META)) !== null;
+  const clean = inbound.errors.every((e) => NON_BLOCKING.has(e)) && outbound.errors.length === 0 && Boolean(await store.getMeta(IDENTITY_META));
   const next: AdapterStateName = state === "enabling" && clean ? "active" : state;
   if (next !== state) await setState(store, next);
   try {

@@ -428,6 +428,22 @@ describe("dry-run completion and writes changes", () => {
     await h.handler.drain();
   });
 
+  it("a writes change refused as stale keeps a finished dry run", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, [todo(1)]);
+    await n.inbound();
+    await n.setWrites("dry_run");
+    await n.outbound();
+    expect(await dryRunCompleted(h.store)).toBe(true);
+    const { settings, rev } = await h.store.getSettings();
+    await expect(saveSettings(h.store, { ...settings, writes: ["completed"] }, rev + 5)).rejects.toThrow();
+    expect(await dryRunCompleted(h.store)).toBe(true);
+    // The next pass reads from its cursor and must not have to re-earn it.
+    await n.outbound();
+    expect(await dryRunCompleted(h.store)).toBe(true);
+    await h.handler.drain();
+  });
+
   it("a dry run with an error doesn't complete", async () => {
     const { h, n } = await synced("dry_run");
     await ownerEdit(h, 1, { title: "Owner title" });
