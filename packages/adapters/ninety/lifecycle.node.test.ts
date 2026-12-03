@@ -443,7 +443,7 @@ describe("actions", () => {
     await h.handler.drain();
   });
 
-  it("enable only from off or error", async () => {
+  it("enable only from off, error or enabling", async () => {
     const h = await setup();
     const n = ninetyWorld(h, []);
     expect(await runAction("enable", {}, n.deps(), { credential: h.token })).toEqual({ status: 200, body: { state: "enabling" } });

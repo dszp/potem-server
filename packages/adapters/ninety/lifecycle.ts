@@ -427,6 +427,15 @@ async function flagAll(store: AdapterStore): Promise<void> {
   for (const s of await store.snapshots()) if (s.state !== "deleted_by_adapter") await store.putSnapshot({ ...s, state: "deleted_by_adapter" });
 }
 
+// How far a removal has got, for the settings' status block; null when
+// none is under way or its plan isn't read yet.
+export async function removalProgress(store: AdapterStore): Promise<{ done: number; total: number } | null> {
+  const plan = JSON.parse((await store.getMeta(REMOVE_PLAN_META)) || "null") as RemovePlan | null;
+  if (!plan) return null;
+  const total = plan.tasks.length + plan.lists.length;
+  return { done: Math.min(Number(await store.getMeta(REMOVE_CURSOR_META)) || 0, total), total };
+}
+
 // One batch of the removal: "more" while anything is left, "done" once the
 // server has been told and the adapter's state is wiped.
 export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
@@ -498,7 +507,12 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
   const state = await localState(store);
   switch (a) {
     case "enable": {
-      if (state !== "off" && state !== "error") return invalidState(state);
+      // From enabling too: the server answers an enable it didn't keep (cut
+      // off, or taken over as stale) with 409 and lets the owner enable
+      // again, which reaches an adapter still enabling with a new credential.
+      // The new one replaces the stored one, which the server may never have
+      // committed.
+      if (state !== "off" && state !== "error" && state !== "enabling") return invalidState(state);
       if (extra.credential) await store.putSecret("credential", extra.credential);
       // The server's enable leaves it enabling: the next report must go out.
       await forgetReport(store);

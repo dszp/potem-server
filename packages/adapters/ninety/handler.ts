@@ -1,0 +1,317 @@
+// The Ninety adapter as a host runs it (plan Task 18): `relay`, the settings
+// and actions the server forwards from the owner's apps (SYNC-API section
+// 5.8), and `tick`, which the host calls every minute.
+//
+// relay has no header check: only the host's transport reaches it (a service
+// binding entrypoint on Cloudflare, an in-process call on Node), and the
+// server builds every request it sends. It answers only the statuses the
+// server relays (200, 409, 422); anything it can't route is 404, which the
+// server reports as a bad answer.
+//
+// One thing at a time. A tick and the owner's actions and settings saves run
+// one after another, through one promise chain per adapter instance, so an
+// action can't land in the middle of a pass (a Durable Object's input gate
+// doesn't cover awaits on outgoing calls, so it isn't enough on its own).
+// That covers one process only: keeping a second process from running the
+// same adapter is each host's job (Tasks 19 and 20). An action that can't
+// start within ACTION_WAIT_MS answers 409 busy, and one whose request was
+// given up while it waited doesn't run: the server stops waiting after 10
+// seconds, and an enable or a save applied after that would hold a
+// credential or settings the server never committed.
+
+import { toBase64Url } from "../base64url";
+import { openSecret, type KeyPair, type SealedSecret } from "../seal";
+import { acceptToken, type IdentityError } from "./identity";
+import { ADAPTER } from "./ids";
+import {
+  dryRunCompleted,
+  localState,
+  reconcileReport,
+  removalProgress,
+  removeStep,
+  runAction,
+  saveSettings,
+  settingsContext,
+  syncPass,
+  type LifecycleAction,
+} from "./lifecycle";
+import { StaleSettings, type AdapterDeps } from "./ports";
+import { settingsSchema, validateSettings } from "./settings";
+
+export interface NinetyAdapter {
+  relay(req: Request): Promise<Response>;
+  tick(now: Date): Promise<void>;
+}
+
+export interface NinetyAdapterOptions {
+  // How long an owner's request waits for a tick in progress; tests shorten it.
+  actionWaitMs?: number;
+}
+
+// Below the server's 10 s relay deadline (core api/adapters.ts RELAY_TIMEOUT_MS),
+// leaving the action itself a few seconds.
+const ACTION_WAIT_MS = 5_000;
+// The longest one tick spends on removal; the next tick goes on from there.
+const REMOVE_BUDGET_MS = 20_000;
+// A tick a little early still runs a due pass, so a 5-minute poll on a
+// 1-minute tick isn't pushed to 6 by the tick's own jitter.
+const DUE_SLACK_MS = 10_000;
+const LAST_PASS_META = "last_pass";
+const CREDENTIAL_HEADER = "x-potem-adapter-credential";
+const ACTIONS: readonly LifecycleAction[] = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"];
+const EC = { name: "ECDH", namedCurve: "P-256" } as const;
+
+type FieldError = { field: string; message: string };
+
+interface LastPass {
+  at: string;
+  state: string;
+  stopped: string | null;
+  errors: number;
+}
+
+const answer = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+const invalid = (errors: FieldError[]) => answer(422, { error: "invalid_settings", errors });
+const busy = () => answer(409, { error: "busy", retry: true });
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// What the settings form shows for a token check that failed, by field.
+const TOKEN_ERRORS: Record<IdentityError | "token_other_user", FieldError> = {
+  token_refused: { field: "token", message: "Ninety refused this token." },
+  identity_unknown: { field: "ninety_email", message: "No Ninety user has this email." },
+  identity_mismatch: { field: "token", message: "This token's to-dos belong to another Ninety user than this email." },
+  identity_unavailable: { field: "token", message: "Ninety didn't answer. Try again." },
+  token_other_user: { field: "token", message: "This token is for another Ninety account. Remove the adapter to switch accounts." },
+};
+
+export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions = {}): NinetyAdapter {
+  const { store } = deps;
+  const actionWaitMs = o.actionWaitMs ?? ACTION_WAIT_MS;
+
+  // --- one thing at a time ------------------------------------------------------
+
+  // Settles when the last holder releases; never rejects.
+  let chain: Promise<void> = Promise.resolve();
+
+  // Runs `fn` once everything queued before it has finished. With `waitMs`,
+  // gives up (null) when that takes longer, or when `signal` is aborted by
+  // then; a waiter that gave up keeps its place, so the order holds.
+  async function exclusive<T>(fn: () => Promise<T>, wait?: { ms: number; signal?: AbortSignal }): Promise<T | null> {
+    const prev = chain;
+    let release!: () => void;
+    const mine = new Promise<void>((r) => (release = r));
+    chain = prev.then(() => mine);
+    if (wait) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<false>((r) => (timer = setTimeout(() => r(false), wait.ms)));
+      const ready = await Promise.race([prev.then(() => true), late]);
+      clearTimeout(timer);
+      if (!ready || wait.signal?.aborted) {
+        void prev.then(release);
+        return null;
+      }
+    } else {
+      await prev;
+    }
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  // --- keys -----------------------------------------------------------------------
+
+  // The key pair apps seal secrets to, made on first use and kept with the
+  // secrets (sealed at rest by the store). Made once per process even when
+  // two reads race; across processes it is the host's single-instance rule.
+  let keyReady: Promise<{ priv: CryptoKey; pubRaw: Uint8Array }> | null = null;
+  function keys() {
+    keyReady ??= loadKeys().catch((e: unknown) => {
+      keyReady = null;
+      throw e;
+    });
+    return keyReady;
+  }
+  async function loadKeys(): Promise<{ priv: CryptoKey; pubRaw: Uint8Array }> {
+    let raw = await store.getSecret("private_key");
+    if (!raw) {
+      const pair = (await crypto.subtle.generateKey(EC, true, ["deriveBits"])) as unknown as KeyPair;
+      raw = JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey));
+      await store.putSecret("private_key", raw);
+    }
+    // The DOM and Workers types disagree on JsonWebKey; these are the fields used.
+    const jwk = JSON.parse(raw) as { kty: string; crv: string; x: string; y: string; d: string };
+    const priv = await crypto.subtle.importKey("jwk", jwk, EC, false, ["deriveBits"]);
+    const pub = await crypto.subtle.importKey("jwk", { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, EC, true, []);
+    return { priv, pubRaw: new Uint8Array((await crypto.subtle.exportKey("raw", pub)) as ArrayBuffer) };
+  }
+
+  // --- settings -------------------------------------------------------------------
+
+  async function readForm(): Promise<Response> {
+    const [{ settings, rev }, token, { pubRaw }] = await Promise.all([store.getSettings(), store.getSecret("token"), keys()]);
+    const raw = await store.getMeta(LAST_PASS_META);
+    const status = {
+      state: await localState(store),
+      writes: settings.writes,
+      dry_run_completed: await dryRunCompleted(store),
+      token_expires: settings.token_expires,
+      last_pass: raw ? (JSON.parse(raw) as LastPass) : null,
+      removal: await removalProgress(store),
+    };
+    return answer(200, {
+      schema: settingsSchema(),
+      // The token only as whether one is stored; list refs as stored (the
+      // server adds the owner's list names as list_choices).
+      values: { ...settings, token: { set: token !== null, expires: settings.token_expires } },
+      public_key: toBase64Url(pubRaw),
+      status,
+      rev,
+    });
+  }
+
+  async function saveForm(body: unknown): Promise<Response> {
+    if (!isObject(body)) return invalid([{ field: "", message: "Settings must be an object." }]);
+    if ((await localState(store)) === "removing") return answer(409, { error: "invalid_state", state: "removing" });
+    const { rev } = await store.getSettings();
+    // Checked before anything is opened: a secret sealed for a stale form
+    // wouldn't open anyway, and the owner must reload first.
+    if (body.rev !== rev) return answer(409, { error: "stale_settings" });
+    // Always the store's writes and dry run, never the request's.
+    const checked = validateSettings(body.values, await settingsContext(store));
+    const errors = "errors" in checked ? [...checked.errors] : [];
+
+    let token: string | null = null;
+    const secrets = body.sealed_secrets;
+    if (secrets !== undefined && secrets !== null) {
+      if (!isObject(secrets)) errors.push({ field: "sealed_secrets", message: "Expected an object." });
+      else {
+        for (const k of Object.keys(secrets)) if (k !== "token") errors.push({ field: k, message: "Unknown secret." });
+        if (secrets.token !== undefined && secrets.token !== null) {
+          try {
+            const { priv, pubRaw } = await keys();
+            token = await openSecret(priv, pubRaw, ADAPTER, "token", rev, secrets.token as SealedSecret);
+          } catch {
+            errors.push({ field: "token", message: "The token couldn't be read. Reload the settings and paste it again." });
+          }
+        }
+      }
+    }
+    if (errors.length || !("ok" in checked)) return invalid(errors);
+    const settings = checked.ok;
+
+    if (token !== null) {
+      if (token.trim() === "") return invalid([{ field: "token", message: "Paste a Ninety API token." }]);
+      // A new token must be the owner's, by the email these settings give.
+      const found = await acceptToken(deps.ninety(token), store, settings.ninety_email);
+      if ("error" in found) {
+        const e = TOKEN_ERRORS[found.error];
+        return invalid([settings.ninety_email === "" && e.field === "ninety_email" ? { field: "ninety_email", message: "Enter the email you sign in to Ninety with." } : e]);
+      }
+    }
+    let next: number;
+    try {
+      next = await saveSettings(store, settings, rev);
+    } catch (e) {
+      if (e instanceof StaleSettings) return answer(409, { error: "stale_settings" });
+      throw e;
+    }
+    // After the save: a crash between the two loses only the pasted token.
+    if (token !== null) await store.putSecret("token", token);
+    return answer(200, { rev: next });
+  }
+
+  // --- actions --------------------------------------------------------------------
+
+  async function action(a: string, req: Request, text: string): Promise<Response> {
+    if (!(ACTIONS as readonly string[]).includes(a)) return answer(422, { error: "unknown_action" });
+    let body: unknown = {};
+    if (text.trim() !== "") {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return answer(422, { error: "bad_json" });
+      }
+    }
+    // Enable's one-time hand-over of a new credential; no other action takes one.
+    const credential = a === "enable" ? (req.headers.get(CREDENTIAL_HEADER) ?? undefined) : undefined;
+    const r = await runAction(a as LifecycleAction, body, deps, credential ? { credential } : {});
+    return answer(r.status, r.body);
+  }
+
+  // --- the tick -------------------------------------------------------------------
+
+  async function pass(d: AdapterDeps, now: Date): Promise<void> {
+    let last: LastPass = { at: now.toISOString(), state: "error", stopped: "exception", errors: 0 };
+    try {
+      const r = await syncPass(d);
+      last = { at: now.toISOString(), state: r.state, stopped: r.stopped ?? null, errors: (r.inbound?.errors.length ?? 0) + (r.outbound?.errors.length ?? 0) };
+    } finally {
+      await store.putMeta(LAST_PASS_META, JSON.stringify(last));
+    }
+  }
+
+  async function due(now: Date): Promise<boolean> {
+    const raw = await store.getMeta(LAST_PASS_META);
+    if (!raw) return true;
+    const { poll_minutes } = (await store.getSettings()).settings;
+    return now.getTime() - Date.parse((JSON.parse(raw) as LastPass).at) >= poll_minutes * 60_000 - DUE_SLACK_MS;
+  }
+
+  async function runTick(now: Date): Promise<void> {
+    const d: AdapterDeps = { ...deps, now: () => now };
+    const state = await localState(store);
+    if (state === "removing") {
+      // The budget runs on the host's clock, which moves while the steps run.
+      const start = deps.now().getTime();
+      while ((await removeStep(d)) === "more" && deps.now().getTime() - start < REMOVE_BUDGET_MS);
+      return;
+    }
+    // enabling: every tick until a clean pass makes it active (syncPass).
+    if (state === "enabling" || (state === "active" && (await due(now)))) await pass(d, now);
+    // Every state but off and removing (reconcileReport skips those): a
+    // report the server refused or never got, and in error a token warning
+    // not yet sent.
+    await reconcileReport(d);
+  }
+
+  let ticking = false;
+
+  return {
+    async relay(req) {
+      const path = new URL(req.url).pathname;
+      if (path === "/settings" && req.method === "GET") return readForm();
+      const owner = path === "/settings" && req.method === "PUT" ? "settings" : path.startsWith("/actions/") && req.method === "POST" ? "action" : null;
+      if (!owner) return answer(404, { error: "not_found" });
+      const text = await req.text();
+      const r = await exclusive(
+        async () => {
+          if (owner === "action") return action(path.slice("/actions/".length), req, text);
+          let body: unknown;
+          try {
+            body = JSON.parse(text);
+          } catch {
+            return invalid([{ field: "", message: "Settings must be JSON." }]);
+          }
+          return saveForm(body);
+        },
+        { ms: actionWaitMs, signal: req.signal },
+      );
+      return r ?? busy();
+    },
+
+    async tick(now) {
+      // A tick still running when the next one comes: the next one is skipped.
+      if (ticking) return;
+      ticking = true;
+      try {
+        await exclusive(() => runTick(now));
+      } finally {
+        ticking = false;
+      }
+    },
+  };
+}
+
