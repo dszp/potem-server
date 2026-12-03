@@ -640,10 +640,15 @@ class InboundRun {
             await this.d.store.putMeta(rejectionsKey(p.snapId), "");
             // The feed doesn't carry this adoption (Feed.refresh says why).
             const now = await this.feed.refresh(snap.task_sid);
+            const task = now?.owner === ADAPTER ? await this.feed.task(snap.task_sid) : null;
             const s = this.snaps.get(p.snapId);
-            if (s && now?.owner === ADAPTER) {
+            if (s && task) {
               const { missing_passes: _, ...rest } = s;
-              await this.save({ ...rest, state: "live", missing: false });
+              // The owner's edits made while the task wasn't the adapter's
+              // are not sent to Ninety: outbound's baseline is the task as
+              // adopted. The Ninety side keeps its baseline, so Ninety's own
+              // changes since still come in.
+              await this.save({ ...rest, potem: hashPotem(task), state: "live", missing: false });
             }
             this.report.adopted++;
           } else if (o.rejected) {

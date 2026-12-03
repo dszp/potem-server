@@ -66,3 +66,24 @@ describe("createPotemApi", () => {
     expect(Object.fromEntries(new URL(req.url).searchParams)).toEqual({ scope: "all", cursor: "k.2" });
   });
 });
+
+describe("createPotemApi deadline", () => {
+  it("a call that never answers is cut off as a 503 the pass already handles", async () => {
+    let seen: Request | null = null;
+    const a = createPotemApi({
+      credential: "pad_x",
+      timeoutMs: 20,
+      send: (req) => {
+        seen = req;
+        return new Promise<Response>(() => {});
+      },
+    });
+    await expect(a.info()).rejects.toMatchObject({ name: "PotemError", status: 503, code: "timeout" });
+    expect((seen as unknown as Request).signal.aborted).toBe(true);
+  });
+
+  it("a body that never ends is cut off too", async () => {
+    const a = createPotemApi({ credential: "pad_x", timeoutMs: 20, send: async () => new Response(new ReadableStream({ start() {} }), { status: 200 }) });
+    await expect(a.changes(null)).rejects.toMatchObject({ name: "PotemError", status: 503, code: "timeout" });
+  });
+});

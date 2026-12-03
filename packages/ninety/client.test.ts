@@ -389,3 +389,24 @@ describe("NinetyClient", () => {
     ]);
   });
 });
+
+describe("request deadline", () => {
+  it("a fetch that never answers is cut off and reported as network", async () => {
+    let seen: AbortSignal | null | undefined;
+    const c = createNinetyClient({
+      token: TOKEN,
+      timeoutMs: 20,
+      fetch: (_url, init) => {
+        seen = init?.signal;
+        return new Promise<Response>(() => {});
+      },
+    });
+    await expect(c.teams()).rejects.toMatchObject({ name: "NinetyError", code: "network" });
+    expect(seen?.aborted).toBe(true);
+  });
+
+  it("a body that never ends is cut off and reported as network", async () => {
+    const c = createNinetyClient({ token: TOKEN, timeoutMs: 20, fetch: async () => new Response(new ReadableStream({ start() {} }), { status: 200 }) });
+    await expect(c.teams()).rejects.toMatchObject({ name: "NinetyError", code: "network" });
+  });
+});

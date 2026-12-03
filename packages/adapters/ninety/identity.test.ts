@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
 import type { NinetyTodo, NinetyUser } from "@potem/ninety/types";
-import { acceptToken, checkTickIdentity, resolveIdentity } from "./identity";
+import { acceptToken, checkTickIdentity, rememberIdentity, resolveIdentity, type Identity } from "./identity";
 import { createMemoryStore } from "./memory-store";
 
 const COMPANY = "aaaaaaaaaaaaaaaaaaaaaaa0";
@@ -68,15 +68,25 @@ describe("resolveIdentity", () => {
 });
 
 describe("acceptToken (settings PUT)", () => {
-  it("stores the identity of the first token", async () => {
+  // What the settings PUT does once the save succeeded.
+  const accept = async (s: ReturnType<typeof store>) => {
+    const r = await acceptToken(client(), s, "owner@example.com");
+    if (!("identity" in r)) throw new Error("refused");
+    await rememberIdentity(s, r.identity);
+    return r.identity as Identity;
+  };
+
+  it("accepts the first token's identity and stores nothing itself", async () => {
     const s = store();
     expect(await acceptToken(client(), s, "owner@example.com")).toEqual({ identity: { userId: ME, companyId: COMPANY } });
+    expect(await s.getMeta("identity")).toBeNull();
+    await rememberIdentity(s, { userId: ME, companyId: COMPANY });
     expect(JSON.parse((await s.getMeta("identity"))!)).toEqual({ userId: ME, companyId: COMPANY });
   });
 
   it("a token for another user is token_other_user", async () => {
     const s = store();
-    await acceptToken(client(), s, "owner@example.com");
+    await accept(s);
     const other = client({ users: [user(SOMEONE)], todos: [todo(SOMEONE)] });
     expect(await acceptToken(other, s, "owner@example.com")).toEqual({ error: "token_other_user" });
     // Another company for the same user id is refused the same way.
@@ -90,7 +100,8 @@ describe("acceptToken (settings PUT)", () => {
 describe("checkTickIdentity", () => {
   it("a different user than the stored one is identity_mismatch; unreachable changes nothing", async () => {
     const s = store();
-    await acceptToken(client(), s, "owner@example.com");
+    const r = await acceptToken(client(), s, "owner@example.com");
+    if ("identity" in r) await rememberIdentity(s, r.identity);
     expect(await checkTickIdentity(client({ users: [user(SOMEONE)], todos: [todo(SOMEONE)] }), s, "owner@example.com", [todo(SOMEONE)])).toEqual({ error: "identity_mismatch" });
     expect(await checkTickIdentity(client({ users: new NinetyError("network", "x") }), s, "owner@example.com", [todo()])).toEqual({ error: "identity_unavailable" });
     expect(JSON.parse((await s.getMeta("identity"))!)).toEqual({ userId: ME, companyId: COMPANY });

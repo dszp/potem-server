@@ -10,7 +10,7 @@ import { IDENTITY_META } from "./identity";
 import { localState, saveSettings, syncPass } from "./lifecycle";
 import { ninetyWorld } from "./lifecycle-harness.test-support";
 import { LIST_A, LIST_B, NOW, ORIGIN, createdFor, setup, todo, todoId } from "./node-harness.test-support";
-import type { AdapterDeps } from "./ports";
+import { StaleSettings, type AdapterDeps } from "./ports";
 import { createPotemApi, PotemError } from "./potem-api";
 
 afterEach(() => {
@@ -119,6 +119,17 @@ describe("the sealing key", () => {
     await h.handler.drain();
   });
 
+  it("no key is made while removing: public_key is null", async () => {
+    const { h, n } = await world();
+    await h.store.putMeta("state", "removing");
+    const a = createNinetyAdapter(n.deps());
+    const r = await call(a, "GET", "/settings");
+    expect(r.status).toBe(200);
+    expect(r.body.public_key).toBeNull();
+    expect(await h.store.getSecret("private_key")).toBeNull();
+    await h.handler.drain();
+  });
+
   it("two first reads at once make one key", async () => {
     const { h, n } = await world();
     const a = createNinetyAdapter(n.deps());
@@ -172,6 +183,21 @@ describe("PUT /settings", () => {
     expect(await h.store.getMeta(IDENTITY_META)).toContain("aaaaaaaaaaaaaaaaaaaaaaa9");
     expect(await h.store.getSettings()).toMatchObject({ rev: 2, settings: { poll_minutes: 15 } });
     expect((await call(a, "GET", "/settings")).body.values.token).toEqual({ set: true, expires: null });
+    await h.handler.drain();
+  });
+
+  it("a save refused as stale stores no identity and no token", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const { form, token } = await sealed(a, "tok-new");
+    // Another process saved between this one's rev check and its save.
+    h.store.putSettings = async (_s, rev) => {
+      throw new StaleSettings(rev + 1, rev);
+    };
+    const r = await call(a, "PUT", "/settings", { rev: form.rev, values: { ...form.values, poll_minutes: 15 }, sealed_secrets: { token } });
+    expect(r).toEqual({ status: 409, body: { error: "stale_settings" } });
+    expect(await h.store.getMeta(IDENTITY_META)).toBeNull();
+    expect(await h.store.getSecret("token")).toBeNull();
     await h.handler.drain();
   });
 

@@ -94,8 +94,20 @@ async function check<E extends string>(store: AdapterStore, found: Identity | { 
 
 // A settings PUT with a new token: another account than the stored one is
 // token_other_user (422 on the token field); removal is the way to switch.
-export async function acceptToken(ninety: NinetyClient, store: AdapterStore, email: string) {
-  return check(store, await resolveIdentity(ninety, email), "token_other_user" as const);
+// Nothing is stored: the caller stores the identity with rememberIdentity
+// once the settings it goes with are saved, so a save refused as stale
+// leaves none behind.
+export async function acceptToken(ninety: NinetyClient, store: AdapterStore, email: string): Promise<{ identity: Identity } | { error: IdentityError | "token_other_user" }> {
+  const found = await resolveIdentity(ninety, email);
+  if ("error" in found) return found;
+  const was = await stored(store);
+  if (was && !same(was, found)) return { error: "token_other_user" };
+  return { identity: { userId: found.userId, companyId: found.companyId ?? was?.companyId ?? null } };
+}
+
+// Stores what acceptToken accepted.
+export async function rememberIdentity(store: AdapterStore, identity: Identity): Promise<void> {
+  await store.putMeta(IDENTITY_META, JSON.stringify(identity));
 }
 
 // Each tick: another account stops the sync (state error) and deletes nothing.

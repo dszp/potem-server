@@ -21,7 +21,7 @@
 
 import { toBase64Url } from "../base64url";
 import { openSecret, type KeyPair, type SealedSecret } from "../seal";
-import { acceptToken, type IdentityError } from "./identity";
+import { acceptToken, rememberIdentity, type Identity, type IdentityError } from "./identity";
 import { ADAPTER } from "./ids";
 import {
   dryRunCompleted,
@@ -155,10 +155,15 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
   // --- settings -------------------------------------------------------------------
 
   async function readForm(): Promise<Response> {
-    const [{ settings, rev }, token, { pubRaw }] = await Promise.all([store.getSettings(), store.getSecret("token"), keys()]);
+    const state = await localState(store);
+    // No key is made while removing: the removal's wipe would only take it
+    // again, and no secret is accepted then (PUT is refused). Off still makes
+    // one, since the first token is pasted before the first enable, and a
+    // wiped adapter is indistinguishable from a new one.
+    const [{ settings, rev }, token, sealing] = await Promise.all([store.getSettings(), store.getSecret("token"), state === "removing" ? null : keys()]);
     const raw = await store.getMeta(LAST_PASS_META);
     const status = {
-      state: await localState(store),
+      state,
       writes: settings.writes,
       dry_run_completed: await dryRunCompleted(store),
       token_expires: settings.token_expires,
@@ -170,7 +175,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       // The token only as whether one is stored; list refs as stored (the
       // server adds the owner's list names as list_choices).
       values: { ...settings, token: { set: token !== null, expires: settings.token_expires } },
-      public_key: toBase64Url(pubRaw),
+      public_key: sealing ? toBase64Url(sealing.pubRaw) : null,
       status,
       rev,
     });
@@ -206,6 +211,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     if (errors.length || !("ok" in checked)) return invalid(errors);
     const settings = checked.ok;
 
+    let identity: Identity | null = null;
     if (token !== null) {
       if (token.trim() === "") return invalid([{ field: "token", message: "Paste a Ninety API token." }]);
       // A new token must be the owner's, by the email these settings give.
@@ -214,6 +220,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
         const e = TOKEN_ERRORS[found.error];
         return invalid([settings.ninety_email === "" && e.field === "ninety_email" ? { field: "ninety_email", message: "Enter the email you sign in to Ninety with." } : e]);
       }
+      identity = found.identity;
     }
     let next: number;
     try {
@@ -222,7 +229,10 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       if (e instanceof StaleSettings) return answer(409, { error: "stale_settings" });
       throw e;
     }
-    // After the save: a crash between the two loses only the pasted token.
+    // After the save, so a save refused as stale stores neither. A crash
+    // between them loses only the pasted token; the tick's identity check
+    // stores the identity again from the token it then has.
+    if (identity) await rememberIdentity(store, identity);
     if (token !== null) await store.putSecret("token", token);
     return answer(200, { rev: next });
   }

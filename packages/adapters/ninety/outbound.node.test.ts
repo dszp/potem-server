@@ -393,6 +393,25 @@ describe("syncOutbound", () => {
   });
 });
 
+describe("a task adopted again", () => {
+  it("sends none of the owner's edits made while it wasn't the adapter's, and later ones as usual", async () => {
+    const { h, n } = await synced(["title"]);
+    // The server forgot the task was the adapter's (a server-only removal).
+    h.db.prepare("DELETE FROM task_source WHERE task_sid = ?").run(createdFor(1));
+    const mirror = JSON.parse((await h.store.getMeta("inbound_feed"))!);
+    await h.store.putMeta("inbound_feed", JSON.stringify({ ...mirror, cursor: null }));
+    await ownerEdit(h, 1, { title: "Edited while not the adapter's" });
+    expect((await n.inbound()).adopted).toBe(1);
+    expect(await n.outbound()).toMatchObject({ planned: [], sent: 0 });
+    expect(n.updates).toEqual([]);
+    await ownerEdit(h, 1, { title: "Edited after" });
+    await n.inbound();
+    await n.outbound();
+    expect(n.updates).toEqual([{ id: todoId(1), patch: { title: "Edited after" } }]);
+    await h.handler.drain();
+  });
+});
+
 describe("dry-run completion and writes changes", () => {
   it("a dry run completes only with a full pass after the last writes change", async () => {
     const h = await setup();

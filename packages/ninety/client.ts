@@ -21,6 +21,10 @@ export interface NinetyClientOptions {
   baseUrl?: string;
   sleep?: (ms: number) => Promise<void>;
   allowWrites?: boolean;
+  // Each request's deadline, fetch and body together (the 429 retry
+  // included). A request that runs past it is aborted and reported as
+  // network, like an unreachable server.
+  timeoutMs?: number;
 }
 
 export interface NinetyClient {
@@ -48,6 +52,7 @@ const ROCK_PAGE_SIZE = 100; // the API allows 200
 const COMPANY_PAGE_LIMIT = 100;
 const MAX_PAGES = 1000; // stops a server that never reaches totalCount
 const RETRY_429_MS = 1000;
+const TIMEOUT_MS = 8000;
 const SHORT = Symbol("short walk");
 
 // The only POSTs that read. Everything else that is not a GET is a write.
@@ -128,14 +133,15 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
   const origin = pinnedOrigin(base);
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const allowWrites = o.allowWrites === true;
+  const timeoutMs = o.timeoutMs ?? TIMEOUT_MS;
 
-  async function send(method: string, path: string, query?: Record<string, string>, body?: unknown, retried = false): Promise<Response> {
+  async function send(method: string, path: string, signal: AbortSignal, query?: Record<string, string>, body?: unknown, retried = false): Promise<Response> {
     const isWrite = method !== "GET" && !(method === "POST" && READ_POSTS.has(path));
     // Refused before fetch is ever called.
     if (isWrite && !allowWrites) throw new NinetyError("write_refused", `Ninety ${method} ${path} refused: writes are off`);
     const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query).toString()}` : "";
     const headers: Record<string, string> = { Authorization: `Bearer ${o.token}`, Accept: "application/json" };
-    const init: RequestInit = { method, headers };
+    const init: RequestInit = { method, headers, signal };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -152,20 +158,37 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
     if (res.status === 429 && !retried) {
       await res.body?.cancel();
       await sleep(RETRY_429_MS);
-      return send(method, path, query, body, true);
+      return send(method, path, signal, query, body, true);
     }
     return res;
   }
 
   async function call(method: string, path: string, opts: { query?: Record<string, string>; body?: unknown; notFoundNull?: boolean } = {}): Promise<unknown> {
-    const res = await send(method, path, opts.query, opts.body);
-    if (res.status === 404 && opts.notFoundNull) return null;
+    // Raced as well as passed to fetch: a fetch that ignores its signal, or
+    // a body read the signal doesn't reach, still ends at the deadline.
+    const signal = AbortSignal.timeout(timeoutMs);
+    const late = new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(new NinetyError("network", `Ninety ${method} ${path} took over ${timeoutMs} ms`)), { once: true }),
+    );
+    late.catch(() => undefined);
+    const res = await Promise.race([send(method, path, signal, opts.query, opts.body), late]);
+    if (res.status === 404 && opts.notFoundNull) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
     if (!res.ok) {
-      await res.body?.cancel();
+      await res.body?.cancel().catch(() => undefined);
       throw errorForStatus(res.status, `Ninety ${method} ${path}`);
     }
+    let text: string;
     try {
-      return await res.json();
+      text = await Promise.race([res.text(), late]);
+    } catch (e) {
+      if (e instanceof NinetyError) throw e;
+      throw new NinetyError("network", `Ninety ${method} ${path} could not be read`);
+    }
+    try {
+      return JSON.parse(text);
     } catch {
       throw badResponse(path, "body is not JSON");
     }

@@ -35,44 +35,79 @@ export interface PotemApiOptions {
   origin?: string;
   // Identifies the adapter's batches in the server's mutation log.
   clientId?: string;
+  // Each call's deadline, the answer's body included. A call past it is
+  // aborted and fails as PotemError 503 `timeout`, which every caller
+  // already takes as "try again later". A mutation batch cut off this way
+  // is safe to resend: its ids are fixed.
+  timeoutMs?: number;
 }
+
+const TIMEOUT_MS = 8000;
 
 export function createPotemApi(o: PotemApiOptions): PotemApi {
   const origin = (o.origin ?? "https://potem.invalid").replace(/\/+$/, "");
   const clientId = o.clientId ?? "ninety-adapter";
+  const timeoutMs = o.timeoutMs ?? TIMEOUT_MS;
 
-  async function call(method: string, path: string, body?: unknown): Promise<Response> {
+  // The deadline of one call: its signal, and a promise that rejects when it passes.
+  function deadline(): { signal: AbortSignal; late: Promise<never> } {
+    const signal = AbortSignal.timeout(timeoutMs);
+    const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(new PotemError(503, "timeout")), { once: true }));
+    late.catch(() => undefined);
+    return { signal, late };
+  }
+
+  // A response with the deadline that its body is read under.
+  type Answer = { res: Response; late: Promise<never> };
+
+  async function call(method: string, path: string, body?: unknown): Promise<Answer> {
     const headers: Record<string, string> = { authorization: `Bearer ${o.credential}`, accept: "application/json" };
-    const init: RequestInit = { method, headers };
+    const { signal, late } = deadline();
+    const init: RequestInit = { method, headers, signal };
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);
     }
-    const res = await o.send(new Request(`${origin}/api/v1${path}`, init));
+    let res: Response;
+    try {
+      // Raced as well as passed on: a transport that ignores the signal still ends at the deadline.
+      res = await Promise.race([o.send(new Request(`${origin}/api/v1${path}`, init)), late]);
+    } catch (e) {
+      if (signal.aborted) throw new PotemError(503, "timeout");
+      throw e;
+    }
     if (res.status === 401) {
-      await res.body?.cancel();
+      await res.body?.cancel().catch(() => undefined);
       throw new CredentialRevoked();
     }
-    return res;
+    return { res, late };
   }
 
-  async function fail(res: Response): Promise<never> {
+  async function fail({ res, late }: Answer): Promise<never> {
     let code = "error";
     try {
-      const b = (await res.json()) as { error?: unknown };
+      const b = JSON.parse(await Promise.race([res.text(), late])) as { error?: unknown };
       if (typeof b.error === "string") code = b.error;
-    } catch {
+    } catch (e) {
+      if (e instanceof PotemError) throw e;
       // Not JSON: the status says enough.
     }
     throw new PotemError(res.status, code);
   }
 
-  async function json<T>(res: Response): Promise<T> {
-    if (!res.ok) return fail(res);
+  async function json<T>(a: Answer): Promise<T> {
+    if (!a.res.ok) return fail(a);
+    let text: string;
     try {
-      return (await res.json()) as T;
+      text = await Promise.race([a.res.text(), a.late]);
+    } catch (e) {
+      if (e instanceof PotemError) throw e;
+      throw new PotemError(503, "timeout");
+    }
+    try {
+      return JSON.parse(text) as T;
     } catch {
-      throw new PotemError(res.status, "bad_json");
+      throw new PotemError(a.res.status, "bad_json");
     }
   }
 
@@ -81,24 +116,23 @@ export function createPotemApi(o: PotemApiOptions): PotemApi {
       // scope=all: the adapter keeps completed tasks it owns, however old.
       const q = new URLSearchParams({ scope: "all" });
       if (cursor !== null) q.set("cursor", cursor);
-      const res = await call("GET", `/sync/changes?${q.toString()}`);
-      if (res.status === 410) {
-        await res.body?.cancel();
+      const a = await call("GET", `/sync/changes?${q.toString()}`);
+      if (a.res.status === 410) {
+        await a.res.body?.cancel().catch(() => undefined);
         return { reset: true };
       }
-      return json<FeedPage>(res);
+      return json<FeedPage>(a);
     },
     async mutate(batch: Mutation[]) {
-      const res = await call("POST", "/sync/mutations", { client_id: clientId, mutations: batch });
-      return (await json<{ results: MutationResult[] }>(res)).results;
+      return (await json<{ results: MutationResult[] }>(await call("POST", "/sync/mutations", { client_id: clientId, mutations: batch }))).results;
     },
     async task(sid) {
-      const res = await call("GET", `/tasks/${encodeURIComponent(sid)}`);
-      if (res.status === 404) {
-        await res.body?.cancel();
+      const a = await call("GET", `/tasks/${encodeURIComponent(sid)}`);
+      if (a.res.status === 404) {
+        await a.res.body?.cancel().catch(() => undefined);
         return null;
       }
-      return (await json<{ data: FeedTask }>(res)).data;
+      return (await json<{ data: FeedTask }>(a)).data;
     },
     async info() {
       const b = await json<{ sub_resources: boolean; backfill_remaining: number }>(await call("GET", "/adapter/self"));
@@ -107,9 +141,9 @@ export function createPotemApi(o: PotemApiOptions): PotemApi {
       return { sub_resources: b.sub_resources === true, backfill_remaining: remaining };
     },
     async reportSelf(s) {
-      const res = await call("PUT", "/adapter/self", s);
-      if (!res.ok) return fail(res);
-      await res.body?.cancel();
+      const a = await call("PUT", "/adapter/self", s);
+      if (!a.res.ok) return fail(a);
+      await a.res.body?.cancel().catch(() => undefined);
     },
   };
 }
