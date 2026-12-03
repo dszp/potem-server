@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { htmlToMarkdown, markdownToHtml } from "./markdown";
+import { descriptionToMarkdown, htmlToMarkdown, markdownToHtml } from "./markdown";
 
 describe("htmlToMarkdown", () => {
   it("htmlToMarkdown keeps lists, bold, links", () => {
@@ -41,6 +41,33 @@ describe("htmlToMarkdown", () => {
   });
 });
 
+describe("descriptionToMarkdown", () => {
+  it("reads a description with tags as HTML", () => {
+    expect(descriptionToMarkdown("<p>a &amp; <b>b</b></p>")).toBe("a & **b**");
+    expect(descriptionToMarkdown("line<br/>two")).toBe("line\ntwo");
+    expect(descriptionToMarkdown("<!-- c -->text")).toBe("text");
+  });
+
+  it("reads a description without tags as plain text", () => {
+    // Newlines kept, CRLF normalised, entities left as typed, "<" not before a letter is text.
+    expect(descriptionToMarkdown("one\r\ntwo\n\nthree")).toBe("one\ntwo\n\nthree");
+    expect(descriptionToMarkdown("a &amp; b < c")).toBe("a &amp; b < c");
+    // Markdown characters escaped, anywhere and at a line's start.
+    expect(descriptionToMarkdown("2 * 3, a_b, [x](y), `c`, \\")).toBe("2 \\* 3, a\\_b, \\[x\\](y), \\`c\\`, \\\\");
+    expect(descriptionToMarkdown("- dash\n+ plus\n# hash\n> quote\n1. one\n  - indented")).toBe(
+      "\\- dash\n\\+ plus\n\\# hash\n\\> quote\n1\\. one\n  \\- indented",
+    );
+    expect(descriptionToMarkdown("")).toBe("");
+  });
+
+  it("plain text survives the trip to HTML as the same text", () => {
+    const text = "- not a list\n1. not a list\n# not a heading\n2 * 3 & < x";
+    expect(markdownToHtml(descriptionToMarkdown(text))).toBe(
+      "<p>- not a list<br>1. not a list<br># not a heading<br>2 * 3 &amp; &lt; x</p>",
+    );
+  });
+});
+
 describe("markdownToHtml", () => {
   it("renders the subset", () => {
     expect(markdownToHtml("Call **Pat** about *it*, see [notes](https://example.com/x).\n\n- a\n- b\n\n1. one\n2. two\n\nline one\nline two")).toBe(
@@ -79,13 +106,17 @@ describe("markdownToHtml", () => {
 });
 
 describe("note conversion on hostile input", () => {
-  it("stays linear on unclosed tags and quotes", () => {
-    for (const unit of ['<a "', "<a '", "<a x", "<", "<b x='", "[a](", "**a", "*_["]) {
-      const input = unit.repeat(20000);
+  it("stays linear on unclosed tags, quotes and brackets", () => {
+    const n = 100_000;
+    const inputs: Record<string, string> = Object.fromEntries(['<a "', "<a '", "<a x", "<", "<b x='", "[a](", "**a", "*_["].map((u) => [u, u.repeat(n)]));
+    // A "]" at the end that no "(" follows: every "[" finds it and fails.
+    inputs['"[" run, then "]"'] = "[".repeat(n) + "]";
+    inputs['"[a" run, then "]"'] = "[a".repeat(n) + "]";
+    for (const [label, input] of Object.entries(inputs)) {
       const t = performance.now();
       htmlToMarkdown(input);
       markdownToHtml(input);
-      expect(performance.now() - t, unit).toBeLessThan(1000);
+      expect(performance.now() - t, label).toBeLessThan(5000);
     }
   });
 });

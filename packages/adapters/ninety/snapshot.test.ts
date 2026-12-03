@@ -101,6 +101,22 @@ describe("snapshot hashes", () => {
     expect(hashPotem(task({ body: null })).body).toBe(hashPotem(task({ body: { type: "text", content: "" } })).body);
   });
 
+  it("comments hash the same in any order", () => {
+    const more: FeedComment[] = [
+      ...comments,
+      { author: "Sam Example", at: "2026-12-01T09:00:00.000Z", edited_at: null, text: "First." },
+      { author: "Alex Example", at: "2026-12-02T09:00:00.000Z", edited_at: "2026-12-02T10:00:00.000Z", text: "Same time." },
+    ];
+    const a = hashNinety(todo, more);
+    expect(hashNinety(todo, [...more].reverse())).toEqual(a);
+    expect(hashNinety(todo, [more[1], more[2], more[0]])).toEqual(a);
+    expect(hashNinety(todo, more.slice(1)).comments).not.toBe(a.comments);
+  });
+
+  it("a plain-text description keeps its lines", () => {
+    expect(canonicalNinety({ ...todo, description: "one\r\ntwo &amp; - three" }, []).body).toBe("one\ntwo &amp; - three");
+  });
+
   it("status other than completed is not completed, and comments come from source", () => {
     const base = hashPotem(task({}));
     expect(changed(base, hashPotem(task({ status: "inProgress" })))).toEqual([]);

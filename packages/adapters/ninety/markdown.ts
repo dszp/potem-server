@@ -102,7 +102,7 @@ export function htmlToMarkdown(html: string): string {
       if (atLineStart() || out.endsWith(" ")) text = text.replace(/^ /, "");
       if (text === "") continue;
       text = escapeInline(text);
-      if (atLineStart()) text = text.replace(/^([-+#>])/, "\\$1").replace(/^(\d+)\.(?= |$)/, "$1\\.");
+      if (atLineStart()) text = escapeLineStart(text);
       out.add(text);
       continue;
     }
@@ -157,47 +157,76 @@ export function htmlToMarkdown(html: string): string {
     .trim();
 }
 
+// A Ninety description, which may be HTML or plain text. It counts as HTML
+// when it holds "<" followed by a letter, "/" or "!" (a tag, a closing tag, a
+// comment); otherwise it is text: line endings become \n, newlines are kept,
+// entities are left as typed, and Markdown characters are escaped so the text
+// stays text.
+export function descriptionToMarkdown(description: string): string {
+  if (/<[a-zA-Z/!]/.test(description)) return htmlToMarkdown(description);
+  return description
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => escapeLineStart(escapeInline(line)))
+    .join("\n");
+}
+
+// Escapes what would make a line a list item, heading or quote, after any indent.
+function escapeLineStart(line: string): string {
+  return line.replace(/^(\s*)([-+#>])/, "$1\\$2").replace(/^(\s*)(\d+)\.(?= |$)/, "$1$2\\.");
+}
+
 // --- Markdown to HTML ---
 
 const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const PUNCT = /[!-/:-@[-`{-~]/;
 
-// The index where `tok` next starts at or after `from`, skipping backslash
-// escapes; -1 when it doesn't.
-function findClose(s: string, from: number, tok: string): number {
-  for (let k = from; k < s.length; k++) {
-    if (s[k] === "\\") k++;
-    else if (s.startsWith(tok, k)) return k;
+// Where each delimiter next appears, worked out once per string: from any
+// position, the next unescaped "**", "*", "_" or "]", and for each unescaped
+// "(" its matching ")". Every lookup is then O(1), so runs of unclosed or
+// unmatched delimiters stay linear. Escapes are read left to right, as
+// inline() reads them: a backslash before ASCII punctuation makes it text.
+function delimiters(s: string) {
+  const n = s.length;
+  const escaped = new Uint8Array(n + 1);
+  for (let k = 0; k < n; k++) {
+    if (s[k] === "\\" && k + 1 < n && PUNCT.test(s[k + 1])) {
+      escaped[k + 1] = 1;
+      k++;
+    }
   }
-  return -1;
-}
-
-// A link's URL is looked for this far at most, so unclosed "[a](" runs stay linear.
-const URL_MAX = 2048;
-
-// The index of the ")" that closes a "(" just before `from`, counting nesting.
-function parenEnd(s: string, from: number): number {
-  let depth = 1;
-  for (let k = from; k < s.length && k < from + URL_MAX; k++) {
-    if (s[k] === "\\") k++;
-    else if (s[k] === "(") depth++;
-    else if (s[k] === ")" && --depth === 0) return k;
+  const is = (c: string, k: number) => k < n && s[k] === c && escaped[k] === 0;
+  const table = (match: (k: number) => boolean) => {
+    const t = new Int32Array(n + 1);
+    t[n] = -1;
+    for (let k = n - 1; k >= 0; k--) t[k] = match(k) ? k : t[k + 1];
+    return t;
+  };
+  const next = {
+    "**": table((k) => is("*", k) && is("*", k + 1)),
+    "*": table((k) => is("*", k)),
+    _: table((k) => is("_", k)),
+    "]": table((k) => is("]", k)),
+  };
+  const paren = new Int32Array(n).fill(-1);
+  const open: number[] = [];
+  for (let k = 0; k < n; k++) {
+    if (is("(", k)) open.push(k);
+    else if (is(")", k) && open.length > 0) paren[open.pop()!] = k;
   }
-  return -1;
+  return {
+    // The index where `tok` next starts at or after `from`; -1 when it doesn't.
+    close: (from: number, tok: keyof typeof next) => (from <= n ? next[tok][from] : -1),
+    // The ")" matching the "(" at `at`; -1 when there is none.
+    paren: (at: number) => (at < n && is("(", at) ? paren[at] : -1),
+  };
 }
 
 function inline(s: string): string {
   let out = "";
   let i = 0;
-  // Tokens with no close after some point have none after any later point
-  // either: remembering them keeps runs of unclosed "**" or "[" linear.
-  const unclosed = new Set<string>();
-  const close = (from: number, tok: string): number => {
-    if (unclosed.has(tok)) return -1;
-    const j = findClose(s, from, tok);
-    if (j < 0) unclosed.add(tok);
-    return j;
-  };
+  const d = delimiters(s);
+  const close = d.close;
   while (i < s.length) {
     const c = s[i];
     if (c === "\\" && i + 1 < s.length && PUNCT.test(s[i + 1])) {
@@ -214,7 +243,7 @@ function inline(s: string): string {
       }
     }
     if (c === "*" || c === "_") {
-      const j = close(i + 1, c);
+      const j = close(i + 1, c as "*" | "_");
       if (j > i + 1) {
         out += `<em>${inline(s.slice(i + 1, j))}</em>`;
         i = j + 1;
@@ -224,7 +253,7 @@ function inline(s: string): string {
     if (c === "[") {
       const bracket = close(i + 1, "]");
       if (bracket > i && s[bracket + 1] === "(") {
-        const end = parenEnd(s, bracket + 2);
+        const end = d.paren(bracket + 1);
         if (end > 0) {
           const text = inline(s.slice(i + 1, bracket));
           const url = s.slice(bracket + 2, end).trim();

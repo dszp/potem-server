@@ -5,7 +5,8 @@
 // the task the adapter made from it hash the same:
 //
 //   title     whitespace runs collapsed to one space, trimmed.
-//   body      Markdown: Ninety's HTML description through htmlToMarkdown;
+//   body      Markdown: Ninety's description through descriptionToMarkdown
+//             (HTML converted, plain text escaped with its lines kept);
 //             Potem's body as is when its type is text, through
 //             htmlToMarkdown when it is html, "" when there is none. Then line
 //             endings to \n, trailing spaces and tabs removed from each line,
@@ -15,17 +16,20 @@
 //   completed "1" or "0": Ninety's completed (isDone for a milestone);
 //             Potem's status === "completed" (inProgress and waitingOnOthers
 //             are both "0").
-//   comments  JSON of [author, at, edited_at, text] per comment, in the order
-//             given; Potem's come from source.comments.
+//   comments  JSON of [author, at, edited_at, text] per comment, sorted by
+//             at, author, text, edited_at, so the order a reader returns them
+//             in doesn't count as a change; Potem's come from source.comments.
 //
-// The body normalisation is what lets outbound (Task 17) treat a body the
-// server rewrote (line endings, spacing, an html body Graph returned for
-// text) as unchanged: only a change to the canonical Markdown is an edit.
-// Snapshots store Potem's hashes as read back from the feed, never as sent.
+// What makes "a body the server rewrote plans nothing" hold for outbound
+// (Task 17) is the readback rule: a snapshot's Potem hashes are taken from the
+// task as the feed returns it after the adapter's write, never from what the
+// adapter sent, so any rewrite the server or Graph makes is already in the
+// baseline. The canonical form only absorbs line endings and spacing (and an
+// html body with the same content), so those don't count as edits either.
 
 import type { NinetyMilestone, NinetyRock, NinetyTodo } from "@potem/ninety/types";
 import { sha256Hex } from "../sha256";
-import { htmlToMarkdown } from "./markdown";
+import { descriptionToMarkdown, htmlToMarkdown } from "./markdown";
 import type { FeedComment, FeedTask, SyncedField } from "./ports";
 
 export const SNAPSHOT_FIELDS: readonly SyncedField[] = ["title", "body", "due", "completed", "comments"];
@@ -50,14 +54,21 @@ function canonicalDue(s: string | null | undefined): string {
 }
 
 function canonicalComments(cs: readonly FeedComment[]): string {
-  return JSON.stringify(cs.map((c) => [c.author, c.at, c.edited_at ?? null, c.text]));
+  const key = (c: FeedComment) => [c.at, c.author, c.text, c.edited_at ?? ""];
+  const order = (a: FeedComment, b: FeedComment) => {
+    const ka = key(a);
+    const kb = key(b);
+    for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return ka[i] < kb[i] ? -1 : 1;
+    return 0;
+  };
+  return JSON.stringify([...cs].sort(order).map((c) => [c.author, c.at, c.edited_at ?? null, c.text]));
 }
 
 export function canonicalNinety(t: NinetyTodo | NinetyRock | NinetyMilestone, comments: readonly FeedComment[]): FieldValues {
   const done = "isDone" in t ? t.isDone : t.completed;
   return {
     title: canonicalTitle(t.title),
-    body: canonicalNote(htmlToMarkdown(t.description ?? "")),
+    body: canonicalNote(descriptionToMarkdown(t.description ?? "")),
     due: canonicalDue(t.dueDate),
     completed: done ? "1" : "0",
     comments: canonicalComments(comments),
