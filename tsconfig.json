@@ -13,7 +13,7 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": false,
     "allowImportingTsExtensions": true,
-    "paths": { "@potem/core/*": ["./packages/core/*"] },
+    "paths": { "@potem/core/*": ["./packages/core/*"], "@potem/ninety/*": ["./packages/ninety/*"], "@potem/adapters/*": ["./packages/adapters/*"] },
     "noEmit": true
   },
   "include": ["workers/server/src/**/*", "packages/**/*", "workers/server/test/**/*", "workers/server/test-node/**/*", "workers/server/worker-configuration.d.ts"]
