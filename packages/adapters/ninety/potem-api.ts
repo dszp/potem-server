@@ -40,18 +40,24 @@ export interface PotemApiOptions {
   // already takes as "try again later". A mutation batch cut off this way
   // is safe to resend: its ids are fixed.
   timeoutMs?: number;
+  // POST /sync/mutations' deadline: a batch of 25 in Graph mode is 25
+  // Graph writes, and cutting a normal one off each time would only make
+  // the next pass resend it.
+  mutationsTimeoutMs?: number;
 }
 
-const TIMEOUT_MS = 8000;
+export const POTEM_TIMEOUT_MS = 8000;
+export const POTEM_MUTATIONS_TIMEOUT_MS = 30_000;
 
 export function createPotemApi(o: PotemApiOptions): PotemApi {
   const origin = (o.origin ?? "https://potem.invalid").replace(/\/+$/, "");
   const clientId = o.clientId ?? "ninety-adapter";
-  const timeoutMs = o.timeoutMs ?? TIMEOUT_MS;
+  const timeoutMs = o.timeoutMs ?? POTEM_TIMEOUT_MS;
+  const mutationsTimeoutMs = o.mutationsTimeoutMs ?? POTEM_MUTATIONS_TIMEOUT_MS;
 
   // The deadline of one call: its signal, and a promise that rejects when it passes.
-  function deadline(): { signal: AbortSignal; late: Promise<never> } {
-    const signal = AbortSignal.timeout(timeoutMs);
+  function deadline(ms: number): { signal: AbortSignal; late: Promise<never> } {
+    const signal = AbortSignal.timeout(ms);
     const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(new PotemError(503, "timeout")), { once: true }));
     late.catch(() => undefined);
     return { signal, late };
@@ -60,9 +66,9 @@ export function createPotemApi(o: PotemApiOptions): PotemApi {
   // A response with the deadline that its body is read under.
   type Answer = { res: Response; late: Promise<never> };
 
-  async function call(method: string, path: string, body?: unknown): Promise<Answer> {
+  async function call(method: string, path: string, body?: unknown, ms = timeoutMs): Promise<Answer> {
     const headers: Record<string, string> = { authorization: `Bearer ${o.credential}`, accept: "application/json" };
-    const { signal, late } = deadline();
+    const { signal, late } = deadline(ms);
     const init: RequestInit = { method, headers, signal };
     if (body !== undefined) {
       headers["content-type"] = "application/json";
@@ -124,7 +130,7 @@ export function createPotemApi(o: PotemApiOptions): PotemApi {
       return json<FeedPage>(a);
     },
     async mutate(batch: Mutation[]) {
-      return (await json<{ results: MutationResult[] }>(await call("POST", "/sync/mutations", { client_id: clientId, mutations: batch }))).results;
+      return (await json<{ results: MutationResult[] }>(await call("POST", "/sync/mutations", { client_id: clientId, mutations: batch }, mutationsTimeoutMs))).results;
     },
     async task(sid) {
       const a = await call("GET", `/tasks/${encodeURIComponent(sid)}`);

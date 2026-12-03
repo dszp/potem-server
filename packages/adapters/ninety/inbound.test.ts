@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createdSid, mutationId } from "./inbound";
-import { CredentialRevoked, createPotemApi } from "./potem-api";
+import { CredentialRevoked, POTEM_MUTATIONS_TIMEOUT_MS, POTEM_TIMEOUT_MS, createPotemApi } from "./potem-api";
 
 // The server's sid grammar (packages/core/sync/mutations.ts SID_RE) and its
 // mutation id grammar (ID_RE), copied: this package may not import core values.
@@ -85,5 +85,21 @@ describe("createPotemApi deadline", () => {
   it("a body that never ends is cut off too", async () => {
     const a = createPotemApi({ credential: "pad_x", timeoutMs: 20, send: async () => new Response(new ReadableStream({ start() {} }), { status: 200 }) });
     await expect(a.changes(null)).rejects.toMatchObject({ name: "PotemError", status: 503, code: "timeout" });
+  });
+});
+
+describe("createPotemApi mutations deadline", () => {
+  it("POST /sync/mutations gets the longer limit; every other call the short one", async () => {
+    // Every answer takes 60 ms: past the short limit, within the mutations one.
+    const slow = (body: unknown) => () => new Promise<Response>((r) => setTimeout(() => r(Response.json(body)), 60));
+    const a = createPotemApi({ credential: "pad_x", timeoutMs: 20, mutationsTimeoutMs: 500, send: slow({ results: [] }) });
+    expect(await a.mutate([])).toEqual([]);
+    const b = createPotemApi({ credential: "pad_x", timeoutMs: 20, mutationsTimeoutMs: 500, send: slow({ sub_resources: true, backfill_remaining: 0 }) });
+    await expect(b.info()).rejects.toMatchObject({ status: 503, code: "timeout" });
+  });
+
+  it("defaults to 30 s for mutations and 8 s for the rest", () => {
+    expect(POTEM_TIMEOUT_MS).toBe(8000);
+    expect(POTEM_MUTATIONS_TIMEOUT_MS).toBe(30_000);
   });
 });
