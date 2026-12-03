@@ -204,6 +204,26 @@ describe("NinetyClient", () => {
     expect((await caught(mk([json("nope")]).client.rockMilestones(ID(3)))).code).toBe("bad_response");
   });
 
+  it("rockMilestones reads {}, null and [] as no milestones", async () => {
+    for (const body of [{}, null, []]) expect(await mk([json(body)]).client.rockMilestones(ID(3))).toEqual([]);
+    // An object with fields but no id is still malformed.
+    expect((await caught(mk([json({ title: "M" })]).client.rockMilestones(ID(3)))).code).toBe("bad_response");
+  });
+
+  it("companyMilestones walks the cursor by id with limit 100 and maps the owner", async () => {
+    const row = (n: number) => ({ id: ID(n), companyId: ID(91), rockId: ID(3), teamId: ID(5), userId: ID(90), title: `M${n}`, isDone: false, dueDate: "2026-02-01T00:00:00.000Z", rockTitle: "R" });
+    const { client, calls } = mk([
+      json({ data: [row(1)], pagination: { nextToken: "cursor-2" } }),
+      json({ data: [row(2)], pagination: { nextToken: null } }),
+    ]);
+    const out = await client.companyMilestones({ deleted: true });
+    expect(out.map((m) => [m.id, m.userId, m.isDeleted])).toEqual([[ID(1), ID(90), false], [ID(2), ID(90), false]]);
+    const q = new URL(calls[0].url).searchParams;
+    expect([calls[0].path, q.get("limit"), q.get("deleted"), q.get("sortBy"), q.get("sortOrder"), q.get("nextToken")]).toEqual(["/milestones/company", "100", "true", "id", "asc", null]);
+    expect(new URL(calls[1].url).searchParams.get("nextToken")).toBe("cursor-2");
+    expect((await caught(mk([json({}, 403)]).client.companyMilestones({ deleted: false }))).code).toBe("forbidden");
+  });
+
   it("getRock and getMilestone read by id and return null on 404", async () => {
     const rock = { _id: ID(3), userId: ID(90), teamId: ID(5), companyId: ID(91), title: "R", archived: false, deleted: false, completed: false, dueDate: "2026-03-31T00:00:00.000Z", statusCode: "ON_TRACK" };
     const ms = { _id: ID(7), rockId: ID(3), companyId: ID(91), teamId: ID(5), ownedByUserId: ID(90), title: "M", dueDate: "2026-02-01T00:00:00.000Z", isDone: false, isDeleted: false };
@@ -332,7 +352,7 @@ describe("NinetyClient", () => {
   it("a client without allowWrites sends only GET and the two query POSTs", async () => {
     const { client, calls } = mk((c) => {
       if (c.path === "/todos/query/paged" || c.path === "/rocks/query/paged") return json({ items: [], totalCount: 0 });
-      if (c.path === "/todos/company") return json({ data: [], pagination: { nextToken: null } });
+      if (c.path === "/todos/company" || c.path === "/milestones/company") return json({ data: [], pagination: { nextToken: null } });
       if (c.path === `/todos/${ID(1)}`) return json(todo(1));
       if (c.path === `/rocks/${ID(3)}` || c.path === `/milestones/${ID(7)}`) return json({}, 404);
       return json([]);
@@ -348,6 +368,7 @@ describe("NinetyClient", () => {
       ["getRock", () => client.getRock(ID(3))],
       ["rockMilestones", () => client.rockMilestones(ID(3))],
       ["getMilestone", () => client.getMilestone(ID(7))],
+      ["companyMilestones", () => client.companyMilestones({ deleted: false })],
       ["updateTodo", () => client.updateTodo(ID(1), { title: "x" }).catch(() => undefined)],
     ];
     for (const [name, run] of methods) await run().catch((e) => { if (name !== "updateTodo") throw e; });
@@ -355,6 +376,7 @@ describe("NinetyClient", () => {
     expect(methods.map(([n]) => n).sort()).toEqual(Object.keys(client).sort());
     const seen = new Set(calls.map((c) => `${c.method} ${c.path.replace(ID(1), "{id}").replace(ID(3), "{id}").replace(ID(7), "{id}")}`));
     expect([...seen].sort()).toEqual([
+      "GET /milestones/company",
       "GET /milestones/{id}",
       "GET /rocks/{id}",
       "GET /rocks/{id}/milestones",

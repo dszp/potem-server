@@ -48,6 +48,9 @@ export interface Snapshot {
   // A milestone kept as a step of its rock's task (milestones: "steps"): the
   // step's sid. task_sid is then the rock's task.
   step?: string;
+  // A milestone task whose plain rock link was added (or found): it is never
+  // added again, so an owner who removes it keeps it removed.
+  linked?: boolean;
 }
 
 // putSettings was given a rev other than the stored one: another device saved first.

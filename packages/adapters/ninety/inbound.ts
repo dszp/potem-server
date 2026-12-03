@@ -74,6 +74,9 @@ export interface InboundReport {
   blocked_lists: string[];
   // Tasks deleted because their to-do was deleted or reassigned (gone.ts).
   deleted: number;
+  // Where milestones were read this run (rocks.ts RockRead.scope), for the
+  // apps: all_rocks for a company owner or admin, own_rocks otherwise.
+  milestones_scope?: "own_rocks" | "all_rocks";
   // The circuit breaker held this pass: how many it would delete.
   pending_deletions?: number;
   // Why the run stopped early; the tick puts the adapter in state error.
@@ -154,6 +157,8 @@ class InboundRun {
   readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, missing: 0, deleted: 0, errors: [], blocked_lists: [] };
   private readonly feed: Feed;
   private snaps = new Map<string, Snapshot>();
+  // Snapshots whose task moved this run (planStep).
+  private moved = new Set<string>();
   private byTask = new Map<string, string>();
   // To-dos settled with an error or left to retry: nothing more this run.
   private done = new Set<string>();
@@ -191,12 +196,15 @@ class InboundRun {
     for (const s of await store.snapshots()) this.remember(s);
     const self = who.identity.userId;
     const rocks: RockRead | null = rocksWanted(this.settings, this.snaps.values()) ? await readRocks(ninety, self) : null;
-    if (rocks) this.report.errors.push(...rocks.errors);
+    if (rocks) {
+      this.report.errors.push(...rocks.errors);
+      if (rocks.ok) this.report.milestones_scope = rocks.scope;
+    }
     await this.pull();
 
     const rockSeen = rocks ? rockCoverage(rocks) : null;
     const gone = await deleteGone(
-      { ...this.d, selfUserId: self },
+      { ...this.d, selfUserId: self, companyMilestones: rockSeen?.companyMilestones ?? false },
       {
         present: new Set([...todos.map((t) => `todo-${t.id}`), ...(rockSeen?.present ?? [])]),
         covers: (s) => s.kind === "todo" || (rockSeen?.covers(s) ?? false),
@@ -541,33 +549,55 @@ class InboundRun {
     if (m && (!m.list || !this.mirror.lists[m.list])) return null;
     // Only once the server has read the task's links: until then a missing
     // mark may only be unread.
-    if (p.url && m && m.owner === ADAPTER && m.complete && !m.links.some((l) => l.external_id === p.mark)) {
-      const r = await this.rejected(p.snapId);
-      if (r && this.wait(r, snap.list_sid)) return this.leave(p.snapId, r.error);
-      return this.repairItem(p, snap, m);
+    const linksRead = !!m && m.owner === ADAPTER && m.complete;
+    if (p.url && linksRead && !m.links.some((l) => l.external_id === p.mark)) {
+      return this.afterRejection(p.snapId, snap.list_sid, () => this.repairItem(p, snap, m));
     }
-    // A milestone task's plain link to its rock, once the rock has a
-    // snapshot (rocks.ts): added, and added back, like a missing mark.
+    // A milestone task's plain link to its rock, added once (an own rock's
+    // only after the rock has a snapshot, rocks.ts says why). One the owner
+    // removes stays removed.
     const rockLink = p.rockLink;
-    if (rockLink && m && m.owner === ADAPTER && m.complete && this.snaps.has(rockLink.rockSnapId) && !m.links.some((l) => l.url === rockLink.url)) {
-      const r = await this.rejected(p.snapId);
-      if (r && this.wait(r, snap.list_sid)) return this.leave(p.snapId, r.error);
-      const link = uuidFrom(`${p.snapId}|link|${snap.counter + 1}`);
-      return this.stored(p, snap, { kind: "link" }, [{ op: "link.create", sid: link, fields: { task_id: snap.task_sid, url: rockLink.url } }]);
+    if (rockLink && !snap.linked && linksRead && (!rockLink.rockSnapId || this.snaps.has(rockLink.rockSnapId))) {
+      if (m.links.some((l) => l.url === rockLink.url)) {
+        snap = { ...snap, linked: true };
+        await this.save(snap);
+      } else {
+        const link = uuidFrom(`${p.snapId}|link|${snap.counter + 1}`);
+        return this.afterRejection(p.snapId, snap.list_sid, () =>
+          this.stored(p, snap, { kind: "link" }, [{ op: "link.create", sid: link, fields: { task_id: snap.task_sid, url: rockLink.url } }]),
+        );
+      }
     }
     if (p.target !== snap.list_sid) return this.stored(p, snap, { kind: "move", list: p.target }, [{ op: "task.move", sid: snap.task_sid, fields: { list_id: p.target } }]);
     const fields = changed(snap.ninety, p.hashes);
     return fields.length ? this.updateItem(p, snap, fields) : null;
   }
 
-  // A milestone kept as a step. A step gone from its rock's task, once the
-  // server has read the task's steps, was deleted by the owner: never made
-  // again. The rock's task moving takes its steps along.
+  // Repairs and links that the server refused wait like a refused create
+  // (Rejection), then try again under a new id.
+  private async afterRejection(snapId: string, list: string, make: () => Item | Promise<Item>): Promise<Item | null> {
+    const r = await this.rejected(snapId);
+    if (r && this.wait(r, list)) return this.leave(snapId, r.error);
+    return make();
+  }
+
+  // A milestone kept as a step, on its rock's task as the rock's snapshot
+  // has it now. A step gone from that task, once the server has read the
+  // task's steps, was deleted by the owner: never made again. Unless the
+  // rock's task changed under it (another task sid, or moved this run): then
+  // the step may only not have come along, so the milestone is released.
   private async planStep(p: Prepared, snap: Snapshot): Promise<Item | null> {
-    const task = await this.task(snap.task_sid);
+    const rock = this.snaps.get(p.step!.rockSnapId);
+    const taskSid = rock?.task_sid ?? snap.task_sid;
+    const task = await this.task(taskSid);
     if (!task) return null;
     if (task.subresources_complete && !task.steps.some((x) => x.id.toLowerCase() === snap.step)) {
-      await this.ownerDeleted(snap);
+      if (taskSid !== snap.task_sid || this.moved.has(p.step!.rockSnapId)) {
+        await this.save({ ...snap, state: "released" });
+        this.report.released++;
+      } else {
+        await this.ownerDeleted(snap);
+      }
       return null;
     }
     const fields = changed(snap.ninety, p.hashes);
@@ -812,9 +842,13 @@ class InboundRun {
             this.report.updated++;
           } else if (pending.kind === "move") {
             next.list_sid = pending.list!;
+            this.moved.add(p.snapId);
             this.report.moved++;
           } else if (pending.kind === "repair") {
             this.report.repaired++;
+          } else if (pending.kind === "link") {
+            next.linked = true;
+            await this.d.store.putMeta(rejectionsKey(p.snapId), "");
           }
           await this.save(next);
         } else if (rejected && !rejected.ok) {
@@ -822,9 +856,10 @@ class InboundRun {
           await this.d.store.putMeta(pendingKey(p.snapId), "");
           const code = errorCode(rejected.rejected ?? "rejected");
           const snap = this.snaps.get(p.snapId);
-          // A refused repair would be planned again every run: it waits like
-          // a refused create.
-          if ((pending.kind === "repair" || pending.kind === "link") && code === "adapter_scope" && snap) return this.reject(p.snapId, snap.list_sid, code);
+          // A refused repair or link would be planned again every run: it
+          // waits like a refused create (a repair only for adapter_scope, the
+          // one refusal it can outlive).
+          if (snap && (pending.kind === "link" || (pending.kind === "repair" && code === "adapter_scope"))) return this.reject(p.snapId, snap.list_sid, code);
           this.report.errors.push(`${p.snapId}: ${code}`);
           this.done.add(p.snapId);
         } else {

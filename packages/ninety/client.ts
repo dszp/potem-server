@@ -35,6 +35,10 @@ export interface NinetyClient {
   getRock(id: string): Promise<NinetyRock | null>;
   rockMilestones(rockId: string): Promise<NinetyMilestone[]>;
   getMilestone(id: string): Promise<NinetyMilestone | null>;
+  // Every milestone on a non-archived rock in the company; with deleted:
+  // true, also deleted ones and those whose rock is deleted (no flag tells
+  // them apart). Owners and admins only: others get forbidden.
+  companyMilestones(o: { deleted: boolean }): Promise<NinetyMilestone[]>;
   updateTodo(id: string, patch: UpdateTodo): Promise<NinetyTodo>;
 }
 
@@ -173,6 +177,28 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
   // is refused rather than returned short, because a reader takes a missing
   // to-do as gone from Ninety. A short walk is retried once from the first
   // page, since a shift between two reads is the likely cause.
+  // GET listings paged by an opaque cursor (pagination.nextToken).
+  async function walkCursor<T>(path: string, filter: Record<string, string>, map: (o: unknown, p: string) => T): Promise<T[]> {
+    const out: T[] = [];
+    let token: string | undefined;
+    const seen = new Set<string>();
+    for (let n = 0; n < MAX_PAGES; n++) {
+      const query: Record<string, string> = { limit: String(COMPANY_PAGE_LIMIT), ...filter };
+      if (token !== undefined) query.nextToken = token;
+      const body = await call("GET", path, { query });
+      if (!isObject(body) || !Array.isArray(body.data)) throw badResponse(path, "data is not an array");
+      if (!isObject(body.pagination) || !("nextToken" in body.pagination)) throw badResponse(path, "pagination.nextToken is missing");
+      out.push(...body.data.map((i) => map(i, path)));
+      const next = body.pagination.nextToken;
+      if (next === null || next === undefined) return out;
+      // The spec types the cursor as an opaque object; send a string as is, anything else as JSON.
+      token = typeof next === "string" ? next : JSON.stringify(next);
+      if (seen.has(token)) throw badResponse(path, "nextToken repeated");
+      seen.add(token);
+    }
+    throw badResponse(path, "too many pages");
+  }
+
   async function walkPaged<T extends { id: string }>(path: string, pageSize: number, firstPage: number, request: (page: number) => Json, map: (o: unknown, p: string) => T): Promise<T[]> {
     const first = await walkOnce(path, pageSize, firstPage, request, map);
     if (first !== SHORT) return first;
@@ -219,25 +245,16 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
       const body = await call("GET", path, { notFoundNull: true });
       return body === null ? null : toTodo(body, "/todos/{id}");
     },
-    async companyTodos({ deleted }) {
-      const out: NinetyTodoSummary[] = [];
-      let token: string | undefined;
-      const seen = new Set<string>();
-      for (let n = 0; n < MAX_PAGES; n++) {
-        const query: Record<string, string> = { limit: String(COMPANY_PAGE_LIMIT), deleted: String(deleted) };
-        if (token !== undefined) query.nextToken = token;
-        const body = await call("GET", "/todos/company", { query });
-        if (!isObject(body) || !Array.isArray(body.data)) throw badResponse("/todos/company", "data is not an array");
-        if (!isObject(body.pagination) || !("nextToken" in body.pagination)) throw badResponse("/todos/company", "pagination.nextToken is missing");
-        out.push(...body.data.map((i) => toSummary(i, "/todos/company")));
-        const next = body.pagination.nextToken;
-        if (next === null || next === undefined) return out;
-        // The spec types the cursor as an opaque object; send a string as is, anything else as JSON.
-        token = typeof next === "string" ? next : JSON.stringify(next);
-        if (seen.has(token)) throw badResponse("/todos/company", "nextToken repeated");
-        seen.add(token);
-      }
-      throw badResponse("/todos/company", "too many pages");
+    companyTodos({ deleted }) {
+      return walkCursor("/todos/company", { deleted: String(deleted) }, toSummary);
+    },
+    companyMilestones({ deleted }) {
+      // Sorted by id so the cursor walks a stable order; the summary has no
+      // isDeleted, so it reads as false.
+      return walkCursor("/milestones/company", { deleted: String(deleted), sortBy: "id", sortOrder: "asc" }, (o, p) => {
+        const m = toMilestone(o, p);
+        return { ...m, isDeleted: m.isDeleted === true };
+      });
     },
     queryRocks(q) {
       // Every future scope: the spec gives futureScope no default, and a rock
@@ -259,7 +276,9 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
     async rockMilestones(rockId) {
       const body = await call("GET", `/rocks/${checkId(rockId, "rock")}/milestones`);
       // The spec's schema is one MilestoneResponseDTO, its description "all
-      // Milestones for a Rock": an array is read as such, a lone object as one.
+      // Milestones for a Rock": an array is read as such, a lone object as
+      // one, and null or {} as none.
+      if (body === null || (isObject(body) && Object.keys(body).length === 0)) return [];
       return list(isObject(body) ? [body] : body, "/rocks/{id}/milestones", toMilestone);
     },
     async getMilestone(id) {

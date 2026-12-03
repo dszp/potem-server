@@ -88,6 +88,8 @@ export function settingsSchema(): AdapterSchema {
             id: "milestones",
             type: "choice",
             label: "Milestones",
+            // A switch releases what exists rather than converting it (inbound.ts planExisting).
+            help: "Milestones already synced keep their current form when you change this.",
             default: "tasks",
             options: [
               { value: "tasks", label: "Tasks" },

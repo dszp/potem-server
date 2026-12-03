@@ -1,6 +1,7 @@
 // Rocks and milestones (spec "Ninety to Potem" rule 7), one way, Ninety to
-// Potem. Only the token user's own rocks sync, and only their own milestones
-// on those rocks. inbound.ts runs them through the same machinery as to-dos
+// Potem. Only the token user's own rocks sync, and their own milestones: on
+// any rock for a company owner or admin, on their own rocks for anyone else
+// (only admins can list the company's milestones). inbound.ts runs them through the same machinery as to-dos
 // (mutation ids, pending replay, rejections, gone.ts deletions); this file
 // reads them and describes each as an Upstream record.
 //
@@ -18,12 +19,20 @@
 //   change. Steps the owner added by hand have other sids and are never
 //   touched.
 //
-// Reads, each tick that has rocks mapped or rock snapshots to keep: the
-// user's active rocks and archived rocks (two paged queries, every future
-// scope), and the milestones of each active rock. Archived rocks are read so
-// they stay present and cost no GET by id; their milestones aren't read, and
-// such milestones are left alone. A read that fails reads nothing: gone.ts
-// judges only what this tick actually read (covers).
+// - A milestone on a colleague's rock (admins only) is always a task: there
+//   is no rock task to hold a step. It goes in the rocks list of the rock's
+//   team (a team with no row: unmapped_teams; rocks or milestones off:
+//   skipped) and gets the rock's URL as a plain link in the same run.
+//
+// Reads, each tick that has rocks mapped or live rock snapshots: the user's
+// active rocks and archived rocks (two paged queries, every future scope),
+// then the milestones. The company listing GET /milestones/company is tried
+// every tick (so a promotion is noticed); a 403, or any other failure, falls
+// back to the milestones of each own active rock the same tick. Archived
+// rocks are read so they stay present and cost no GET by id; their
+// milestones aren't read (the company listing leaves them out too), and such
+// milestones are left alone. A read that fails reads nothing: gone.ts judges
+// only what this tick actually read (covers).
 
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
 import type { NinetyMilestone, NinetyRock } from "@potem/ninety/types";
@@ -41,20 +50,25 @@ export interface RockRead {
   ok: boolean;
   rocks: NinetyRock[];
   milestones: NinetyMilestone[];
-  // The rocks whose milestones were read this tick.
+  // The rocks whose milestones were read this tick (own_rocks).
   milestonesRead: Set<string>;
+  // Where milestones came from: the company listing (all_rocks: every rock
+  // not archived was read), or each own active rock (own_rocks). A status
+  // note for the apps.
+  scope: "own_rocks" | "all_rocks";
   errors: string[];
 }
 
-const nothing = (errors: string[] = []): RockRead => ({ ok: false, rocks: [], milestones: [], milestonesRead: new Set(), errors });
+const nothing = (errors: string[] = []): RockRead => ({ ok: false, rocks: [], milestones: [], milestonesRead: new Set(), scope: "own_rocks", errors });
 
 const unauthorized = (e: unknown) => e instanceof NinetyError && e.code === "unauthorized";
 
 // Whether this tick reads rocks: a team maps them, or a rock or milestone
-// snapshot can still change (a team mapped off releases its rocks).
+// snapshot can still change (a team mapped off releases its rocks on the
+// next read; released snapshots need none).
 export function rocksWanted(s: NinetySettings, snaps: Iterable<Snapshot>): boolean {
   if (Object.values(s.teams).some((t) => t.rocks !== null)) return true;
-  for (const x of snaps) if (x.kind !== "todo" && (x.state === "live" || x.state === "released")) return true;
+  for (const x of snaps) if (x.kind !== "todo" && x.state === "live") return true;
   return false;
 }
 
@@ -77,12 +91,27 @@ export async function readRocks(ninety: NinetyClient, self: string): Promise<Roc
     rocks.set(r.id, r);
   }
   const milestones: NinetyMilestone[] = [];
+  const own = (m: NinetyMilestone) => m.userId === self && m.isDeleted !== true;
+  try {
+    for (const m of await ninety.companyMilestones({ deleted: false })) {
+      if (!own(m)) continue;
+      // Archived own rocks' milestones are left alone, whatever the listing says.
+      if (rocks.get(m.rockId)?.archived) continue;
+      if (!HEX24.test(m.id) || !HEX24.test(m.rockId) || !HEX24.test(m.companyId)) errors.push("bad_milestone_id");
+      else milestones.push(m);
+    }
+    return { ok: true, rocks: [...rocks.values()], milestones, milestonesRead: new Set(), scope: "all_rocks", errors };
+  } catch (e) {
+    if (!(e instanceof NinetyError) || unauthorized(e)) throw e;
+    // Not an admin (403), or the listing failed: each own rock instead.
+    if (e.code !== "forbidden") errors.push(`ninety_milestones_${e.code}`);
+  }
   const milestonesRead = new Set<string>();
   for (const r of rocks.values()) {
     if (r.archived) continue;
     try {
       for (const m of await ninety.rockMilestones(r.id)) {
-        if (m.userId !== self || m.isDeleted === true || m.rockId !== r.id) continue;
+        if (!own(m) || m.rockId !== r.id) continue;
         if (!HEX24.test(m.id)) errors.push("bad_milestone_id");
         else milestones.push(m);
       }
@@ -92,22 +121,28 @@ export async function readRocks(ninety: NinetyClient, self: string): Promise<Roc
       errors.push(`ninety_milestones_${e.code}`);
     }
   }
-  return { ok: true, rocks: [...rocks.values()], milestones, milestonesRead, errors };
+  return { ok: true, rocks: [...rocks.values()], milestones, milestonesRead, scope: "own_rocks", errors };
 }
 
 // The snapshot ids this tick read, and which snapshots it can judge gone: a
 // rock when the rock query worked; a milestone when its rock's milestones
-// were read, or its rock is missing from the results (then the milestone is
-// asked about by id).
-export function rockCoverage(read: RockRead): { present: string[]; covers: (s: Snapshot) => boolean } {
-  const rockIds = new Set(read.rocks.map((r) => r.id));
+// were read (the company listing reads every rock but archived ones), or
+// its rock is missing from the user's rocks (then the milestone is asked
+// about by id). A milestone of an own archived rock is never judged.
+export function rockCoverage(read: RockRead): { present: string[]; covers: (s: Snapshot) => boolean; companyMilestones: boolean } {
+  const rocks = new Map(read.rocks.map((r) => [r.id, r]));
+  const all = read.scope === "all_rocks";
   return {
     present: [...read.rocks.map((r) => `rock-${r.id}`), ...read.milestones.map((m) => `milestone-${m.id}`)],
     covers: (s) => {
       if (!read.ok) return false;
       if (s.kind === "rock") return true;
-      return s.parent !== undefined && (read.milestonesRead.has(s.parent) || !rockIds.has(s.parent));
+      if (s.parent === undefined) return false;
+      const rock = rocks.get(s.parent);
+      if (!rock) return true;
+      return all ? !rock.archived : read.milestonesRead.has(s.parent);
     },
+    companyMilestones: read.ok && all,
   };
 }
 
@@ -143,17 +178,20 @@ export function rockRecords(read: RockRead, s: NinetySettings): Upstream[] {
     });
   }
   for (const m of read.milestones) {
-    const rock = byId.get(m.rockId)!;
+    const rock = byId.get(m.rockId);
     const snapId = `milestone-${m.id}`;
-    const mapping = row(rock.teamId);
-    const mode = mapping?.rocks ? mapping.milestones : "off";
-    const ref: ListRef | null = mode === "off" ? null : mapping!.rocks;
+    // A colleague's rock: its team's rocks list, or unmapped_teams for a team
+    // with no row; always a task.
+    const mapping = row(rock?.teamId ?? m.teamId);
+    const mode = !mapping ? (rock ? "off" : "tasks") : mapping.rocks ? mapping.milestones : "off";
+    const ref: ListRef | null = mode === "off" ? null : mapping ? mapping.rocks : s.unmapped_teams;
+    const url = rock ? rockUrl(rock) : `https://app.ninety.io/company/${m.companyId}/rocks/${m.rockId}`;
     const base: Upstream = {
       snapId,
       kind: "milestone",
       external: snapId,
       url: null,
-      parent: rock.id,
+      parent: m.rockId,
       ref,
       title: m.title,
       body: descriptionToMarkdown(m.description ?? ""),
@@ -164,10 +202,12 @@ export function rockRecords(read: RockRead, s: NinetySettings): Upstream[] {
       record: m,
       comments: [],
     };
-    if (mode === "steps") {
+    if (rock && mode === "steps") {
       out.push({ ...base, step: { rockSnapId: `rock-${rock.id}`, sid: stepSid(snapId) }, hashes: stepHashesOf(m) });
     } else {
-      out.push({ ...base, rockLink: { url: rockUrl(rock), rockSnapId: `rock-${rock.id}` } });
+      // An own rock's link waits for the rock's task (see the top); a
+      // colleague's rock has none here, so nothing to wait for.
+      out.push({ ...base, rockLink: rock ? { url, rockSnapId: `rock-${rock.id}` } : { url } });
     }
   }
   return out;

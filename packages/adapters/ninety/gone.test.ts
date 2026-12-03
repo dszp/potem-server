@@ -142,11 +142,76 @@ describe("resolveRecordsGone", () => {
       },
     } as unknown as NinetyClient;
     const ids = [...[1, 2, 3, 4, 5].map((n) => `rock-${id(n)}`), `milestone-${id(6)}`, `milestone-${id(7)}`];
-    const first = await resolveRecordsGone(ids, { ninety: c, selfUserId: ME, store: s });
+    const first = await resolveRecordsGone(ids.map((x) => ({ id: x })), { ninety: c, selfUserId: ME, store: s });
     expect([...first.values()]).toEqual(["deleted", "reassigned", "present", "unknown", "unknown", "deleted", "unknown"]);
     expect(calls).toEqual([...[1, 2, 3, 4, 5].map((n) => `rock ${id(n)}`), `milestone ${id(6)}`, `milestone ${id(7)}`]);
-    const second = await resolveRecordsGone([`rock-${id(4)}`, `milestone-${id(7)}`], { ninety: c, selfUserId: ME, store: s });
+    const second = await resolveRecordsGone([{ id: `rock-${id(4)}` }, { id: `milestone-${id(7)}` }], { ninety: c, selfUserId: ME, store: s });
     expect([...second.values()]).toEqual(["deleted", "deleted"]);
+  });
+
+  it("a live milestone goes with its rock: deleted this pass, marked deleted, or 404 twice", async () => {
+    const s = store();
+    const calls: string[] = [];
+    const ms = (n: number, rock: number) => ({ id: id(n), userId: ME, isDeleted: false, rockId: id(rock) }) as NinetyMilestone;
+    const rocks: Record<string, NinetyRock | null> = {
+      [id(1)]: { id: id(1), userId: ME, deleted: true } as NinetyRock,
+      [id(20)]: { id: id(20), userId: SOMEONE, deleted: true } as NinetyRock,
+      [id(21)]: { id: id(21), userId: SOMEONE, deleted: false } as NinetyRock,
+      [id(22)]: null,
+    };
+    const c = {
+      getRock: async (r: string) => {
+        calls.push(`rock ${r}`);
+        return rocks[r];
+      },
+      getMilestone: async (m: string) => {
+        calls.push(`milestone ${m}`);
+        return { [id(8)]: ms(8, 20), [id(9)]: ms(9, 21), [id(12)]: ms(12, 21), [id(13)]: ms(13, 22) }[m] ?? null;
+      },
+    } as unknown as NinetyClient;
+    const cands = [
+      { id: `rock-${id(1)}` },
+      { id: `milestone-${id(10)}`, parent: id(1) }, // its rock is deleted in this pass: no read
+      { id: `milestone-${id(8)}`, parent: id(20) }, // rock marked deleted (a colleague's)
+      { id: `milestone-${id(9)}`, parent: id(21) }, // rock live: present
+      { id: `milestone-${id(12)}`, parent: id(21) }, // same rock: read once
+      { id: `milestone-${id(13)}`, parent: id(22) }, // rock 404: twice before it counts
+    ];
+    const d = { ninety: c, selfUserId: ME, store: s };
+    expect([...(await resolveRecordsGone(cands, d)).values()]).toEqual(["deleted", "deleted", "deleted", "present", "present", "unknown"]);
+    expect(calls).toEqual([`rock ${id(1)}`, `milestone ${id(8)}`, `rock ${id(20)}`, `milestone ${id(9)}`, `rock ${id(21)}`, `milestone ${id(12)}`, `milestone ${id(13)}`, `rock ${id(22)}`]);
+    expect((await resolveRecordsGone([cands[5]], d)).get(`milestone-${id(13)}`)).toBe("deleted");
+  });
+
+  it("an admin's deleted listing proves a milestone deleted; a 403 falls back to reads by id", async () => {
+    const ms = (n: number, userId = ME) => ({ id: id(n), userId, isDeleted: false, rockId: id(1) }) as NinetyMilestone;
+    const calls: string[] = [];
+    const mk = (listing: NinetyMilestone[] | NinetyError) =>
+      ({
+        companyMilestones: async (o: { deleted: boolean }) => {
+          calls.push(`company ${o.deleted}`);
+          if (listing instanceof NinetyError) throw listing;
+          return listing;
+        },
+        getMilestone: async (m: string) => {
+          calls.push(`milestone ${m}`);
+          return null;
+        },
+        getRock: async () => ({ id: id(1), userId: ME, deleted: false }) as NinetyRock,
+      }) as unknown as NinetyClient;
+    const cands = [{ id: `milestone-${id(2)}`, parent: id(1) }, { id: `milestone-${id(3)}`, parent: id(1) }];
+    const r = await resolveRecordsGone(cands, { ninety: mk([ms(2), ms(3, SOMEONE)]), selfUserId: ME, store: store(), companyMilestones: true });
+    // Someone else's row in the listing proves nothing: read by id.
+    expect([...r.values()]).toEqual(["deleted", "unknown"]);
+    expect(calls).toEqual(["company true", `milestone ${id(3)}`]);
+    calls.length = 0;
+    const f = await resolveRecordsGone(cands, { ninety: mk(forbidden), selfUserId: ME, store: store(), companyMilestones: true });
+    expect([...f.values()]).toEqual(["unknown", "unknown"]);
+    expect(calls).toEqual(["company true", `milestone ${id(2)}`, `milestone ${id(3)}`]);
+    // Without this tick's company listing the deleted listing isn't asked.
+    calls.length = 0;
+    await resolveRecordsGone(cands, { ninety: mk([ms(2)]), selfUserId: ME, store: store() });
+    expect(calls).not.toContain("company true");
   });
 });
 

@@ -56,7 +56,7 @@ export const OWNER: NinetyUser = { id: ME, primaryEmail: "Owner@Example.com", fi
 // make: an admin with no deletions, and a GET by id that fails (unknown: keep
 // the task). The rock reads aren't expected unless a test supplies them.
 // Tests replace them through setup's `ninety`.
-export type Gone = Pick<NinetyClient, "usersByEmail" | "companyTodos" | "getTodo" | "queryRocks" | "getRock" | "rockMilestones" | "getMilestone">;
+export type Gone = Pick<NinetyClient, "usersByEmail" | "companyTodos" | "getTodo" | "queryRocks" | "getRock" | "rockMilestones" | "getMilestone" | "companyMilestones">;
 const notExpected = (what: string) => async (): Promise<never> => {
   throw new Error(`${what} not expected`);
 };
@@ -70,6 +70,10 @@ export const defaultGone = (): Gone => ({
   getRock: notExpected("getRock"),
   rockMilestones: notExpected("rockMilestones"),
   getMilestone: notExpected("getMilestone"),
+  // A member by default: the company milestone listing is admins' only.
+  companyMilestones: async () => {
+    throw new NinetyError("forbidden", "not an admin", 403);
+  },
 });
 
 export function stubNinety(todos: NinetyTodo[], users: NinetyUser[] = [], over: Partial<Gone> = {}) {

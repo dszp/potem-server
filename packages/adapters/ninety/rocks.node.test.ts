@@ -66,13 +66,17 @@ const withRocks = (milestones: MilestoneMode = "tasks", over: Partial<NinetySett
 interface World {
   rocks: NinetyRock[];
   milestones: NinetyMilestone[];
+  // An admin can list the company's milestones; deletedMilestones appear
+  // only in its deleted=true listing.
+  admin: boolean;
+  deletedMilestones: NinetyMilestone[];
 }
 
 async function rockSetup(o: { settings?: NinetySettings } = {}) {
   const h = await setup({ settings: o.settings ?? withRocks(), scope: [LIST_A] });
   await h.core.applyStandalone({ op: "list.create", sid: LIST_R, name: "Rocks" });
   await h.core.addAdapterScope("ninety", [LIST_R]);
-  const world: World = { rocks: [], milestones: [] };
+  const world: World = { rocks: [], milestones: [], admin: false, deletedMilestones: [] };
   const reads: string[] = [];
   h.ninety.queryRocks = async (q) => {
     reads.push(`rocks ${q.archived ? "archived" : "active"} ${(q.userIds ?? []).join(",")}`);
@@ -81,6 +85,13 @@ async function rockSetup(o: { settings?: NinetySettings } = {}) {
   h.ninety.rockMilestones = async (id) => {
     reads.push(`milestones ${id}`);
     return structuredClone(world.milestones.filter((m) => m.rockId === id));
+  };
+  h.ninety.companyMilestones = async ({ deleted }) => {
+    reads.push(`company ${deleted}`);
+    if (!world.admin) throw new NinetyError("forbidden", "stub", 403);
+    const archived = new Set(world.rocks.filter((r) => r.archived).map((r) => r.id));
+    const live = world.milestones.filter((m) => !archived.has(m.rockId));
+    return structuredClone(deleted ? [...live, ...world.deletedMilestones] : live);
   };
   // Ten to-dos besides, so one deletion stays under the circuit breaker's 10 %.
   const run = (todos = TEN, now = NOW) => h.run(todos, [], now);
@@ -265,7 +276,7 @@ describe("rocks and milestones against the Node handler", () => {
     expect(h.task(msTask(1))).not.toBeNull();
     // No getRock or getMilestone (the stubs would throw), and no milestone
     // reads for an archived rock.
-    expect(h.reads.slice(reads).every((r) => r.startsWith("rocks "))).toBe(true);
+    expect(h.reads.slice(reads).every((r) => r.startsWith("rocks ") || r === "company false")).toBe(true);
     await h.handler.drain();
   });
 
@@ -355,6 +366,158 @@ describe("rocks and milestones against the Node handler", () => {
     expect(h.task(msTask(1))?.title).toBe("Milestone 1");
     expect(h.task(rockTask(1))?.steps).toEqual([]);
     expect((await h.store.snapshot(`milestone-${msId(1)}`))?.state).toBe("released");
+    await h.handler.drain();
+  });
+
+  it("a deleted rock takes a milestone the API still shows as live with it", async () => {
+    // Ninety may keep a deleted rock's milestones undeleted (spec: deleted=true
+    // lists "Milestones whose parent Rock is deleted").
+    const h = await rockSetup();
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1)];
+    await h.run(Array.from({ length: 20 }, (_, i) => todo(i + 1)));
+    h.world.rocks = [];
+    h.ninety.getRock = async (id) => (id === rockId(1) ? rock(1, { deleted: true }) : null);
+    h.ninety.getMilestone = async (id) => milestone(id === msId(1) ? 1 : 0, 1);
+    // rockMilestones isn't read for a rock that is gone; the milestone left
+    // the results. Twenty to-dos besides keep two deletions under 10 %.
+    const twenty = Array.from({ length: 20 }, (_, i) => todo(i + 1));
+    expect(await h.run(twenty)).toMatchObject({ deleted: 2, errors: [] });
+    expect(h.task(rockTask(1))).toBeNull();
+    expect(h.task(msTask(1))).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("a milestone whose rock answers 404 twice is deleted, even when the milestone reads live", async () => {
+    const h = await rockSetup();
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1)];
+    await h.run();
+    // The rock's own snapshot is gone already (owner deleted its task).
+    await h.core.applyStandalone({ op: "task.delete", task: rockTask(1) });
+    await h.run();
+    expect((await h.store.snapshot(`rock-${rockId(1)}`))?.state).toBe("owner_deleted");
+    h.world.rocks = [];
+    const rockGets: string[] = [];
+    h.ninety.getRock = async (id) => {
+      rockGets.push(id);
+      return null;
+    };
+    h.ninety.getMilestone = async () => milestone(1, 1);
+    expect(await h.run()).toMatchObject({ deleted: 0 });
+    expect(await h.run()).toMatchObject({ deleted: 1 });
+    expect(h.task(msTask(1))).toBeNull();
+    expect(rockGets).toEqual([rockId(1), rockId(1)]);
+    await h.handler.drain();
+  });
+
+  it("a rock with six milestones as steps is deleted in one pass, never held", async () => {
+    const h = await rockSetup({ settings: withRocks("steps") });
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [1, 2, 3, 4, 5, 6].map((n) => milestone(n, 1));
+    await h.run();
+    expect(h.task(rockTask(1))?.steps).toHaveLength(6);
+    h.world.rocks = [];
+    h.ninety.getRock = async () => rock(1, { deleted: true });
+    h.ninety.getMilestone = async () => null;
+    const r = await h.run();
+    expect(r).toMatchObject({ deleted: 1, errors: [] });
+    expect(r.stopped).toBeUndefined();
+    expect(h.ops("task.delete").map((m) => m.sid)).toEqual([rockTask(1)]);
+    expect(h.ops("step.delete")).toEqual([]);
+    for (const n of [1, 2, 3, 4, 5, 6]) expect((await h.store.snapshot(`milestone-${msId(n)}`))?.state).toBe("deleted_by_adapter");
+    await h.handler.drain();
+  });
+
+  it("an admin's milestones come from the company listing, colleagues' rocks included", async () => {
+    const h = await rockSetup({ settings: withRocks("steps", { unmapped_teams: LIST_A }) });
+    const OTHER_TEAM = "aaaaaaaaaaaaaaaaaaaaaaa7";
+    h.world.admin = true;
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [
+      milestone(1, 1),
+      // On a colleague's rock in a mapped team: a task in that team's rocks list.
+      milestone(2, 9, { teamId: TEAM_A }),
+      // A team with no row: unmapped_teams.
+      milestone(3, 10, { teamId: OTHER_TEAM }),
+      // A team whose rocks are off: skipped.
+      milestone(4, 11, { teamId: TEAM_B }),
+      // Someone else's milestone: never.
+      milestone(5, 9, { userId: SOMEONE }),
+    ];
+    h.ninety.rockMilestones = async () => {
+      throw new Error("rockMilestones not expected for an admin");
+    };
+    const r = await h.run();
+    expect(r).toMatchObject({ milestones_scope: "all_rocks", errors: [] });
+    expect(h.task(rockTask(1))?.steps.map((x) => x.id)).toEqual([msStep(1)]);
+    expect(h.task(msTask(2))).toMatchObject({ list_id: LIST_R, title: "Milestone 2" });
+    // Its rock has no task here, so the plain link comes in the same run.
+    expect(h.task(msTask(2))?.links).toMatchObject([{ url: rockUrl(9) }]);
+    expect(h.task(msTask(2))?.links[0].url).toMatch(PATTERN);
+    expect(h.task(msTask(3))).toMatchObject({ list_id: LIST_A });
+    expect(h.task(msTask(4))).toBeNull();
+    expect(h.task(msTask(5))).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("a member reads own rocks' milestones and probes the company listing again next tick", async () => {
+    const h = await rockSetup();
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1), milestone(2, 9)];
+    const r = await h.run();
+    expect(r).toMatchObject({ milestones_scope: "own_rocks", errors: [] });
+    expect(h.reads).toEqual([`rocks active ${ME}`, `rocks archived ${ME}`, "company false", `milestones ${rockId(1)}`]);
+    expect(h.task(msTask(1))).not.toBeNull();
+    expect(h.task(msTask(2))).toBeNull();
+    // Promoted: the next tick's probe succeeds.
+    h.world.admin = true;
+    expect(await h.run()).toMatchObject({ milestones_scope: "all_rocks" });
+    expect(h.reads.filter((x) => x === "company false")).toHaveLength(2);
+    expect(h.task(msTask(2))).not.toBeNull();
+    await h.handler.drain();
+  });
+
+  it("an admin's deleted milestone is proven by the deleted listing, with no read by id", async () => {
+    const h = await rockSetup();
+    h.world.admin = true;
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1), milestone(2, 1)];
+    await h.run();
+    h.world.deletedMilestones = [milestone(1, 1)];
+    h.world.milestones = [milestone(2, 1)];
+    expect(await h.run()).toMatchObject({ deleted: 1, errors: [] });
+    expect(h.task(msTask(1))).toBeNull();
+    expect(h.reads).toContain("company true");
+    await h.handler.drain();
+  });
+
+  it("a milestone's rock link is added once and not again after the owner removes it", async () => {
+    const h = await rockSetup();
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1)];
+    await h.run();
+    const link = h.task(msTask(1))!.links[0];
+    expect(link.url).toBe(rockUrl(1));
+    await h.core.applyStandalone({ op: "link.delete", link: link.id });
+    expect(h.task(msTask(1))?.links).toEqual([]);
+    for (let i = 0; i < 2; i++) expect(await h.run()).toMatchObject({ errors: [] });
+    expect(h.task(msTask(1))?.links).toEqual([]);
+    expect(h.ops("link.create")).toHaveLength(1);
+    await h.handler.drain();
+  });
+
+  it("moving a rock's task keeps its milestone steps", async () => {
+    const h = await rockSetup({ settings: withRocks("steps") });
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1)];
+    await h.run();
+    const s = await h.store.getSettings();
+    await h.store.putSettings({ ...s.settings, teams: { ...s.settings.teams, [TEAM_A]: { todos: LIST_A, rocks: LIST_A, milestones: "steps" } } }, s.rev);
+    expect(await h.run()).toMatchObject({ moved: 1, owner_deleted: 0, errors: [] });
+    expect(h.task(rockTask(1))?.list_id).toBe(LIST_A);
+    expect(h.task(rockTask(1))?.steps.map((x) => x.id)).toEqual([msStep(1)]);
+    expect((await h.store.snapshot(`milestone-${msId(1)}`))?.state).toBe("live");
     await h.handler.drain();
   });
 

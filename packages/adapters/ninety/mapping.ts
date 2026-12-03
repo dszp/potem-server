@@ -26,9 +26,9 @@ export interface Upstream {
   // The marked link's URL, which is also how an unowned task linking to it
   // is adopted; null for none (a milestone).
   url: string | null;
-  // A milestone task: its rock's URL as a plain link, added once the rock
-  // has a snapshot (rocks.ts says why).
-  rockLink?: { url: string; rockSnapId: string };
+  // A milestone task: its rock's URL as a plain link, added once; for an
+  // own rock only after the rock has a snapshot (rocks.ts says why).
+  rockLink?: { url: string; rockSnapId?: string };
   // A milestone kept as a step of its rock's task.
   step?: { rockSnapId: string; sid: string };
   // A milestone: its rock's id.
