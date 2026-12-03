@@ -3,7 +3,7 @@
 // adapter is a stub transport, so every check sees exactly what the server
 // sent it and decides exactly what it answers. Returns named facts.
 import type { AdapterTransport, AppEnv, IndexBackend } from "@potem/core/ports";
-import { callAdapter } from "@potem/core/api/adapters";
+import { adapterAction, callAdapter } from "@potem/core/api/adapters";
 import { ownerIndex } from "@potem/core/owner-index";
 import { oauthClient, stubMicrosoft } from "../test-node/_oauth-client";
 import type { AdapterApiHarness } from "./_adapter-checks";
@@ -311,6 +311,69 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     await index.setAdapterState("example", { state: "paused", synced_fields: [] });
     await call("/adapters/example/actions/resume", { method: "POST" });
     out["only enable carries a credential"] = seen.length === 1 && !("x-potem-adapter-credential" in seen[0].headers);
+
+    // Two enables at once: the second finds the adapter already enabling.
+    const stateOf = async () => (await index.adapterStates()).find((s) => s.id === "example");
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    answer = async () => {
+      await gate;
+      return Response.json({ ok: true });
+    };
+    seen.length = 0;
+    mints = 0;
+    const first = call("/adapters/example/actions/enable", { method: "POST" }, counting);
+    // Let the first enable reach the adapter before the second starts.
+    for (let i = 0; i < 200 && seen.length === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    const pending = call("/adapters/example/actions/enable", { method: "POST" }, counting);
+    // Give the second enable time to reach the adapter too, if it were going to.
+    await new Promise((r) => setTimeout(r, 50));
+    release();
+    const [firstRes, second] = await Promise.all([first, pending]);
+    const committed = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+    out["two concurrent enables: one is 409 invalid_state and mints nothing"] =
+      firstRes.status === 200 &&
+      second.status === 409 &&
+      (await errorOf(second)) === "invalid_state" &&
+      mints === 1 &&
+      seen.length === 1 &&
+      (await index.adapterForCredential(committed)) === "example" &&
+      (await stateOf())?.state === "enabling";
+
+    // A failed enable puts the state back, so the owner can try again.
+    let restored = true;
+    for (const prior of ["off", "error"] as const) {
+      await index.setAdapterState("example", { state: prior, synced_fields: ["due"] });
+      answer = () => new Response(JSON.stringify({ error: "token_refused" }), { status: 422 });
+      const failed = await call("/adapters/example/actions/enable", { method: "POST" });
+      const after = await stateOf();
+      restored &&= failed.status === 422 && after?.state === prior && after.synced_fields.join() === "due";
+    }
+    answer = () => Response.json({ ok: true });
+    const retried = await call("/adapters/example/actions/enable", { method: "POST" });
+    out["a failed enable restores off/error so enable can be retried"] =
+      restored && retried.status === 200 && (await stateOf())?.state === "enabling";
+
+    // A timed-out enable (the 10 s deadline, shortened): the old credential
+    // stays, the state goes back, the call is aborted, and a retry works.
+    const kept = seen.at(-1)?.headers["x-potem-adapter-credential"] ?? "";
+    await index.setAdapterState("example", { state: "error", synced_fields: [] });
+    let aborted: AbortSignal | null = null;
+    const hang: AdapterTransport = (_id, req) => {
+      aborted = req.signal;
+      return new Promise(() => undefined);
+    };
+    const owner = { kind: "owner" as const, props: undefined };
+    const enableReq = () => new Request(`${API_ORIGIN}/api/v1/adapters/example/actions/enable`, { method: "POST" });
+    const slow = await adapterAction(enableReq(), { ...on, adapterTransport: hang }, owner, "example", "enable", { timeoutMs: 20 });
+    const afterTimeout = await stateOf();
+    out["a timed-out enable leaves the old credential and allows a retry"] =
+      slow.status === 503 &&
+      (aborted as AbortSignal | null)?.aborted === true &&
+      (await index.adapterForCredential(kept)) === "example" &&
+      afterTimeout?.state === "error" &&
+      (await adapterAction(enableReq(), on, owner, "example", "enable")).status === 200;
   }
 
   // -- Transport failures and answers that aren't allowed -------------------------------------
@@ -357,10 +420,15 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     out["a GET settings answer without a readable schema is 502"] = noSchema.status === 502;
 
     // The 10 s timeout, shortened.
-    const never: AdapterTransport = () => new Promise(() => undefined);
+    let signal: AbortSignal | null = null;
+    const never: AdapterTransport = (_id, req) => {
+      signal = req.signal;
+      return new Promise(() => undefined);
+    };
     const timedOut = await callAdapter(never, "example", new Request("https://adapter.internal/settings"), 20);
     out["a transport that doesn't answer in time is 503 adapter_unavailable"] =
       timedOut.kind === "failed" && timedOut.response.status === 503 && timedOut.response.headers.get("retry-after") === "30";
+    out["a timed-out call is aborted"] = (signal as AbortSignal | null)?.aborted === true;
   }
 
   // -- Adapter credentials ------------------------------------------------------------------

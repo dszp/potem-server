@@ -600,6 +600,43 @@ export class IndexCore implements TokenProvider {
     );
   }
 
+  // enable's first step, in one transaction: off or error (no row is off)
+  // becomes enabling, and the state it was is returned so a failed hand-over
+  // can put it back. Any other state refuses, so of two enables at once only
+  // one mints and reaches the adapter.
+  async beginAdapterEnable(
+    id: string,
+  ): Promise<{ ok: true; prior: { state: AdapterStateName; synced_fields: string[] } } | { ok: false; state: AdapterStateName }> {
+    requireAdapterId(id);
+    return this.#transact(() => {
+      const row = this.#sql
+        .exec<{ state: string; synced_fields: string }>("SELECT state, synced_fields FROM adapter_state WHERE adapter_id = ?", id)
+        .toArray()[0];
+      const prior = { state: (row?.state ?? "off") as AdapterStateName, synced_fields: row ? (JSON.parse(row.synced_fields) as string[]) : [] };
+      if (prior.state !== "off" && prior.state !== "error") return { ok: false as const, state: prior.state };
+      this.#sql.exec(
+        `INSERT INTO adapter_state (adapter_id, state, synced_fields) VALUES (?, 'enabling', ?)
+           ON CONFLICT (adapter_id) DO UPDATE SET state = 'enabling'`,
+        id,
+        JSON.stringify(prior.synced_fields),
+      );
+      return { ok: true as const, prior };
+    });
+  }
+
+  // A failed enable puts back the state beginAdapterEnable replaced, but only
+  // while it is still enabling: anything that moved it since wins.
+  async abortAdapterEnable(id: string, prior: { state: AdapterStateName; synced_fields: string[] }): Promise<void> {
+    requireAdapterId(id);
+    if (prior.state !== "off" && prior.state !== "error") throw new Error("adapter_state_invalid");
+    this.#sql.exec(
+      "UPDATE adapter_state SET state = ?, synced_fields = ? WHERE adapter_id = ? AND state = 'enabling'",
+      prior.state,
+      JSON.stringify(prior.synced_fields),
+      id,
+    );
+  }
+
   async adapterStates(): Promise<{ id: string; state: AdapterStateName; synced_fields: string[] }[]> {
     return this.#sql
       .exec<{ adapter_id: string; state: string; synced_fields: string }>(

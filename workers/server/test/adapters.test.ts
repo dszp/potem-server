@@ -38,7 +38,7 @@ describe("adapter credentials, scope and state (Durable Object)", () => {
       await state.storage.deleteAlarm();
       for (const [name, ok] of Object.entries(r)) expect([name, ok]).toEqual([name, true]);
     });
-  });
+  }, 15_000);
 });
 
 describe("the adapter entry and the public /api/v1 (workers)", () => {
@@ -64,7 +64,7 @@ describe("the adapter entry and the public /api/v1 (workers)", () => {
         }),
     });
     for (const [name, ok] of Object.entries(r)) expect([name, ok]).toEqual([name, true]);
-  });
+  }, 15_000);
 
   it("adapter writes, ownership and the owner's protections", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});

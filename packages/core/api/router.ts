@@ -11,7 +11,7 @@ import type { Caller } from "../adapters/auth";
 import { adapterNames } from "../adapters/registry";
 import type { Props } from "../types";
 import { VERSION } from "../version";
-import { adapterAction, adapterSettings, listAdapters } from "./adapters";
+import { adapterAction, getAdapterSettings, listAdapters, putAdapterSettings } from "./adapters";
 import { attachmentBySid } from "./attachments";
 import { currentLinkRules, linkRulesRoute } from "./link-rules";
 import { syncMutations, type BackgroundWork } from "./mutations";
@@ -106,8 +106,8 @@ export const API_ROUTES: readonly ApiRoute[] = [
   route("GET", "/theme-images/{id}", ({ req, env, param }) => themeImageBytes(param, req, env)),
   // The owner's adapter settings, relayed to the adapter (./adapters.ts).
   route("GET", "/adapters", ({ env, caller }) => listAdapters(env, caller)),
-  route("GET", "/adapters/{id}/settings", ({ req, env, caller, param }) => adapterSettings(req, env, caller, param)),
-  route("PUT", "/adapters/{id}/settings", ({ req, env, caller, param }) => adapterSettings(req, env, caller, param)),
+  route("GET", "/adapters/{id}/settings", ({ env, caller, param }) => getAdapterSettings(env, caller, param)),
+  route("PUT", "/adapters/{id}/settings", ({ req, env, caller, param }) => putAdapterSettings(req, env, caller, param)),
   route("POST", "/adapters/{id}/actions/{action}", ({ req, env, caller, params }) =>
     adapterAction(req, env, caller, params[0], params[1]),
   ),

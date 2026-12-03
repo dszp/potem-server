@@ -43,9 +43,10 @@ export type DeploymentFile = {
 
 export type AdapterBinding = { id: string; service: string };
 
-// The adapter id as ADAPTERS spells it (packages/core/adapters/registry.ts
-// ADAPTER_ID_PATTERN; this script runs on bare Node and doesn't import core).
-const ADAPTER_ID = /^[a-z][a-z0-9_]{1,31}$/;
+// The adapter id as ADAPTERS spells it: a copy of packages/core/adapters/registry.ts
+// ADAPTER_ID_PATTERN, held to it by deployment-schema.test.ts (this script
+// runs on bare Node and doesn't import core).
+export const ADAPTER_ID = /^[a-z][a-z0-9_]{1,31}$/;
 
 export const DEPLOYMENT_NAME = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -224,7 +225,34 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
       return { id: id as string, service: service as string };
     });
   }
+  // When the file sets ADAPTERS, the bindings must match it one for one: an
+  // adapter without a binding could never be reached, and a binding for one
+  // ADAPTERS doesn't list is a door to nothing. Both are refused.
+  if ("ADAPTERS" in vars) {
+    const configured = adapterIds(vars.ADAPTERS, refuse);
+    const bound = (out.adapters ?? []).map((a) => a.id);
+    bound.forEach((id, i) => {
+      if (!configured.includes(id)) refuse(`adapters[${i}].id`, `"${id}" is not listed in vars.ADAPTERS`);
+    });
+    const unbound = configured.filter((id) => !bound.includes(id));
+    if (unbound.length) refuse("vars.ADAPTERS", `${unbound.join(", ")} has no entry in adapters, so the server can't reach it`);
+  }
   return out;
+}
+
+// The ids in an ADAPTERS value. Only their presence is checked here; the
+// server validates the rest of each entry when it reads the variable.
+function adapterIds(raw: string, refuse: (field: string, reason: string) => never): string[] {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return refuse("vars.ADAPTERS", "must be a JSON array of { id, name, icon, link_pattern }");
+  }
+  if (!Array.isArray(value) || value.some((e) => !isObject(e) || typeof e.id !== "string")) {
+    return refuse("vars.ADAPTERS", "must be a JSON array of { id, name, icon, link_pattern }");
+  }
+  return value.map((e) => (e as { id: string }).id);
 }
 
 export function deploymentPaths(repoRoot: string, name: string) {

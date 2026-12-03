@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { spawnSync } from "node:child_process";
+import { ADAPTER_ID_PATTERN } from "../../../packages/core/adapters/registry.ts";
 import {
+  ADAPTER_ID,
   DEPLOYMENT_NAME,
   DeploymentRefusal,
   deploymentPaths,
@@ -154,6 +156,46 @@ describe("parseDeploymentFile", () => {
         expect(r.message).toContain(field);
       });
     }
+
+    it("spells the adapter id as the server's ADAPTERS does", () => {
+      expect(ADAPTER_ID.source).toBe(ADAPTER_ID_PATTERN.source);
+      expect(ADAPTER_ID.flags).toBe(ADAPTER_ID_PATTERN.flags);
+    });
+
+    describe("cross-checked against vars.ADAPTERS when the file sets it", () => {
+      const entry = (id: string) => ({ id, name: "Example", icon: "star", link_pattern: "^https://app\\.example\\.com/" });
+      const withVars = (ids: string[], bindings: { id: string; service: string }[] | undefined) => ({
+        ...valid,
+        vars: { ADAPTERS: JSON.stringify(ids.map(entry)) },
+        ...(bindings ? { adapters: bindings } : {}),
+      });
+
+      it("accepts bindings that match ADAPTERS one for one", () => {
+        expect(parse(withVars(["ninety"], adapters)).adapters).toEqual(adapters);
+        expect(parse(withVars([], undefined)).adapters).toBeUndefined();
+      });
+
+      it("refuses a binding whose id ADAPTERS doesn't list", () => {
+        expect(refusal(() => parse(withVars([], adapters))).field).toBe("adapters[0].id");
+      });
+
+      it("refuses an ADAPTERS id that has no binding", () => {
+        const r = refusal(() => parse(withVars(["ninety", "other_one"], adapters)));
+        expect(r.field).toBe("vars.ADAPTERS");
+        expect(r.message).toContain("other_one");
+        expect(refusal(() => parse(withVars(["ninety"], undefined))).field).toBe("vars.ADAPTERS");
+      });
+
+      it("refuses an ADAPTERS value that isn't a JSON array of entries with an id", () => {
+        for (const bad of ["not json", "{}", '[{"name":"x"}]']) {
+          expect(refusal(() => parse({ ...valid, vars: { ADAPTERS: bad }, adapters })).field).toBe("vars.ADAPTERS");
+        }
+      });
+
+      it("leaves bindings unchecked when the file doesn't set ADAPTERS", () => {
+        expect(parse({ ...valid, adapters }).adapters).toEqual(adapters);
+      });
+    });
   });
 
   describe("kind", () => {

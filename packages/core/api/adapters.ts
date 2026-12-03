@@ -67,16 +67,20 @@ export async function listAdapters(env: AppEnv, caller: Caller): Promise<Respons
   );
 }
 
-// GET and PUT /api/v1/adapters/{id}/settings.
-export async function adapterSettings(req: Request, env: AppEnv, caller: Caller, id: string): Promise<Response> {
-  if (caller.kind !== "owner") return forbidden();
-  const adapter = knownAdapter(env, id);
-  if (adapter instanceof Response) return adapter;
-  return req.method === "PUT" ? putSettings(req, env, adapter.id) : getSettings(env, adapter.id);
+// The relay's deadline for one adapter call; tests shorten it.
+export interface RelayOptions {
+  timeoutMs?: number;
 }
 
 // POST /api/v1/adapters/{id}/actions/{action}.
-export async function adapterAction(req: Request, env: AppEnv, caller: Caller, id: string, action: string): Promise<Response> {
+export async function adapterAction(
+  req: Request,
+  env: AppEnv,
+  caller: Caller,
+  id: string,
+  action: string,
+  opts: RelayOptions = {},
+): Promise<Response> {
   if (caller.kind !== "owner") return forbidden();
   const adapter = knownAdapter(env, id);
   if (adapter instanceof Response) return adapter;
@@ -84,41 +88,55 @@ export async function adapterAction(req: Request, env: AppEnv, caller: Caller, i
   const body = await ownerBody(req);
   if (body instanceof Response) return body;
   const forward = (headers: Record<string, string> = {}) =>
-    callAdapter(env.adapterTransport, adapter.id, adapterRequest(`/actions/${action}`, req, body, headers));
+    callAdapter(env.adapterTransport, adapter.id, adapterRequest(`/actions/${action}`, req, body, headers), opts.timeoutMs);
   if (action !== "enable") return answer(await forward());
 
-  // enable: only from off or error. The new credential reaches the adapter on
-  // this one call and is committed only once the adapter took it, so a failed
-  // hand-over leaves the old one working.
+  // enable: only from off or error, moved to enabling in one step so two
+  // enables at once can't both hand over a credential. The new credential
+  // reaches the adapter on this one call and is committed only once the
+  // adapter took it; otherwise the old one keeps working and the state goes
+  // back, so the owner can try again.
   const index = ownerIndex(env);
-  const current = (await index.adapterStates()).find((s) => s.id === adapter.id);
-  const state = current?.state ?? "off";
-  if (state !== "off" && state !== "error") return json({ error: "invalid_state", state }, 409);
-  const { token, pendingHash } = await index.mintAdapterCredential(adapter.id);
-  const result = await forward({ [CREDENTIAL_HEADER]: token });
-  if (saved(result)) {
-    await index.commitAdapterCredential(adapter.id, pendingHash);
-    await index.setAdapterState(adapter.id, { state: "enabling", synced_fields: current?.synced_fields ?? [] });
+  const begun = await index.beginAdapterEnable(adapter.id);
+  if (!begun.ok) return json({ error: "invalid_state", state: begun.state }, 409);
+  let result: AdapterAnswer;
+  try {
+    const { token, pendingHash } = await index.mintAdapterCredential(adapter.id);
+    result = await forward({ [CREDENTIAL_HEADER]: token });
+    if (saved(result)) await index.commitAdapterCredential(adapter.id, pendingHash);
+  } catch (e) {
+    await index.abortAdapterEnable(adapter.id, begun.prior);
+    throw e;
   }
+  if (!saved(result)) await index.abortAdapterEnable(adapter.id, begun.prior);
   return answer(result);
 }
 
-async function getSettings(env: AppEnv, id: string): Promise<Response> {
-  const result = await callAdapter(env.adapterTransport, id, adapterRequest("/settings", null, null));
+// GET /api/v1/adapters/{id}/settings.
+export async function getAdapterSettings(env: AppEnv, caller: Caller, id: string): Promise<Response> {
+  if (caller.kind !== "owner") return forbidden();
+  const adapter = knownAdapter(env, id);
+  if (adapter instanceof Response) return adapter;
+  const result = await callAdapter(env.adapterTransport, adapter.id, adapterRequest("/settings", null, null));
   if (result.kind === "failed" || result.status !== 200) return answer(result);
   const body = result.body;
   if (typeof body !== "object" || body === null || Array.isArray(body)) return answer(badResponse());
   const paths = listRefPaths((body as { schema?: unknown }).schema);
   if (paths === null) {
-    log.warn("adapter_schema_unreadable", { adapter: id });
+    log.warn("adapter_schema_unreadable", { adapter: adapter.id });
     return answer(badResponse());
   }
   const index = ownerIndex(env);
-  await index.rememberAdapterListRefPaths(id, paths);
+  await index.rememberAdapterListRefPaths(adapter.id, paths);
   return json({ ...body, list_choices: await index.adapterListChoices() });
 }
 
-async function putSettings(req: Request, env: AppEnv, id: string): Promise<Response> {
+// PUT /api/v1/adapters/{id}/settings.
+export async function putAdapterSettings(req: Request, env: AppEnv, caller: Caller, rawId: string): Promise<Response> {
+  if (caller.kind !== "owner") return forbidden();
+  const adapter = knownAdapter(env, rawId);
+  if (adapter instanceof Response) return adapter;
+  const id = adapter.id;
   const bytes = await ownerBody(req);
   if (bytes instanceof Response) return bytes;
   let parsed: unknown;
@@ -217,17 +235,21 @@ export async function callAdapter(
     log.warn("adapter_transport_missing", { adapter: id });
     return unavailable();
   }
+  // Aborted at the deadline, so a late call stops and its body is released.
+  const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<"timeout">((resolve) => {
     timer = setTimeout(() => resolve("timeout"), timeoutMs);
   });
-  const reading = (async () => readAnswer(id, await transport(id, req)))();
+  const sent = new Request(req, { signal: abort.signal });
+  const reading = (async () => readAnswer(id, await transport(id, sent)))();
   // A call that loses the race still settles later; nothing waits for it.
   reading.catch(() => undefined);
   try {
     const result = await Promise.race([reading, timeout]);
     if (result === "timeout") {
       log.warn("adapter_timeout", { adapter: id, ms: timeoutMs });
+      abort.abort();
       return unavailable();
     }
     return result;
