@@ -75,21 +75,30 @@ async function aesKey(shared: ArrayBuffer, epk: Uint8Array, pubRaw: Uint8Array, 
   return crypto.subtle.importKey("raw", bits, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-// `rng` fixes the ephemeral key and nonce, for the test vector only.
-export async function sealSecret(
+// Seals with a fresh ephemeral key, generated non-extractable (only its
+// public half leaves WebCrypto), and a random nonce.
+export async function sealSecret(pubRaw: Uint8Array, adapterId: string, fieldId: string, rev: number, plaintext: string): Promise<SealedSecret> {
+  const ephemeral = (await crypto.subtle.generateKey(EC, false, ["deriveBits"])) as unknown as KeyPair;
+  return sealWith(pubRaw, adapterId, fieldId, rev, plaintext, ephemeral, crypto.getRandomValues(new Uint8Array(NONCE_LENGTH)));
+}
+
+// The sealing itself, with the ephemeral key and nonce given. Only sealSecret
+// and the test vector call it: a pinned key or nonce would let two seals share
+// a key stream. seal.test.ts fails if any other source names it.
+export async function sealWith(
   pubRaw: Uint8Array,
   adapterId: string,
   fieldId: string,
   rev: number,
   plaintext: string,
-  rng?: { ephemeral?: KeyPair; nonce?: Uint8Array },
+  ephemeral: KeyPair,
+  nonceIn: Uint8Array,
 ): Promise<SealedSecret> {
   const label = info(adapterId, fieldId, rev);
   if (!point(pubRaw)) throw new Error("sealed_secret_bad_public_key");
-  const recipient = await crypto.subtle.importKey("raw", own(pubRaw), EC, false, []);
-  const ephemeral = rng?.ephemeral ?? ((await crypto.subtle.generateKey(EC, true, ["deriveBits"])) as unknown as KeyPair);
-  const nonce = own(rng?.nonce ?? crypto.getRandomValues(new Uint8Array(NONCE_LENGTH)));
+  const nonce = own(nonceIn);
   if (nonce.length !== NONCE_LENGTH) throw new Error("sealed_secret_bad_nonce");
+  const recipient = await crypto.subtle.importKey("raw", own(pubRaw), EC, false, []);
   const epk = await exportRaw(ephemeral.publicKey);
   const shared = await crypto.subtle.deriveBits(ecdh(recipient), ephemeral.privateKey, 256);
   const key = await aesKey(shared, epk, pubRaw, label);
