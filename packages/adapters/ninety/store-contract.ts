@@ -24,8 +24,12 @@ export const CONTRACT_SECRETS: Record<SecretName, string> = {
 };
 
 // The encodings of each secret found in `dump`, as "<name> <encoding>": the
-// raw text, as escaped inside JSON, base64 with and without padding,
-// base64url, and hex in either case.
+// raw text, as escaped inside JSON, hex in either case, and base64 and
+// base64url of both the raw and the JSON-escaped text. A base64 run contains
+// the secret's own base64 only when the secret starts on a 3-byte boundary of
+// the encoded bytes, so each base64 form is taken at all three offsets: the
+// characters every encoding of the secret at that offset shares, whatever
+// bytes come before or after it.
 export function clearTextLeaks(dump: string, secrets: Record<string, string>): string[] {
   const found: string[] = [];
   for (const [name, secret] of Object.entries(secrets)) {
@@ -37,20 +41,32 @@ export function clearTextLeaks(dump: string, secrets: Record<string, string>): s
 }
 
 function encodings(secret: string): Record<string, string> {
-  const bytes = new TextEncoder().encode(secret);
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  const hex = [...new TextEncoder().encode(secret)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const out: Record<string, string> = { raw: secret, json: escaped, "hex lower": hex, "hex upper": hex.toUpperCase() };
+  for (const [label, text] of [["", secret], [" json", escaped]] as const) {
+    for (const offset of [0, 1, 2]) {
+      const form = base64At(text, offset);
+      out[`base64${label} offset ${offset}`] = form;
+      out[`base64url${label} offset ${offset}`] = form.replace(/\+/g, "-").replace(/\//g, "_");
+    }
+  }
+  return out;
+}
+
+// The base64 characters that encode only `text`'s bytes when they follow
+// `offset` other bytes: encode offset zero bytes plus the text, drop the
+// characters that cover the zero bytes (2 for one, 3 for two) and, when the
+// text doesn't end on a group boundary, the last group, which depends on what
+// follows.
+function base64At(text: string, offset: number): string {
+  const bytes = [...new Uint8Array(offset), ...new TextEncoder().encode(text)];
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
-  const base64 = btoa(bin);
-  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return {
-    raw: secret,
-    json: JSON.stringify(secret).slice(1, -1),
-    base64,
-    "base64 unpadded": base64.replace(/=+$/, ""),
-    base64url: base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
-    "hex lower": hex,
-    "hex upper": hex.toUpperCase(),
-  };
+  let form = btoa(bin).replace(/=+$/, "");
+  form = form.slice([0, 2, 3][offset]);
+  if (bytes.length % 3 !== 0) form = form.slice(0, -(bytes.length % 3 === 1 ? 2 : 3));
+  return form;
 }
 
 function snapshot(id: string, counter = 0): Snapshot {

@@ -27,6 +27,11 @@ const LEAKS: Record<string, (s: string) => string> = {
   base64url: (s) => b64(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
   "hex lower": (s) => [...bytes(s)].map((b) => b.toString(16).padStart(2, "0")).join(""),
   "hex upper": (s) => [...bytes(s)].map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase(),
+  // A whole row encoded, so the secret starts at every offset within a 3-byte group.
+  ...Object.fromEntries(
+    [0, 1, 2].map((k) => [`base64 of a JSON row, ${k} bytes of padding`, (s: string) => b64(" ".repeat(k) + JSON.stringify({ value: s }) + "\n")]),
+  ),
+  "base64url of a JSON row": (s) => b64(JSON.stringify({ v: s })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
 };
 
 describe("the contract's clear-text check", () => {
