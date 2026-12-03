@@ -110,15 +110,18 @@ export async function checkAdapterMutation(
       const kind = m.op === "step.create" ? "step" : "link";
       return allowedIf(attempt.retry || !(await ctx.known(kind, m.sid)) || (await owns(await ctx.taskOf(kind, m.sid))));
     }
-    // With external_id this is an adoption (sync/executor.ts): the link's task
-    // is in a scope list and no adapter, or this one, owns it yet. Without,
-    // an edit of its own task's link.
+    // With external_id this is an adoption (sync/executor.ts) of a task no
+    // adapter owns, which must be in a scope list, or the adapter marking a
+    // link of its own task again, wherever the task is: the executor
+    // (adoptLink) then requires the mark to be the task's own. Without, an
+    // edit of its own task's link.
     case "link.update": {
       const task = await ctx.taskOf("link", m.sid);
       if (f.external_id === undefined) return allowedIf(await owns(task));
-      if (task === null || !inScope(await ctx.listOf(task))) return SCOPE_ERROR;
+      if (task === null) return SCOPE_ERROR;
       const owner = await ctx.ownerOf(task);
-      return allowedIf(owner === null || owner === ctx.adapterId);
+      if (owner === ctx.adapterId) return null;
+      return allowedIf(owner === null && inScope(await ctx.listOf(task)));
     }
     // Only a list the adapter made; the executor checks, under the lease,
     // that it isn't excluded and holds no task.

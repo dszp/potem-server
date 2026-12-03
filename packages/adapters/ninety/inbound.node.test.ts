@@ -653,19 +653,24 @@ describe("syncInbound against the Node handler", () => {
   it("a repair the server refuses waits like a refused create", async () => {
     const h = await setup();
     await h.run([todo(1)]);
-    const outside = sid(960);
-    await h.core.applyStandalone({ op: "list.create", sid: outside, name: "Outside" });
-    await h.core.applyStandalone({ op: "task.move", task: createdFor(1), list: outside });
     await h.core.applyStandalone({ op: "link.delete", link: h.task(createdFor(1))!.links[0].id });
-    // Each attempt ends in the link.update that marks the link.
-    const repairs = () => h.ops().filter((m) => m.op === "link.update").length;
+    // The server allows an adapter to mark its own task again anywhere, so
+    // the refusal is stubbed: every marking link.update answers adapter_scope.
+    const mutate = h.potem.mutate;
+    let attempts = 0;
+    h.potem.mutate = async (batch) => {
+      const marks = batch.filter((m) => m.op === "link.update");
+      attempts += marks.length;
+      const results = await mutate(batch.filter((m) => m.op !== "link.update"));
+      return [...results, ...marks.map((m) => ({ id: m.id, status: "rejected" as const, error: "adapter_scope" }))];
+    };
     expect((await h.run([todo(1)])).errors).toEqual([`todo-${todoId(1)}: adapter_scope`]);
-    expect(repairs()).toBe(1);
+    expect(attempts).toBe(1);
     const r = await h.run([todo(1)], [], new Date(NOW.getTime() + 9 * 60_000));
     expect(r.errors).toEqual([`todo-${todoId(1)}: adapter_scope`]);
-    expect(repairs()).toBe(1);
+    expect(attempts).toBe(1);
     await h.run([todo(1)], [], new Date(NOW.getTime() + 11 * 60_000));
-    expect(repairs()).toBe(2);
+    expect(attempts).toBe(2);
     await h.handler.drain();
   });
 });
