@@ -35,6 +35,10 @@
   },
   // Optional, "web" only. The server Worker's name; the web Worker reaches it through a service binding named SERVER.
   // "server_service": "potem-example",
+  // Optional, "server" only. Adapter Workers this server relays the owner's adapter settings to. Each becomes a
+  // service binding ADAPTER_<ID> to that Worker's entrypoint <Id>Relay (ninety → NinetyRelay). The id must also be
+  // listed in vars.ADAPTERS (unset there means none), and every id in vars.ADAPTERS needs an entry here.
+  // "adapters": [{ "id": "ninety", "service": "potem-example-adapter-ninety" }],
   // Optional. 1Password account for resolving op:// references in .dev.vars.
   "op_account": "example.1password.com"
 }

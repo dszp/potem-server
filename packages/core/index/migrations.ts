@@ -835,6 +835,18 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 18,
+    apply: (sql) => {
+      // An enable in progress: when it began and the state it began from, so
+      // one cut off before it finished or undid itself (a cancelled request,
+      // a restart) can be told apart from a live one and started again
+      // (IndexCore.beginAdapterEnable). NULL when no enable is in progress.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(adapter_state)").toArray().map((c) => c.name);
+      if (!cols.includes("enable_started_ms")) sql.exec("ALTER TABLE adapter_state ADD COLUMN enable_started_ms INTEGER");
+      if (!cols.includes("enable_prior_state")) sql.exec("ALTER TABLE adapter_state ADD COLUMN enable_prior_state TEXT");
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in

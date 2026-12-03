@@ -126,4 +126,15 @@ export interface AppEnv {
   OAUTH_KV: KeyValueStore;
   // Host hook: how core reaches the singleton index (see core/owner-index.ts).
   ownerIndex: () => IndexBackend;
+  // Host hook: how the settings relay reaches an adapter (core/api/adapters.ts).
+  // Unset, or an adapter the host can't reach, answers adapter_unavailable.
+  adapterTransport?: AdapterTransport;
+}
+
+// Delivers one relay request to the adapter `id` and returns its answer;
+// throws when the adapter can't be reached. The transport itself is the
+// authentication (a service binding on Cloudflare, an in-process call on
+// Node): nothing in the request identifies the caller.
+export interface AdapterTransport {
+  (id: string, req: Request): Promise<Response>;
 }

@@ -459,11 +459,9 @@ export async function runAdapterApiChecks(h: AdapterApiHarness): Promise<Record<
     out["ADAPTER_ROUTES are the five documented routes"] =
       JSON.stringify([...ADAPTER_ROUTES]) ===
       JSON.stringify(["GET /sync/changes", "POST /sync/mutations", "GET /tasks/{sid}", "GET /adapter/self", "PUT /adapter/self"]);
-    out["every ADAPTER_ROUTES entry but /adapter/self is a router route"] = ADAPTER_ROUTES.every(
-      (k) => k.endsWith(" /adapter/self") || routeKeys.has(k),
-    );
-    const self = [(await adapter("/api/v1/adapter/self")).status, (await adapter("/api/v1/adapter/self", { method: "PUT" })).status];
-    out["/adapter/self is 404 until its handler exists"] = self.every((s) => s === 404);
+    out["every ADAPTER_ROUTES entry is a router route"] = ADAPTER_ROUTES.every((k) => routeKeys.has(k));
+    const self = await adapter("/api/v1/adapter/self");
+    out["/adapter/self answers an adapter"] = self.status === 200;
   }
 
   // Reads.

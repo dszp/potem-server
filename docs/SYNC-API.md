@@ -1252,6 +1252,135 @@ The owner's `link.create` and `link.update` never take an `external_id`: the ser
 it to the link's `sid` (section 5.4). A link that arrives from Microsoft To Do is stored
 as it is and makes no task an adapter's.
 
+### 5.8 Adapter settings and the adapter's report
+
+The owner's apps manage adapters through the routes below, with the owner's token. The
+server relays settings and actions to the adapter and rebuilds each answer. An adapter
+reports its own state through `/adapter/self` with its credential. Each route refuses
+the other kind of caller: an adapter calling an owner route gets
+403 `adapter_forbidden`, and the owner calling `/adapter/self` gets 404 `not_found`.
+
+The apps show adapter settings only when `capabilities.adapters` in `/sync/info` is
+`true` (section 14.1). It is `true` when the server's `ADAPTERS` variable names at least
+one adapter. `/sync/info` also lists them in `adapters`:
+`[{ "id", "name", "icon", "state", "synced_fields" }]`. An empty or invalid `ADAPTERS`
+gives `false` and `[]`.
+
+An adapter's `state` is one of `off`, `enabling`, `active`, `paused`, `error` and
+`removing`. An adapter the server holds no state for is `off`.
+
+**Errors every owner route can return.**
+
+| Status | Body | When |
+| --- | --- | --- |
+| 404 | `not_found` | The id isn't in `ADAPTERS`, or the action isn't one listed below. |
+| 413 | `body_too_large` | The owner's body is over 64 KiB. |
+| 500 | `invalid_configuration` | `ADAPTERS` doesn't parse. |
+| 502 | `adapter_bad_response` | The adapter answered with a status other than 200, 204, 409 or 422; with a body that is empty, isn't JSON or is over 256 KiB; or with a `Set-Cookie` header. |
+| 503 | `adapter_unavailable` | The server can't reach the adapter, or the adapter takes over 10 seconds. The answer carries `Retry-After: 30` and `"retry": true`. |
+
+**How the server relays.** The adapter gets the owner's method and body and, of the
+owner's headers, only `Content-Type`. Each request carries a fresh
+`X-Potem-Request-Id`. The owner gets the adapter's status (200, 204, 409 or 422) and
+JSON body. The server sets the headers itself, `Content-Type` and
+`Cache-Control: no-store`, and no header of the adapter's reaches the owner. A 204 has no body.
+
+#### `GET /api/v1/adapters`
+
+Answers every adapter in `ADAPTERS` as `[{ "id", "name", "icon", "state",
+"synced_fields" }]`, the same entries as `/sync/info`'s `adapters`.
+
+#### `GET /api/v1/adapters/{id}/settings`
+
+Answers the adapter's settings with `list_choices` added: the owner's lists that aren't
+excluded from sync, as `[{ "sid", "name" }]`. The adapter's answer must hold a `schema`
+the server can read (`{ "fields": [{ "id", "type", "fields"?, "repeat"? }] }`), or the
+owner gets 502 `adapter_bad_response`. A field of type `list_ref` names one of the
+owner's lists. The server remembers where the form's `list_ref` fields are, to check
+the next `PUT`.
+
+#### `PUT /api/v1/adapters/{id}/settings`
+
+The body is `{ "values": … }`, laid out as the form. Each `list_ref` value is a list
+`sid` from `list_choices`, `{ "new": "<name>" }` for a list the adapter will create, or
+`null` for none. The server checks these values before it calls the adapter:
+
+| Status | Body | When |
+| --- | --- | --- |
+| 400 | `bad_json` or `bad_settings` | The body isn't JSON, or isn't an object. |
+| 409 | `stale_settings` | The server has no form for this adapter. The app reloads the settings with `GET` and tries again. |
+| 422 | `invalid_settings` | A `list_ref` value isn't one of the three forms, or names a list not in `list_choices`. `errors` lists `{ "field", "message" }`, with the field's path, such as `teams.42.todos`. |
+
+When the adapter saves the settings (200 or 204), the server sets the adapter's scope
+to the lists the owner's `values` name. A list the adapter created itself stays in
+scope. A change of scope answers the adapter's next pull with 410 `cursor_reset`
+(section 5.7).
+
+#### `POST /api/v1/adapters/{id}/actions/{action}`
+
+`action` is one of `enable`, `pause`, `resume`, `test_token`, `remove` and
+`confirm_deletions`. The server forwards the action and its body to the adapter.
+
+`enable` also hands the adapter a new credential in the
+`X-Potem-Adapter-Credential` header. The server first sets the adapter to `enabling`.
+When the adapter is in a state other than `off` or `error`, the server answers
+409 `invalid_state` with the current `state` and doesn't call the adapter. When the adapter
+saves (200 or 204), the new credential replaces the old one. Otherwise the server puts
+back the state it replaced and keeps the old credential. An enable cut off for over 30
+seconds no longer blocks the next one. When a later enable takes over in this way, the
+earlier one answers 409 `invalid_state` even if the adapter saved, and its credential
+isn't kept.
+
+Every other action reaches the adapter whatever the state, so the owner can `pause` or
+`remove` an adapter that is stuck in `enabling`.
+
+When the adapter can't answer a `remove` (503 `adapter_unavailable` or 502
+`adapter_bad_response`), the owner can still remove it from the server. To do so, send
+the body `{ "confirm": "<name>" }`, with the adapter's `name` from `ADAPTERS`. The server
+then deletes what it holds for the adapter: its credential, scope, ownership rows,
+remembered form and state. It answers 200 `{ "removed": "server_only" }`. The tasks and
+lists stay. The adapter's own copy of its credential and settings isn't touched, but
+the credential no longer opens anything on the server. Without a matching `confirm`, or
+when the adapter answers, the owner gets the usual answer.
+
+#### `GET /api/v1/adapter/self`
+
+Answers the adapter's own state and what it needs to know before it writes:
+
+```json
+{
+  "state": "active",
+  "synced_fields": ["title", "due"],
+  "sub_resources": true,
+  "backfill_remaining": 0,
+  "look_alike": 2
+}
+```
+
+`sub_resources` is the server's `capabilities.sub_resources` (section 14.1).
+`backfill_remaining` counts the tasks in the adapter's feed whose steps, links and
+attachments the server hasn't read yet, the same count as `backfill.remaining` in its
+feed. `look_alike` counts the tasks in its scope lists whose link carries its mark but
+that no adapter owns (section 5.7).
+
+#### `PUT /api/v1/adapter/self`
+
+The adapter reports its state as `{ "state", "synced_fields", "removed"? }`, where
+`removed` is optional. `state` is one of the six states other than `enabling`, which
+only the server's `enable` enters. `synced_fields` lists the fields it keeps in step,
+each at most once, from `title`, `body`, `due` and `status`. Any other key or value is
+400 `bad_self`, and a body over 16 KiB is 413 `body_too_large`. A report the server
+accepts answers 204.
+
+While an `enable` waits on the adapter, a report is 409 `invalid_state` with `state`
+`enabling`. The adapter reports again after it has answered the enable. An enable cut
+off for over 30 seconds no longer blocks a report.
+
+To finish a remove, the adapter sends `{ "state": "off", "synced_fields": [], "removed": true }`.
+The server then deletes everything it holds for the adapter: its scope, its ownership
+rows, its remembered form, its state and its credential. `removed: true` with another
+state is 400 `bad_self`.
+
 ---
 
 ## 6. Conflicts: newest edit per field wins
@@ -1900,9 +2029,11 @@ to build now:
                       "attachment_download": true, "attachment_upload": true,
                       "attachment_cache": true, "theme_images": true,
                       "html_body": true, "push": "websocket",
-                      "source": "graph" },
+                      "source": "graph", "adapters": true },
     "link_rules_rev": "9f2c4e01a7b3d5e6",
-    "timezone": "America/New_York"
+    "timezone": "America/New_York",
+    "adapters": [{ "id": "example", "name": "Example", "icon": "star",
+                   "state": "active", "synced_fields": ["title", "due"] }]
   }
   ```
 
@@ -1929,6 +2060,9 @@ to build now:
   `true`, because it stores all of them itself. `attachment_download`,
   `attachment_upload`, `attachment_cache` and `theme_images` are `true` only when it
   has a blob store (section 10.2). Clients use `source` to hide Microsoft-only features.
+
+  `capabilities.adapters` is `true` when the server has adapters configured, and
+  `adapters` lists them with their state (section 5.8).
 - **Sign-in that works for any server:** dynamic client registration and one shared
   callback domain (section 8). With a built-in `client_id` and per-server callbacks,
   adding a second server would need an app release.

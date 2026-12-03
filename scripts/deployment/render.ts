@@ -4,7 +4,7 @@
 // file only supplies what differs. Erasable TypeScript only: this runs on bare Node.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { DeploymentRefusal, deploymentPaths, parseJsonc, type DeploymentFile, type DeploymentKind } from "./schema.ts";
+import { DeploymentRefusal, deploymentPaths, parseJsonc, type AdapterBinding, type DeploymentFile, type DeploymentKind } from "./schema.ts";
 
 export type WranglerConfig = Record<string, unknown>;
 
@@ -95,8 +95,24 @@ export function renderConfig(example: WranglerConfig, dep: DeploymentFile, opts:
     if (dep.server_service !== undefined) out.services = [{ binding: "SERVER", service: dep.server_service }];
     else delete out.services;
   }
+  // The server reaches each adapter's relay entrypoint through a service
+  // binding; the deployment file is the only source of them.
+  if (dep.kind === "server") {
+    const adapters = dep.adapters ?? [];
+    if (adapters.length > 0) out.services = adapters.map(adapterService);
+    else delete out.services;
+  }
 
   return out;
+}
+
+// { id: "ninety" } → binding ADAPTER_NINETY to the adapter Worker's named
+// entrypoint NinetyRelay (snake_case ids become PascalCase: other_one →
+// OtherOneRelay). The server's transport reads the binding by that name
+// (workers/server/src/hosts/cloudflare/adapter-transport.ts).
+export function adapterService(a: AdapterBinding): Binding {
+  const pascal = a.id.split("_").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join("");
+  return { binding: `ADAPTER_${a.id.toUpperCase()}`, service: a.service, entrypoint: `${pascal}Relay` };
 }
 
 export function findPlaceholders(config: WranglerConfig): string[] {

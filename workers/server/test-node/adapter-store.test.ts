@@ -9,6 +9,8 @@ import { buildNodeEnv, type NodeEnv } from "../src/hosts/node/env";
 import { createHandler } from "../src/hosts/node/http";
 import { IndexCore } from "@potem/core/index/index-core";
 import { runAdapterApiChecks, runAdapterChecks, runAdapterFeedChecks, runAdapterScopeRuleChecks, runAdapterWriteChecks } from "../test/_adapter-checks";
+import { runAdapterRelayChecks } from "../test/_adapter-relay-checks";
+import { runAdapterSelfChecks } from "../test/_adapter-self-checks";
 import { ORIGIN } from "./_oauth-client";
 
 afterEach(() => {
@@ -123,6 +125,61 @@ describe("the adapter entry and the public /api/v1 (node)", () => {
       return h;
     };
     const r = await runAdapterFeedChecks({
+      env,
+      publicFetch: (e, req) => handler(e as NodeEnv).fetch(req),
+      adapterFetch: (e, req) => handler(e as NodeEnv).adapterApi(req),
+      principalOf: async () => null,
+    });
+    for (const h of handlers) await h.drain();
+    expect(Object.entries(r).filter(([, ok]) => !ok).map(([name]) => name)).toEqual([]);
+  }, 15_000);
+
+  it("the owner's settings relay under /adapters", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = openDatabase(":memory:");
+    const { env } = buildNodeEnv(db, vars);
+    const handlers: ReturnType<typeof createHandler>[] = [];
+    const handler = (e: NodeEnv) => {
+      const h = createHandler(e, { publicOrigin: ORIGIN });
+      handlers.push(h);
+      return h;
+    };
+    const r = await runAdapterRelayChecks({
+      env,
+      publicFetch: (e, req) => handler(e as NodeEnv).fetch(req),
+      adapterFetch: (e, req) => handler(e as NodeEnv).adapterApi(req),
+      principalOf: async () => null,
+    });
+    for (const h of handlers) await h.drain();
+    expect(Object.entries(r).filter(([, ok]) => !ok).map(([name]) => name)).toEqual([]);
+  }, 15_000);
+
+  it("the Node host's adapter transport answers 503 until an adapter registers, then reaches it in process", async () => {
+    const { env, registerAdapter } = buildNodeEnv(openDatabase(":memory:"), vars);
+    const transport = env.adapterTransport!;
+    await expect(transport("example", new Request("https://adapter.internal/settings"))).rejects.toThrow();
+    const seen: string[] = [];
+    registerAdapter("example", async (req) => (seen.push(req.url), Response.json({ ok: true })));
+    const res = await transport("example", new Request("https://adapter.internal/settings"));
+    expect([res.status, seen]).toEqual([200, ["https://adapter.internal/settings"]]);
+    await expect(transport("other_one", new Request("https://adapter.internal/settings"))).rejects.toThrow();
+  });
+
+  it("the adapter's self-report and /sync/info", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = openDatabase(":memory:");
+    const { env } = buildNodeEnv(db, vars);
+    const handlers: ReturnType<typeof createHandler>[] = [];
+    const handler = (e: NodeEnv) => {
+      const h = createHandler(e, { publicOrigin: ORIGIN });
+      handlers.push(h);
+      return h;
+    };
+    const r = await runAdapterSelfChecks({
       env,
       publicFetch: (e, req) => handler(e as NodeEnv).fetch(req),
       adapterFetch: (e, req) => handler(e as NodeEnv).adapterApi(req),

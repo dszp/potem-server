@@ -36,7 +36,17 @@ export type DeploymentFile = {
   op_account?: string;
   // web only: the server Worker the web Worker reaches through a service binding.
   server_service?: string;
+  // server only: the adapter Workers this server relays settings to, each
+  // through a service binding (render.ts).
+  adapters?: AdapterBinding[];
 };
+
+export type AdapterBinding = { id: string; service: string };
+
+// The adapter id as ADAPTERS spells it: a copy of packages/core/adapters/registry.ts
+// ADAPTER_ID_PATTERN, held to it by deployment-schema.test.ts (this script
+// runs on bare Node and doesn't import core).
+export const ADAPTER_ID = /^[a-z][a-z0-9_]{1,31}$/;
 
 export const DEPLOYMENT_NAME = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -64,6 +74,7 @@ const KNOWN_KEYS = new Set([
   "vars",
   "op_account",
   "server_service",
+  "adapters",
 ]);
 
 export function parseJsonc(text: string, file: string): unknown {
@@ -124,6 +135,7 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
     kind = raw.kind as DeploymentKind;
   }
   if (kind === "server" && "server_service" in raw) refuse("server_service", 'only valid when kind is "web"');
+  if (kind !== "server" && "adapters" in raw) refuse("adapters", 'only valid when kind is "server"');
 
   const account_id = requiredString("account_id");
   if (!ACCOUNT_ID.test(account_id)) refuse("account_id", "must be 32 lowercase hex characters");
@@ -192,7 +204,56 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
     if (v === worker_name) refuse("server_service", "must name the server Worker, not this web Worker's worker_name");
     out.server_service = v as string;
   }
+  if ("adapters" in raw) {
+    const v = raw.adapters;
+    if (!Array.isArray(v)) return refuse("adapters", "must be an array of { id, service }");
+    const seen = new Set<string>();
+    out.adapters = v.map((entry: unknown, i: number) => {
+      const at = `adapters[${i}]`;
+      if (!isObject(entry)) return refuse(at, "must be an object { id, service }");
+      for (const key of Object.keys(entry)) {
+        if (key !== "id" && key !== "service") refuse(`${at}.${key}`, "unknown key");
+      }
+      const { id, service } = entry;
+      if (typeof id !== "string" || !ADAPTER_ID.test(id)) refuse(`${at}.id`, `must match ${ADAPTER_ID}, as in ADAPTERS`);
+      if (seen.has(id as string)) refuse(`${at}.id`, `"${String(id)}" is repeated`);
+      seen.add(id as string);
+      if (typeof service !== "string" || !DEPLOYMENT_NAME.test(service)) {
+        refuse(`${at}.service`, `must be a Worker name matching ${DEPLOYMENT_NAME}`);
+      }
+      if (service === worker_name) refuse(`${at}.service`, "must name the adapter Worker, not this server's worker_name");
+      return { id: id as string, service: service as string };
+    });
+  }
+  // The bindings must match ADAPTERS one for one: an adapter without a
+  // binding could never be reached, and a binding for one ADAPTERS doesn't
+  // list is a door to nothing. Both are refused. A file that doesn't set
+  // ADAPTERS deploys the example's empty value, so it lists none.
+  if (kind === "server") {
+    const configured = "ADAPTERS" in vars ? adapterIds(vars.ADAPTERS, refuse) : [];
+    const bound = (out.adapters ?? []).map((a) => a.id);
+    bound.forEach((id, i) => {
+      if (!configured.includes(id)) refuse(`adapters[${i}].id`, `"${id}" is not listed in vars.ADAPTERS`);
+    });
+    const unbound = configured.filter((id) => !bound.includes(id));
+    if (unbound.length) refuse("vars.ADAPTERS", `${unbound.join(", ")} has no entry in adapters, so the server can't reach it`);
+  }
   return out;
+}
+
+// The ids in an ADAPTERS value. Only their presence is checked here; the
+// server validates the rest of each entry when it reads the variable.
+function adapterIds(raw: string, refuse: (field: string, reason: string) => never): string[] {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return refuse("vars.ADAPTERS", "must be a JSON array of { id, name, icon, link_pattern }");
+  }
+  if (!Array.isArray(value) || value.some((e) => !isObject(e) || typeof e.id !== "string")) {
+    return refuse("vars.ADAPTERS", "must be a JSON array of { id, name, icon, link_pattern }");
+  }
+  return value.map((e) => (e as { id: string }).id);
 }
 
 export function deploymentPaths(repoRoot: string, name: string) {

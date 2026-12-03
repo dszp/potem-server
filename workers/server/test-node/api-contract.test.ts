@@ -9,7 +9,10 @@ import { openDatabase, sqlDb, transactor } from "../src/hosts/node/sqlite-db";
 import { stateStore } from "../src/hosts/node/state-store";
 import { ADAPTER_FIELDS, OPS, UPDATABLE } from "@potem/core/sync/mutations";
 import type { FeedChange } from "@potem/core/index/change-feed";
-import { handleApiRequest } from "@potem/core/api/router";
+import { API_ROUTES, handleApiRequest } from "@potem/core/api/router";
+import { ADAPTER_ACTIONS, SELF_SYNCED_FIELDS } from "@potem/core/api/adapters";
+import { buildNodeEnv } from "../src/hosts/node/env";
+import { createHandler } from "../src/hosts/node/http";
 import type { AppEnv } from "@potem/core/ports";
 
 const DOC = readFileSync(new URL("../../../docs/SYNC-API.md", import.meta.url).pathname, "utf8");
@@ -150,13 +153,30 @@ describe("adapter fields and errors match section 5.7", () => {
 });
 
 describe("capabilities match section 14.1", () => {
-  it("/sync/info's capabilities have the keys the doc shows", async () => {
+  // /sync/info as the route answers it: the index's capabilities and the
+  // route's own (capabilities.adapters).
+  async function routeInfo(): Promise<Record<string, unknown>> {
     const db = openDatabase(":memory:");
     const sql = sqlDb(db);
     const state = stateStore(db);
     const c = new IndexCore({ sql, transact: transactor(db), state, alarms: state, env: { TIMEZONE: "UTC" } as never });
     c.bootstrap();
-    const info = await c.syncInfo();
+    const env = {
+      TIMEZONE: "America/Chicago",
+      ownerIndex: () => ({ ...c, authState: async () => ({ epoch: "e1", reauth: null }), syncInfo: () => c.syncInfo() }),
+      TODO_CACHE: { get: async () => null },
+    } as unknown as AppEnv;
+    const res = await handleApiRequest(
+      new Request("https://srv.test/api/v1/sync/info"),
+      env,
+      { epoch: "e1", authorized_at: Date.now() } as never,
+      { waitUntil: () => {} },
+    );
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  it("/sync/info's capabilities have the keys the doc shows", async () => {
+    const info = (await routeInfo()) as { capabilities: Record<string, unknown> };
     const documented = jsonAfter("### 14.1") as { capabilities: Record<string, unknown> };
     expect(Object.keys(info.capabilities).sort()).toEqual(Object.keys(documented.capabilities).sort());
   });
@@ -182,5 +202,48 @@ describe("capabilities match section 14.1", () => {
     const documented = jsonAfter("### 14.1") as Record<string, unknown>;
     expect(Object.keys(info).sort()).toEqual(Object.keys(documented).sort());
     expect(info.timezone).toBe("America/Chicago");
+  });
+});
+
+describe("adapter settings and the adapter's report match section 5.8", () => {
+  const section = DOC.slice(DOC.indexOf("### 5.8 Adapter settings"), DOC.indexOf("## 6. Conflicts"));
+
+  it("the section exists", () => {
+    expect(section.length).toBeGreaterThan(0);
+  });
+
+  for (const r of API_ROUTES.filter((r) => r.path.startsWith("/adapters") || r.path.startsWith("/adapter/"))) {
+    it(`documents ${r.method} ${r.path}`, () => {
+      expect(section).toContain(`\`${r.method} /api/v1${r.path}\``);
+    });
+  }
+
+  it("names every action, error and rule", () => {
+    const words = [
+      ...ADAPTER_ACTIONS.map((a) => `\`${a}\``),
+      ...SELF_SYNCED_FIELDS.map((f) => `\`${f}\``),
+      "`adapter_unavailable`", "`adapter_bad_response`", "`invalid_state`", "`stale_settings`", "`invalid_settings`",
+      "`adapter_forbidden`", "`body_too_large`", "`not_found`", "`Retry-After: 30`", "`Set-Cookie`", "`Cache-Control: no-store`",
+      "`list_choices`", "`X-Potem-Adapter-Credential`", "`X-Potem-Request-Id`", "`removed`", "`capabilities.adapters`",
+    ];
+    for (const w of words) expect([w, section.includes(w)]).toEqual([w, true]);
+  });
+
+  it("GET /api/v1/adapter/self answers with the fields the doc shows", async () => {
+    const vars = {
+      MS_TENANT_ID: "t", MS_CLIENT_ID: "c", MS_CLIENT_SECRET: "test-secret", OWNER_EMAIL: "owner@example.com",
+      SERVICE_BASE_URL: "https://srv.test",
+      ADAPTERS: JSON.stringify([{ id: "example", name: "Example", icon: "star", link_pattern: "^https://app\\.example\\.com/" }]),
+    };
+    const { env } = buildNodeEnv(openDatabase(":memory:"), vars);
+    const index = env.ownerIndex();
+    const { token, pendingHash } = await index.mintAdapterCredential("example");
+    await index.commitAdapterCredential("example", pendingHash);
+    const h = createHandler(env, { publicOrigin: "https://srv.test" });
+    const res = await h.adapterApi(new Request("https://srv.test/api/v1/adapter/self", { headers: { authorization: `Bearer ${token}` } }));
+    await h.drain();
+    const documented = jsonAfter("#### `GET /api/v1/adapter/self`") as Record<string, unknown>;
+    expect(res.status).toBe(200);
+    expect(Object.keys((await res.json()) as object).sort()).toEqual(Object.keys(documented).sort());
   });
 });

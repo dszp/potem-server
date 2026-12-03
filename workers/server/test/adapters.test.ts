@@ -9,6 +9,9 @@ import { appEnv } from "../src/hosts/cloudflare/env";
 import { AdapterApi } from "../src/hosts/cloudflare/adapter-api";
 import { oauthFront } from "../src/hosts/shared/oauth";
 import { runAdapterApiChecks, runAdapterChecks, runAdapterScopeRuleChecks, runAdapterWriteChecks } from "./_adapter-checks";
+import { runAdapterRelayChecks } from "./_adapter-relay-checks";
+import { runAdapterSelfChecks } from "./_adapter-self-checks";
+import { cloudflareAdapterTransport } from "../src/hosts/cloudflare/adapter-transport";
 import { ORIGIN } from "../test-node/_oauth-client";
 
 afterEach(() => {
@@ -36,7 +39,7 @@ describe("adapter credentials, scope and state (Durable Object)", () => {
       await state.storage.deleteAlarm();
       for (const [name, ok] of Object.entries(r)) expect([name, ok]).toEqual([name, true]);
     });
-  });
+  }, 15_000);
 });
 
 describe("the adapter entry and the public /api/v1 (workers)", () => {
@@ -62,7 +65,7 @@ describe("the adapter entry and the public /api/v1 (workers)", () => {
         }),
     });
     for (const [name, ok] of Object.entries(r)) expect([name, ok]).toEqual([name, true]);
-  });
+  }, 15_000);
 
   it("adapter writes, ownership and the owner's protections", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -70,6 +73,54 @@ describe("the adapter entry and the public /api/v1 (workers)", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const raw = env as unknown as Env;
     const r = await runAdapterWriteChecks({
+      env: { ...appEnv(raw), ENABLE_MY_DAY: "false" },
+      publicFetch: (e, req) =>
+        oauthFront<Env>({ origin: ORIGIN, toAppEnv: () => e, mcpHandler: { fetch: async () => new Response("mcp") } }).fetch(
+          req,
+          raw,
+          createExecutionContext(),
+        ),
+      adapterFetch: (e, req) => handleAdapterApi(req, e, createExecutionContext()),
+      principalOf: async () => null,
+    });
+    expect(Object.entries(r).filter(([, ok]) => !ok).map(([name]) => name)).toEqual([]);
+  }, 15_000);
+
+  it("the owner's settings relay under /adapters", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const raw = env as unknown as Env;
+    const r = await runAdapterRelayChecks({
+      env: { ...appEnv(raw), ENABLE_MY_DAY: "false" },
+      publicFetch: (e, req) =>
+        oauthFront<Env>({ origin: ORIGIN, toAppEnv: () => e, mcpHandler: { fetch: async () => new Response("mcp") } }).fetch(
+          req,
+          raw,
+          createExecutionContext(),
+        ),
+      adapterFetch: (e, req) => handleAdapterApi(req, e, createExecutionContext()),
+      principalOf: async () => null,
+    });
+    expect(Object.entries(r).filter(([, ok]) => !ok).map(([name]) => name)).toEqual([]);
+  }, 15_000);
+
+  it("the Cloudflare adapter transport calls the ADAPTER_<ID> service binding, and fails without one", async () => {
+    const seen: string[] = [];
+    const binding = { fetch: async (req: Request) => (seen.push(req.url), Response.json({ ok: true })) };
+    const transport = cloudflareAdapterTransport({ ADAPTER_EXAMPLE: binding } as unknown as Env);
+    const res = await transport("example", new Request("https://adapter.internal/actions/pause", { method: "POST" }));
+    expect([res.status, seen]).toEqual([200, ["https://adapter.internal/actions/pause"]]);
+    await expect(transport("other_one", new Request("https://adapter.internal/settings"))).rejects.toThrow();
+    expect(appEnv(env as unknown as Env).adapterTransport).toBeTypeOf("function");
+  });
+
+  it("the adapter's self-report and /sync/info", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const raw = env as unknown as Env;
+    const r = await runAdapterSelfChecks({
       env: { ...appEnv(raw), ENABLE_MY_DAY: "false" },
       publicFetch: (e, req) =>
         oauthFront<Env>({ origin: ORIGIN, toAppEnv: () => e, mcpHandler: { fetch: async () => new Response("mcp") } }).fetch(

@@ -179,10 +179,20 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   adapterScope(...a: Parameters<IndexCore["adapterScope"]>) { return this.#core.adapterScope(...a); }
   addAdapterScope(...a: Parameters<IndexCore["addAdapterScope"]>) { return this.#core.addAdapterScope(...a); }
   removeAdapterScope(...a: Parameters<IndexCore["removeAdapterScope"]>) { return this.#core.removeAdapterScope(...a); }
+  replaceAdapterScope(...a: Parameters<IndexCore["replaceAdapterScope"]>) { return this.#core.replaceAdapterScope(...a); }
   markListCreatedByAdapter(...a: Parameters<IndexCore["markListCreatedByAdapter"]>) { return this.#core.markListCreatedByAdapter(...a); }
   setAdapterState(...a: Parameters<IndexCore["setAdapterState"]>) { return this.#core.setAdapterState(...a); }
   adapterStates(...a: Parameters<IndexCore["adapterStates"]>) { return this.#core.adapterStates(...a); }
+  beginAdapterEnable(...a: Parameters<IndexCore["beginAdapterEnable"]>) { return this.#core.beginAdapterEnable(...a); }
+  commitAdapterEnable(...a: Parameters<IndexCore["commitAdapterEnable"]>) { return this.#core.commitAdapterEnable(...a); }
+  adapterEnableInProgress(...a: Parameters<IndexCore["adapterEnableInProgress"]>) { return this.#core.adapterEnableInProgress(...a); }
+  adapterSelfStatus(...a: Parameters<IndexCore["adapterSelfStatus"]>) { return this.#core.adapterSelfStatus(...a); }
+  reportAdapterSelf(...a: Parameters<IndexCore["reportAdapterSelf"]>) { return this.#core.reportAdapterSelf(...a); }
+  abortAdapterEnable(...a: Parameters<IndexCore["abortAdapterEnable"]>) { return this.#core.abortAdapterEnable(...a); }
   deleteAdapter(...a: Parameters<IndexCore["deleteAdapter"]>) { return this.#core.deleteAdapter(...a); }
+  adapterListChoices(...a: Parameters<IndexCore["adapterListChoices"]>) { return this.#core.adapterListChoices(...a); }
+  adapterListRefPaths(...a: Parameters<IndexCore["adapterListRefPaths"]>) { return this.#core.adapterListRefPaths(...a); }
+  rememberAdapterListRefPaths(...a: Parameters<IndexCore["rememberAdapterListRefPaths"]>) { return this.#core.rememberAdapterListRefPaths(...a); }
   taskSource(...a: Parameters<IndexCore["taskSource"]>) { return this.#core.taskSource(...a); }
   taskOwner(...a: Parameters<IndexCore["taskOwner"]>) { return this.#core.taskOwner(...a); }
   ownedTaskSource(...a: Parameters<IndexCore["ownedTaskSource"]>) { return this.#core.ownedTaskSource(...a); }

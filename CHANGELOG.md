@@ -18,6 +18,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node host: a daily copy of the database in `BACKUP_DIR` (default `backups` beside the
   database), keeping the newest `BACKUP_KEEP` (default 7 in standalone mode, 0 in Graph mode).
   `standalone_mode_no_backup` is now logged only when `BACKUP_KEEP` is 0.
+- Adapters: server-side clients that keep tasks in step with another service. The `ADAPTERS`
+  variable lists them (id, name, icon, link pattern); with it empty, nothing changes. Each
+  adapter signs in with its own credential, stored only as a hash, through an entry of its own
+  that allows only the change feed, mutations, single-task reads and `/adapter/self`. It may
+  write only into the lists the owner put in its scope and only to tasks it owns. A task is the
+  adapter's only when the server holds an ownership row for it, written by the adapter's
+  `task.create` or adoption `link.update`. A link whose `external_id` merely starts with an
+  adapter's prefix owns nothing, and other writers (the apps, MCP tools, link rules) can't give
+  a link that prefix or change an adapter's link. See SYNC-API section 5.7.
+- Sync API: a task an adapter owns carries `source` in the feed (the adapter, its upstream id
+  and the upstream comments). An adapter's feed carries only its scope lists, their tasks and
+  the tasks it owns; a change of scope answers its next pull with `410 cursor_reset`. In Graph
+  mode the comments are written into the task's note below a separator line, and the server
+  cuts them off again when the note comes back.
+- Sync API: owner routes to manage adapters: `GET /api/v1/adapters`, settings
+  (`GET`/`PUT /api/v1/adapters/{id}/settings`, with the owner's lists as `list_choices` and the
+  lists the settings name as the adapter's scope) and actions
+  (`POST /api/v1/adapters/{id}/actions/{action}`: enable, pause, resume, test_token, remove,
+  confirm_deletions). The server relays each to the adapter and rebuilds the answer. `enable`
+  hands the adapter a new credential and keeps it only when the adapter saves it.
+- Sync API: `GET` and `PUT /api/v1/adapter/self`, where an adapter reads what it needs before
+  it writes and reports its state. `/sync/info` gains `capabilities.adapters` and an `adapters`
+  list. See SYNC-API section 5.8.
+- Sync API: when the adapter can't answer a `remove`, the owner can remove it from the server
+  alone by sending the adapter's name as `confirm`. Tasks and lists stay.
+- Index migrations v15 to v18: adapter credentials, scope and state; task ownership and
+  comments; the owning adapter on each change-log row; the enable in progress.
 
 ### Fixed
 - Web: a long note no longer runs past the bottom of its card in the task pane.

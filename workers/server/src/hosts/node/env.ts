@@ -6,6 +6,7 @@ import { SocketHub } from "./ws-push";
 import { sqlDb, transactor } from "./sqlite-db";
 import { sqliteKv, type OAuthKvStore } from "./sqlite-kv";
 import { stateStore } from "./state-store";
+import { inProcessAdapters } from "./adapter-transport";
 
 // The env the Node host hands core and the OAuth library. OAUTH_KV carries the
 // extra Workers KV spellings the library calls (see OAuthKvStore).
@@ -85,6 +86,8 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
   const state = stateStore(db);
   // Assigned below; IndexCore needs env, and env.ownerIndex needs the core.
   let backend: IndexBackend;
+  // Adapters in this process register their settings relay (registerAdapter).
+  const adapters = inProcessAdapters();
   const env: NodeEnv = {
     ...(vars as Partial<AppEnv>),
     TIMEZONE: vars.TIMEZONE || "UTC",
@@ -96,6 +99,7 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
     OAUTH_KV: sqliteKv(db, "OAUTH_KV"),
     ...(blobs ? { BLOBS: blobs } : {}),
     ownerIndex: () => backend,
+    adapterTransport: adapters.transport,
   };
   // Push sockets (docs/SYNC-API.md section 7.3). The core is wrapped so every
   // call — RPC-style from core, and the scheduler's alarm — announces changes.
@@ -103,7 +107,7 @@ export function buildNodeEnv(db: DatabaseSync, vars: Record<string, string | und
   const core = announcing(new IndexCore({ sql: sqlDb(db), transact: transactor(db), state, alarms: state, env, notifier: push }));
   backend = indexBackend(core);
   core.bootstrap();
-  return { env, core, state, push };
+  return { env, core, state, push, registerAdapter: adapters.register };
 }
 
 // buildNodeEnv plus the sync-source decision, which must be made before anything

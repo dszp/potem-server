@@ -47,11 +47,13 @@ import {
 } from "./sql";
 import { applyMigrations, seedAppSettings } from "./migrations";
 import { isAdapterId, isAdapterState, type AdapterStateName } from "../adapters/registry";
+import { parseMark } from "../adapters/mark";
 import { hashCredential, hashesEqual, isCredentialHash, looksLikeCredential, newCredential } from "../adapters/credentials";
 import { capComments, type SourceComment } from "../adapters/comments";
 import { cutGraphBody } from "../adapters/comments-body";
 import { parseSyncSource, type SyncSource } from "./sync-source";
 import {
+  backfillRemaining,
   bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
   type AdapterNames, type FeedResult, type FeedThemeImage, type ImageStyle, type SmartList, type SmartListTheme,
@@ -293,6 +295,8 @@ const PENDING_LISTS_CONFIG_KEY = "config:lists:pending";
 const LISTS_CONFIG_PENDING_MS = 90_000;
 // The stored sync source (index/sync-source.ts), written once per index.
 const SYNC_SOURCE_KEY = "sync:source";
+// Per adapter: where its settings form names lists (adapterListRefPaths).
+const ADAPTER_LIST_REFS_KEY = "adapter:list_refs:";
 
 export class IndexCore implements TokenProvider {
   readonly #sql: SqlDb;
@@ -515,6 +519,10 @@ export class IndexCore implements TokenProvider {
   }
 
   async adapterScope(id: string): Promise<{ list_sid: string; created_by_adapter: boolean }[]> {
+    return this.#adapterScopeRows(id);
+  }
+
+  #adapterScopeRows(id: string): { list_sid: string; created_by_adapter: boolean }[] {
     return this.#sql
       .exec<{ list_sid: string; created_by_adapter: number }>(
         "SELECT list_sid, created_by_adapter FROM adapter_scopes WHERE adapter_id = ? ORDER BY list_sid",
@@ -538,6 +546,32 @@ export class IndexCore implements TokenProvider {
         );
       }
       if (this.#scopeSize(id) !== before) this.#bumpScopeGeneration(id);
+    });
+  }
+
+  // The owner's settings name exactly these lists (lowercased): every one
+  // joins the scope, and every scope list the owner put there that isn't
+  // named leaves it. Lists the adapter created itself stay. One transaction,
+  // so two saves at once leave one save's set, never both.
+  async replaceAdapterScope(id: string, listSids: string[]): Promise<void> {
+    requireAdapterId(id);
+    const keep = [...new Set(listSids.map((s) => s.toLowerCase()))];
+    this.#transact(() => {
+      const before = JSON.stringify(this.#adapterScopeRows(id));
+      for (const sid of keep) {
+        this.#sql.exec(
+          "INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 0)",
+          id,
+          sid,
+        );
+      }
+      const named = new Set(keep);
+      for (const row of this.#adapterScopeRows(id)) {
+        if (!row.created_by_adapter && !named.has(row.list_sid)) {
+          this.#sql.exec("DELETE FROM adapter_scopes WHERE adapter_id = ? AND list_sid = ? AND created_by_adapter = 0", id, row.list_sid);
+        }
+      }
+      if (JSON.stringify(this.#adapterScopeRows(id)) !== before) this.#bumpScopeGeneration(id);
     });
   }
 
@@ -585,16 +619,169 @@ export class IndexCore implements TokenProvider {
 
   async setAdapterState(id: string, s: { state: AdapterStateName; synced_fields: string[] }): Promise<void> {
     requireAdapterId(id);
+    this.#writeAdapterState(id, s);
+  }
+
+  #writeAdapterState(id: string, s: { state: AdapterStateName; synced_fields: string[] }): void {
     if (!isAdapterState(s.state)) throw new Error("adapter_state_invalid");
     if (!Array.isArray(s.synced_fields) || !s.synced_fields.every((f) => typeof f === "string")) {
       throw new Error("adapter_synced_fields_invalid");
     }
     this.#sql.exec(
+      // A state other than enabling ends any enable in progress.
       `INSERT INTO adapter_state (adapter_id, state, synced_fields) VALUES (?, ?, ?)
-         ON CONFLICT (adapter_id) DO UPDATE SET state = excluded.state, synced_fields = excluded.synced_fields`,
+         ON CONFLICT (adapter_id) DO UPDATE SET state = excluded.state, synced_fields = excluded.synced_fields,
+           enable_started_ms = CASE WHEN excluded.state = 'enabling' THEN enable_started_ms END,
+           enable_prior_state = CASE WHEN excluded.state = 'enabling' THEN enable_prior_state END`,
       id,
       s.state,
       JSON.stringify(s.synced_fields),
+    );
+  }
+
+  // enable's first step, in one transaction: off or error (no row is off)
+  // becomes enabling, and the state it was is returned so a failed hand-over
+  // can put it back. Any other state refuses, so of two enables at once only
+  // one mints and reaches the adapter.
+  //
+  // An enabling row older than `staleAfterMs` (the relay's deadline plus a
+  // margin) with no credential committed since it began was cut off before
+  // it could finish or undo itself; it counts as the state it began from. An
+  // enabling with a committed credential is a real one, however old.
+  // `startedMs` names this enable to abortAdapterEnable.
+  async beginAdapterEnable(
+    id: string,
+    staleAfterMs = Number.POSITIVE_INFINITY,
+  ): Promise<{ ok: true; prior: AdapterStateName; startedMs: number } | { ok: false; state: AdapterStateName }> {
+    requireAdapterId(id);
+    const now = Date.now();
+    return this.#transact(() => {
+      const row = this.#sql
+        .exec<{ state: string; enable_started_ms: number | null; enable_prior_state: string | null }>(
+          "SELECT state, enable_started_ms, enable_prior_state FROM adapter_state WHERE adapter_id = ?",
+          id,
+        )
+        .toArray()[0];
+      let prior = (row?.state ?? "off") as AdapterStateName;
+      if (prior === "enabling" && row?.enable_started_ms != null && now - row.enable_started_ms >= staleAfterMs) {
+        const committed = this.#sql
+          .exec("SELECT 1 FROM adapter_credentials WHERE adapter_id = ? AND created_ms >= ?", id, row.enable_started_ms)
+          .toArray().length > 0;
+        const from = row.enable_prior_state;
+        if (!committed && (from === "off" || from === "error")) {
+          log.warn("adapter_enable_stale", { adapter: id, started_ms: row.enable_started_ms });
+          prior = from;
+        }
+      }
+      if (prior !== "off" && prior !== "error") return { ok: false as const, state: prior };
+      this.#sql.exec(
+        `INSERT INTO adapter_state (adapter_id, state, enable_started_ms, enable_prior_state) VALUES (?, 'enabling', ?, ?)
+           ON CONFLICT (adapter_id) DO UPDATE SET state = 'enabling', enable_started_ms = excluded.enable_started_ms,
+             enable_prior_state = excluded.enable_prior_state`,
+        id,
+        now,
+        prior,
+      );
+      return { ok: true as const, prior, startedMs: now };
+    });
+  }
+
+  // enable's last step on the adapter's 2xx: commits the credential, in one
+  // transaction, only while this same enable is still the one in progress,
+  // and ends it. False when it was superseded (taken over as stale, or the
+  // state moved): nothing is written, and the old credential stays.
+  async commitAdapterEnable(id: string, pendingHash: string, startedMs: number): Promise<boolean> {
+    requireAdapterId(id);
+    if (!isCredentialHash(pendingHash)) throw new Error("adapter_credential_invalid_hash");
+    return this.#transact(() => {
+      const current = this.#sql
+        .exec("SELECT 1 FROM adapter_state WHERE adapter_id = ? AND state = 'enabling' AND enable_started_ms = ?", id, startedMs)
+        .toArray().length > 0;
+      if (!current) return false;
+      this.#sql.exec(
+        `INSERT INTO adapter_credentials (adapter_id, hash, created_ms) VALUES (?, ?, ?)
+           ON CONFLICT (adapter_id) DO UPDATE SET hash = excluded.hash, created_ms = excluded.created_ms`,
+        id,
+        pendingHash,
+        Date.now(),
+      );
+      this.#sql.exec("UPDATE adapter_state SET enable_started_ms = NULL, enable_prior_state = NULL WHERE adapter_id = ?", id);
+      return true;
+    });
+  }
+
+  // What GET /adapter/self reports beside the adapter's state: the tasks its
+  // feed carries whose steps, links and attachments the server hasn't read
+  // yet, and the look-alikes: tasks in its scope lists whose link carries its
+  // mark (parseMark, the one grammar) but that no adapter owns. The SQL walks
+  // from the scope and keeps only links with the adapter's prefix.
+  adapterSelfStatus(id: string): { backfill_remaining: number; look_alike: number } {
+    const rows = this.#sql
+      .exec<{ task_id: string; external_id: string }>(
+        `SELECT t.task_id, r.external_id
+           FROM adapter_scopes sc
+           JOIN entity_map lm ON lm.kind = 'list' AND lower(lm.sid) = sc.list_sid
+           JOIN tasks t ON t.list_id = lm.graph_id
+           JOIN linked_resources r ON r.task_id = t.task_id
+           JOIN entity_map tm ON tm.kind = 'task' AND tm.graph_id = t.task_id
+          WHERE sc.adapter_id = ?
+            AND substr(r.external_id, 1, length(?) + 1) = ? || ':'
+            AND NOT EXISTS (SELECT 1 FROM task_source s WHERE s.task_sid = tm.sid)`,
+        id, id, id,
+      )
+      .toArray();
+    const lookAlike = new Set(rows.filter((r) => parseMark(r.external_id)?.adapter === id).map((r) => r.task_id)).size;
+    return { backfill_remaining: backfillRemaining(this.#sql, id), look_alike: lookAlike };
+  }
+
+  // PUT /adapter/self: the adapter's own report, in one transaction. Refused
+  // while an enable is waiting on the adapter (and isn't yet stale): the
+  // report would end it, and the enable's credential, already in the
+  // adapter's hands, would never be committed.
+  async reportAdapterSelf(
+    id: string,
+    s: { state: AdapterStateName; synced_fields: string[] },
+    staleAfterMs: number,
+  ): Promise<{ ok: true } | { ok: false; state: AdapterStateName }> {
+    requireAdapterId(id);
+    return this.#transact(() => {
+      const row = this.#sql
+        .exec<{ enable_started_ms: number | null }>(
+          "SELECT enable_started_ms FROM adapter_state WHERE adapter_id = ? AND state = 'enabling'",
+          id,
+        )
+        .toArray()[0];
+      if (row?.enable_started_ms != null && row.enable_started_ms > Date.now() - staleAfterMs) {
+        return { ok: false as const, state: "enabling" as const };
+      }
+      this.#writeAdapterState(id, s);
+      return { ok: true as const };
+    });
+  }
+
+  // The enable in progress, or null.
+  async adapterEnableInProgress(id: string): Promise<{ startedMs: number; prior: AdapterStateName } | null> {
+    const row = this.#sql
+      .exec<{ enable_started_ms: number | null; enable_prior_state: string | null }>(
+        "SELECT enable_started_ms, enable_prior_state FROM adapter_state WHERE adapter_id = ? AND state = 'enabling'",
+        id,
+      )
+      .toArray()[0];
+    return row?.enable_started_ms != null ? { startedMs: row.enable_started_ms, prior: row.enable_prior_state as AdapterStateName } : null;
+  }
+
+  // A failed enable puts back the state beginAdapterEnable replaced, and only
+  // the state (synced_fields the adapter reported meanwhile stay), and only
+  // while this same enable is still the one in progress.
+  async abortAdapterEnable(id: string, prior: AdapterStateName, startedMs: number): Promise<void> {
+    requireAdapterId(id);
+    if (prior !== "off" && prior !== "error") throw new Error("adapter_state_invalid");
+    this.#sql.exec(
+      `UPDATE adapter_state SET state = ?, enable_started_ms = NULL, enable_prior_state = NULL
+        WHERE adapter_id = ? AND state = 'enabling' AND enable_started_ms = ?`,
+      prior,
+      id,
+      startedMs,
     );
   }
 
@@ -607,9 +794,38 @@ export class IndexCore implements TokenProvider {
       .map((r) => ({ id: r.adapter_id, state: r.state as AdapterStateName, synced_fields: JSON.parse(r.synced_fields) as string[] }));
   }
 
+  // The owner's lists an adapter's settings may name: every list that isn't
+  // excluded, by lowercase sid (GET /adapters/{id}/settings list_choices).
+  adapterListChoices(): { sid: string; name: string }[] {
+    return this.#sql
+      .exec<{ sid: string; name: string | null }>(
+        `SELECT m.sid AS sid, l.display_name AS name
+           FROM lists l JOIN entity_map m ON m.kind = 'list' AND m.graph_id = l.list_id
+          WHERE l.sync IS NOT 'excluded'
+          ORDER BY l.display_name`,
+      )
+      .toArray()
+      .map((r) => ({ sid: r.sid.toLowerCase(), name: r.name ?? "" }));
+  }
+
+  // Where the adapter's settings form names lists (adapters/list-refs.ts
+  // paths), as served on its last GET settings. A state key rather than a
+  // column: it is a cache of the adapter's own answer, read only by the
+  // relay. Null until a GET has been relayed.
+  async adapterListRefPaths(id: string): Promise<string[] | null> {
+    return (await this.#state.get<string[]>(`${ADAPTER_LIST_REFS_KEY}${id}`)) ?? null;
+  }
+
+  async rememberAdapterListRefPaths(id: string, paths: string[]): Promise<void> {
+    requireAdapterId(id);
+    if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) throw new Error("adapter_list_ref_paths_invalid");
+    await this.#state.put(`${ADAPTER_LIST_REFS_KEY}${id}`, paths);
+  }
+
   // Everything the server holds for one adapter. Its tasks stay; only the
   // rows that made them its own go.
   async deleteAdapter(id: string): Promise<void> {
+    await this.#state.delete(`${ADAPTER_LIST_REFS_KEY}${id}`);
     this.#transact(() => {
       for (const table of ["adapter_credentials", "adapter_scopes", "adapter_state", "task_source"]) {
         this.#sql.exec(`DELETE FROM ${table} WHERE adapter_id = ?`, id);
