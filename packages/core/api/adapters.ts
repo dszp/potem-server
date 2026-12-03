@@ -104,15 +104,25 @@ export async function adapterAction(
   const begun = await index.beginAdapterEnable(adapter.id, ENABLE_STALE_MS);
   if (!begun.ok) return json({ error: "invalid_state", state: begun.state }, 409);
   let result: AdapterAnswer;
+  let pendingHash: string;
   try {
-    const { token, pendingHash } = await index.mintAdapterCredential(adapter.id);
+    const minted = await index.mintAdapterCredential(adapter.id);
+    pendingHash = minted.pendingHash;
+    const token = minted.token;
     result = await forward({ [CREDENTIAL_HEADER]: token });
-    if (saved(result)) await index.commitAdapterCredential(adapter.id, pendingHash);
   } catch (e) {
     await index.abortAdapterEnable(adapter.id, begun.prior, begun.startedMs);
     throw e;
   }
-  if (!saved(result)) await index.abortAdapterEnable(adapter.id, begun.prior, begun.startedMs);
+  if (!saved(result)) {
+    await index.abortAdapterEnable(adapter.id, begun.prior, begun.startedMs);
+    return answer(result);
+  }
+  // Another enable took this one over as stale while the adapter answered:
+  // the adapter's new credential goes unused, and the next enable repairs it.
+  if (!(await index.commitAdapterEnable(adapter.id, pendingHash, begun.startedMs))) {
+    return json({ error: "invalid_state", state: "enabling" }, 409);
+  }
   return answer(result);
 }
 

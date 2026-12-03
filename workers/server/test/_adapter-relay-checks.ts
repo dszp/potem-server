@@ -466,6 +466,36 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
         return res.status === 409 && (await errorOf(res)) === "invalid_state";
       })) &&
       (await index.adapterForCredential(fresh.token)) === "example";
+
+    // An enable taken over as stale can't commit afterwards: the takeover's credential stays.
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+    const a = await index.beginAdapterEnable("example", ENABLE_STALE_MS);
+    const aCred = await index.mintAdapterCredential("example");
+    const takeover = await later(async () => {
+      const b = await index.beginAdapterEnable("example", ENABLE_STALE_MS);
+      if (!b.ok || !a.ok) return false;
+      const bCred = await index.mintAdapterCredential("example");
+      const bCommitted = await index.commitAdapterEnable("example", bCred.pendingHash, b.startedMs);
+      const aCommitted = await index.commitAdapterEnable("example", aCred.pendingHash, a.startedMs);
+      return (
+        bCommitted &&
+        !aCommitted &&
+        (await index.adapterForCredential(bCred.token)) === "example" &&
+        (await index.adapterForCredential(aCred.token)) === null
+      );
+    });
+    out["a commit that arrives after a stale takeover writes nothing"] = takeover;
+
+    // A committed enable, and any state the adapter reports after it, carries no enable in progress.
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+    answer = () => Response.json({ ok: true });
+    await call("/adapters/example/actions/enable", { method: "POST" });
+    const afterCommit = await index.adapterEnableInProgress("example");
+    await index.setAdapterState("example", { state: "error", synced_fields: [] });
+    const c = await index.beginAdapterEnable("example");
+    await index.setAdapterState("example", { state: "active", synced_fields: [] });
+    out["a committed enable or a state leaving enabling clears the enable in progress"] =
+      afterCommit === null && c.ok && (await index.adapterEnableInProgress("example")) === null;
   }
 
   // -- Transport failures and answers that aren't allowed -------------------------------------

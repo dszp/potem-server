@@ -622,8 +622,11 @@ export class IndexCore implements TokenProvider {
       throw new Error("adapter_synced_fields_invalid");
     }
     this.#sql.exec(
+      // A state other than enabling ends any enable in progress.
       `INSERT INTO adapter_state (adapter_id, state, synced_fields) VALUES (?, ?, ?)
-         ON CONFLICT (adapter_id) DO UPDATE SET state = excluded.state, synced_fields = excluded.synced_fields`,
+         ON CONFLICT (adapter_id) DO UPDATE SET state = excluded.state, synced_fields = excluded.synced_fields,
+           enable_started_ms = CASE WHEN excluded.state = 'enabling' THEN enable_started_ms END,
+           enable_prior_state = CASE WHEN excluded.state = 'enabling' THEN enable_prior_state END`,
       id,
       s.state,
       JSON.stringify(s.synced_fields),
@@ -675,6 +678,41 @@ export class IndexCore implements TokenProvider {
       );
       return { ok: true as const, prior, startedMs: now };
     });
+  }
+
+  // enable's last step on the adapter's 2xx: commits the credential, in one
+  // transaction, only while this same enable is still the one in progress,
+  // and ends it. False when it was superseded (taken over as stale, or the
+  // state moved): nothing is written, and the old credential stays.
+  async commitAdapterEnable(id: string, pendingHash: string, startedMs: number): Promise<boolean> {
+    requireAdapterId(id);
+    if (!isCredentialHash(pendingHash)) throw new Error("adapter_credential_invalid_hash");
+    return this.#transact(() => {
+      const current = this.#sql
+        .exec("SELECT 1 FROM adapter_state WHERE adapter_id = ? AND state = 'enabling' AND enable_started_ms = ?", id, startedMs)
+        .toArray().length > 0;
+      if (!current) return false;
+      this.#sql.exec(
+        `INSERT INTO adapter_credentials (adapter_id, hash, created_ms) VALUES (?, ?, ?)
+           ON CONFLICT (adapter_id) DO UPDATE SET hash = excluded.hash, created_ms = excluded.created_ms`,
+        id,
+        pendingHash,
+        Date.now(),
+      );
+      this.#sql.exec("UPDATE adapter_state SET enable_started_ms = NULL, enable_prior_state = NULL WHERE adapter_id = ?", id);
+      return true;
+    });
+  }
+
+  // The enable in progress, or null.
+  async adapterEnableInProgress(id: string): Promise<{ startedMs: number; prior: AdapterStateName } | null> {
+    const row = this.#sql
+      .exec<{ enable_started_ms: number | null; enable_prior_state: string | null }>(
+        "SELECT enable_started_ms, enable_prior_state FROM adapter_state WHERE adapter_id = ? AND state = 'enabling'",
+        id,
+      )
+      .toArray()[0];
+    return row?.enable_started_ms != null ? { startedMs: row.enable_started_ms, prior: row.enable_prior_state as AdapterStateName } : null;
   }
 
   // A failed enable puts back the state beginAdapterEnable replaced, and only
