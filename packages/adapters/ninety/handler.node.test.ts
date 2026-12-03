@@ -106,7 +106,39 @@ describe("GET /settings", () => {
   });
 });
 
+describe("the sealing key", () => {
+  it("a removal's wipe takes the key with it: the next read makes a new one", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const first = (await call(a, "GET", "/settings")).body.public_key;
+    await h.store.wipe();
+    const next = (await call(a, "GET", "/settings")).body.public_key;
+    expect(next).not.toBe(first);
+    const jwk = JSON.parse((await h.store.getSecret("private_key"))!) as { x: string };
+    expect(fromBase64Url(next)!.slice(1, 33)).toEqual(fromBase64Url(jwk.x));
+    await h.handler.drain();
+  });
+
+  it("two first reads at once make one key", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const [x, y] = await Promise.all([call(a, "GET", "/settings"), call(a, "GET", "/settings")]);
+    expect(x.body.public_key).toBe(y.body.public_key);
+    expect((await call(a, "GET", "/settings")).body.public_key).toBe(x.body.public_key);
+    await h.handler.drain();
+  });
+});
+
 describe("PUT /settings", () => {
+  it("is refused while removing", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const g = await call(a, "GET", "/settings");
+    await h.store.putMeta("state", "removing");
+    expect(await call(a, "PUT", "/settings", { rev: g.body.rev, values: g.body.values })).toEqual({ status: 409, body: { error: "invalid_state", state: "removing" } });
+    await h.handler.drain();
+  });
+
   it("PUT with a stale rev is 409 stale_settings", async () => {
     const { h, n } = await world();
     const a = createNinetyAdapter(n.deps());

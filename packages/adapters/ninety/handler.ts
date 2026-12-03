@@ -124,22 +124,26 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
   // --- keys -----------------------------------------------------------------------
 
   // The key pair apps seal secrets to, made on first use and kept with the
-  // secrets (sealed at rest by the store). Made once per process even when
-  // two reads race; across processes it is the host's single-instance rule.
-  let keyReady: Promise<{ priv: CryptoKey; pubRaw: Uint8Array }> | null = null;
-  function keys() {
-    keyReady ??= loadKeys().catch((e: unknown) => {
-      keyReady = null;
-      throw e;
-    });
-    return keyReady;
+  // secrets (sealed at rest by the store), so a removal's wipe takes it too.
+  // Read from the store each time, never cached: a key held here would
+  // outlive that wipe. Two first reads at once make one key; across
+  // processes that is the host's single-instance rule.
+  let making: Promise<string> | null = null;
+  async function makeKey(): Promise<string> {
+    // Again inside: a read that found none may have lost the race to one
+    // that has finished making it.
+    const had = await store.getSecret("private_key");
+    if (had) return had;
+    const pair = (await crypto.subtle.generateKey(EC, true, ["deriveBits"])) as unknown as KeyPair;
+    const raw = JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey));
+    await store.putSecret("private_key", raw);
+    return raw;
   }
-  async function loadKeys(): Promise<{ priv: CryptoKey; pubRaw: Uint8Array }> {
+  async function keys(): Promise<{ priv: CryptoKey; pubRaw: Uint8Array }> {
     let raw = await store.getSecret("private_key");
     if (!raw) {
-      const pair = (await crypto.subtle.generateKey(EC, true, ["deriveBits"])) as unknown as KeyPair;
-      raw = JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey));
-      await store.putSecret("private_key", raw);
+      making ??= makeKey().finally(() => (making = null));
+      raw = await making;
     }
     // The DOM and Workers types disagree on JsonWebKey; these are the fields used.
     const jwk = JSON.parse(raw) as { kty: string; crv: string; x: string; y: string; d: string };
