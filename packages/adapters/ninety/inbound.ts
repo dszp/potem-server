@@ -26,11 +26,14 @@
 
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
 import type { NinetyComment, NinetyTodo, NinetyUser } from "@potem/ninety/types";
-import { sha256Hex } from "../sha256";
+import { Feed, type MirrorTask } from "./feed";
+import { ADAPTER, createdSid, mutationId, uuidFrom } from "./ids";
 import { listFor } from "./mapping";
 import { descriptionToMarkdown, htmlToText } from "./markdown";
 import type { AdapterStore, FeedComment, FeedTask, Mutation, MutationResult, NinetySettings, PotemApi, Snapshot, SyncedField } from "./ports";
 import { CredentialRevoked, PotemError } from "./potem-api";
+
+export { createdSid, mutationId } from "./ids";
 import { changed, hashNinety, hashPotem, type FieldValues } from "./snapshot";
 
 export interface InboundDeps {
@@ -58,71 +61,18 @@ export interface InboundReport {
   stopped?: "credential_revoked";
 }
 
-const ADAPTER = "ninety";
 // The server's cap on one POST /sync/mutations (core sync/mutations.ts MAX_BATCH).
 const MAX_BATCH = 25;
 // A create or adoption is followed by the update that brings the rest of the
 // fields across; a third round picks up anything a skipped result left.
 const MAX_ROUNDS = 3;
-const MAX_RESETS = 2;
 const DAY_MS = 86_400_000;
 const AUTHOR_MAX = 200;
 const HEX24 = /^[0-9a-f]{24}$/;
 
-const FEED_META = "inbound_feed";
 const pendingKey = (snapId: string) => `pending:${snapId}`;
 const rejectionsKey = (snapId: string) => `rejections:${snapId}`;
 const newListKey = (name: string) => `new_list:${name}`;
-
-// A UUID (version 8: custom, RFC 9562) from SHA-256 of `ninety|<seed>`. The
-// server takes any lowercase 8-4-4-4-12 hex sid; the version and variant bits
-// only keep it a well-formed UUID.
-function uuidFrom(seed: string): string {
-  const h = sha256Hex(`${ADAPTER}|${seed}`).slice(0, 32).split("");
-  h[12] = "8";
-  h[16] = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
-  const s = h.join("");
-  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
-}
-
-// The sid of the task a create makes for a snapshot id.
-export const createdSid = (snapId: string): string => uuidFrom(snapId);
-export const mutationId = (snapId: string, counter: number): string => `${ADAPTER}-${snapId}-${counter}`;
-
-// --- the adapter's copy of its feed ----------------------------------------
-
-interface MirrorLink {
-  id: string;
-  url: string | null;
-  external_id: string | null;
-}
-// Only what inbound decides with: where a task is, whose it is, and its
-// Ninety-looking links.
-interface MirrorTask {
-  list: string | null;
-  owner: string | null;
-  external_id: string | null;
-  links: MirrorLink[];
-  complete: boolean;
-}
-interface Mirror {
-  cursor: string | null;
-  tasks: Record<string, MirrorTask>;
-}
-
-const NINETY_ORIGIN = "https://app.ninety.io/";
-
-function summarize(t: FeedTask): MirrorTask {
-  return {
-    list: t.list_id?.toLowerCase() ?? null,
-    owner: t.source?.adapter ?? null,
-    external_id: t.source?.adapter === ADAPTER ? t.source.external_id : null,
-    links: t.links
-      .filter((l) => l.url?.startsWith(NINETY_ORIGIN) || l.external_id?.startsWith(`${ADAPTER}:`))
-      .map((l) => ({ id: l.id.toLowerCase(), url: l.url, external_id: l.external_id })),
-    complete: t.subresources_complete,
-  };
-}
 
 // --- one to-do, prepared ----------------------------------------------------
 
@@ -190,9 +140,7 @@ function userName(u: NinetyUser): string {
 
 class InboundRun {
   readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, errors: [], blocked_lists: [] };
-  private mirror: Mirror = { cursor: null, tasks: {} };
-  // Full tasks seen by pulls in this run, for snapshot hashes.
-  private fresh = new Map<string, FeedTask>();
+  private readonly feed: Feed;
   private snaps = new Map<string, Snapshot>();
   private byTask = new Map<string, string>();
   // To-dos settled with an error or left to retry: nothing more this run.
@@ -203,13 +151,18 @@ class InboundRun {
   private createsBlocked = true;
   private settings!: NinetySettings;
 
-  constructor(private readonly d: InboundDeps) {}
+  constructor(private readonly d: InboundDeps) {
+    this.feed = new Feed(d.store, d.potem);
+  }
+
+  private get mirror() {
+    return this.feed.mirror;
+  }
 
   async run(): Promise<void> {
     const { store, potem, ninety } = this.d;
     this.settings = (await store.getSettings()).settings;
-    const raw = await store.getMeta(FEED_META);
-    if (raw) this.mirror = JSON.parse(raw) as Mirror;
+    await this.feed.load();
     for (const s of await store.snapshots()) this.remember(s);
 
     const full = await this.pull();
@@ -251,39 +204,15 @@ class InboundRun {
 
   // --- feed ---
 
-  // Pulls to the end of the feed. True when it read from no cursor.
-  private async pull(): Promise<boolean> {
-    let full = this.mirror.cursor === null;
-    if (full) this.mirror.tasks = {};
-    for (let resets = 0; ; ) {
-      const page = await this.d.potem.changes(this.mirror.cursor);
-      if ("reset" in page) {
-        if (++resets > MAX_RESETS) throw new PotemError(410, "cursor_reset_loop");
-        this.mirror = { cursor: null, tasks: {} };
-        full = true;
-        continue;
-      }
-      for (const c of page.changes) {
-        if (c.kind !== "task") continue;
-        const sid = c.id.toLowerCase();
-        if (c.deleted) {
-          delete this.mirror.tasks[sid];
-          this.fresh.delete(sid);
-          const s = this.snapOfTask(sid);
-          if (s?.state === "live") await this.ownerDeleted(s);
-        } else {
-          this.mirror.tasks[sid] = summarize(c.data);
-          this.fresh.set(sid, c.data);
-        }
-      }
-      this.mirror.cursor = page.cursor;
-      await this.d.store.putMeta(FEED_META, JSON.stringify(this.mirror));
-      if (!page.has_more) return full;
-    }
+  private pull(): Promise<boolean> {
+    return this.feed.pull(async (sid) => {
+      const s = this.snapOfTask(sid);
+      if (s?.state === "live") await this.ownerDeleted(s);
+    });
   }
 
-  private async task(sid: string): Promise<FeedTask | null> {
-    return this.fresh.get(sid) ?? (await this.d.potem.task(sid));
+  private task(sid: string): Promise<FeedTask | null> {
+    return this.feed.task(sid);
   }
 
   // --- snapshots ---
