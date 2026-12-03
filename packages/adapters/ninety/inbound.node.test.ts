@@ -350,6 +350,18 @@ describe("syncInbound against the Node handler", () => {
     await h.handler.drain();
   });
 
+  it("a 401 on a later Ninety read stops as token_refused", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    h.ninety.companyTodos = async () => {
+      throw new NinetyError("unauthorized", "refused", 401);
+    };
+    const r = await h.run([]);
+    expect(r.stopped).toBe("token_refused");
+    expect(r.deleted).toBe(0);
+    await h.handler.drain();
+  });
+
   it("excluding a list and including it again keeps the task syncing", async () => {
     const h = await setup();
     await h.run([todo(1)]);

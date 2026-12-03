@@ -2,6 +2,7 @@
 // adapter Worker, the Node process) implements these; the adapter's own code
 // reaches Potem and its storage only through them.
 
+import type { NinetyClient } from "@potem/ninety/client";
 import type { AdapterStateName } from "@potem/core/adapters/registry";
 import type { FeedComment, FeedList, FeedPage, FeedStep, FeedTask } from "@potem/core/index/feed-types";
 import type { MutationIn, MutationResult } from "@potem/core/sync/mutations";
@@ -54,6 +55,29 @@ export interface Snapshot {
   // A milestone whose rock read archived when it left the listing (gone.ts):
   // not judged again until it is listed again.
   parent_archived?: boolean;
+  // An owner_deleted to-do whose archive outbound has planned (or found
+  // nothing to do for): never planned again (outbound.ts).
+  archived_planned?: boolean;
+}
+
+// A Ninety client for a token. Only outbound.ts asks for one that can write
+// (allowWrites set); the hosts pass the option through and never set it.
+export type NinetyFactory = (token: string, o?: { allowWrites: boolean }) => NinetyClient;
+
+// Structured log lines: ids, counts and codes, never titles or text.
+export type Logger = (event: string, fields: Record<string, unknown>) => void;
+
+// What the lifecycle (lifecycle.ts) and the relay and tick (handler.ts) run on.
+export interface AdapterDeps {
+  store: AdapterStore;
+  // The server's /api/v1 with the adapter's credential.
+  potem: (credential: string) => PotemApi;
+  ninety: NinetyFactory;
+  now: () => Date;
+  log: Logger;
+  // The adapter's name as ADAPTERS gives it, which remove's confirm must
+  // equal; "Ninety.io" when the host doesn't pass one.
+  name?: string;
 }
 
 // putSettings was given a rev other than the stored one: another device saved first.

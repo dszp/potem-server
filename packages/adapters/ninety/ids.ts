@@ -30,3 +30,6 @@ export const snapMutationId = (s: { id: string; step?: string }, counter: number
 // record of refused fixed ids (inbound.ts Rejection).
 export const pendingKey = (snapId: string) => `pending:${snapId}`;
 export const rejectionsKey = (snapId: string) => `rejections:${snapId}`;
+
+// The adapter's own state (AdapterStateName), kept in meta; "off" when unset.
+export const STATE_META = "state";

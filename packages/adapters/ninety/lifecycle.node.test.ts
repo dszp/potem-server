@@ -1,0 +1,330 @@
+// Lifecycle actions, the sync pass, removal and token warnings against the
+// real Node handler, with a stub Ninety. Nothing here reaches Ninety.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { NinetyError } from "@potem/ninety/client";
+import type { NinetyTodo } from "@potem/ninety/types";
+import { createdSid } from "./ids";
+import { localState, removeStep, runAction, syncPass } from "./lifecycle";
+import { ninetyWorld } from "./lifecycle-harness.test-support";
+import { LIST_A, LIST_B, NOW, TEAM_A, createdFor, settingsWith, setup, sid, todo, todoId } from "./node-harness.test-support";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const DAY = 86_400_000;
+const snapId = (n: number) => `todo-${todoId(n)}`;
+const warningTasks = (h: Awaited<ReturnType<typeof setup>>) =>
+  h.tasksIn(LIST_A).then((ts) => ts.filter((t) => t.source?.external_id === "warning-token"));
+
+async function active(todos: NinetyTodo[] = [todo(1)], o: Parameters<typeof setup>[0] = {}) {
+  const h = await setup(o);
+  const n = ninetyWorld(h, todos);
+  await n.enabled("active");
+  const first = await syncPass(n.deps());
+  expect(first.inbound?.created).toBe(todos.length);
+  return { h, n };
+}
+
+describe("pause and resume", () => {
+  it("pause stops polling and resume compares snapshots", async () => {
+    const { h, n } = await active();
+    expect(await runAction("pause", {}, n.deps())).toEqual({ status: 200, body: { state: "paused" } });
+    expect(await localState(h.store)).toBe("paused");
+    // Both sides change while paused; nothing reads either.
+    n.todos[0].title = "Edited in Ninety";
+    const builds = n.builds.length;
+    h.requests.length = 0;
+    expect(await syncPass(n.deps())).toEqual({ ran: false, state: "paused" });
+    expect(n.builds.length).toBe(builds);
+    expect(h.requests).toEqual([]);
+    expect(h.task(createdFor(1))?.title).toBe("To-do 1");
+    expect(await runAction("resume", {}, n.deps())).toEqual({ status: 200, body: { state: "active" } });
+    const r = await syncPass(n.deps());
+    expect(r.inbound?.updated).toBe(1);
+    expect(h.task(createdFor(1))?.title).toBe("Edited in Ninety");
+    await h.handler.drain();
+  });
+
+  it("resume while not paused is invalid_state", async () => {
+    const { h, n } = await active();
+    expect(await runAction("resume", {}, n.deps())).toEqual({ status: 409, body: { error: "invalid_state", state: "active" } });
+    await h.handler.drain();
+  });
+
+  it("reports state and synced fields to the server when they change", async () => {
+    const { h, n } = await active();
+    const reports: unknown[] = [];
+    const real = h.potem.reportSelf;
+    h.potem.reportSelf = async (s) => {
+      reports.push(s);
+      return real(s);
+    };
+    await runAction("pause", {}, n.deps());
+    expect(reports).toEqual([{ state: "paused", synced_fields: [] }]);
+    await runAction("resume", {}, n.deps());
+    await syncPass(n.deps());
+    expect(reports).toEqual([
+      { state: "paused", synced_fields: [] },
+      { state: "active", synced_fields: [] },
+    ]);
+    await h.handler.drain();
+  });
+});
+
+describe("remove", () => {
+  it("remove with wrong confirm is confirmation_mismatch", async () => {
+    const { h, n } = await active();
+    const r = await runAction("remove", { confirm: "ninety" }, n.deps());
+    expect(r.status).toBe(422);
+    expect(r.body).toMatchObject({ error: "confirmation_mismatch" });
+    expect(await localState(h.store)).toBe("active");
+    await h.handler.drain();
+  });
+
+  it("remove previews counts first", async () => {
+    const { h, n } = await active([todo(1), todo(2)]);
+    const r = await runAction("remove", {}, n.deps());
+    expect(r).toEqual({ status: 200, body: { preview: { tasks: 2, lists: 0 } } });
+    expect(await localState(h.store)).toBe("active");
+    expect(h.task(createdFor(1))).not.toBeNull();
+    const go = await runAction("remove", { confirm: "Ninety.io" }, n.deps());
+    expect(go).toEqual({ status: 200, body: { state: "removing", preview: { tasks: 2, lists: 0 } } });
+    expect(await localState(h.store)).toBe("removing");
+    await h.handler.drain();
+  });
+
+  it("remove skips unowned tasks and foreign lists", async () => {
+    const settings = settingsWith({ unmapped_teams: { new: "Ninety (other teams)" } });
+    const { h, n } = await active([todo(1), todo(2, { teamId: "bbbbbbbbbbbbbbbbbbbbbbb7" }), todo(3, { teamId: "bbbbbbbbbbbbbbbbbbbbbbb8" })], { settings });
+    const made = h.ops().find((m) => m.op === "list.create")!.sid;
+    // The owner's own task in a mapped list, and one in the list the adapter made.
+    await h.core.applyStandalone({ op: "task.create", sid: sid(950), list: LIST_A, fields: { title: "Mine" }, order: "a", now_ms: Date.now() });
+    expect((await runAction("remove", {}, n.deps())).body).toEqual({ preview: { tasks: 3, lists: 1 } });
+    await runAction("remove", { confirm: "Ninety.io" }, n.deps());
+    while ((await removeStep(n.deps())) === "more");
+    expect(h.task(createdFor(1))).toBeNull();
+    expect(h.task(createdFor(2))).toBeNull();
+    expect(h.task(sid(950))).not.toBeNull();
+    // Its own list went once empty; the owner's lists stay.
+    expect(h.ops().some((m) => m.op === "list.delete" && m.sid === made)).toBe(true);
+    expect(h.ops().some((m) => m.op === "list.delete" && (m.sid === LIST_A || m.sid === LIST_B))).toBe(false);
+    expect(await h.core.taskSource(sid(950))).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("an adapter-made list that still holds the owner's task stays", async () => {
+    const settings = settingsWith({ unmapped_teams: { new: "Ninety (other teams)" } });
+    const { h, n } = await active([todo(2, { teamId: "bbbbbbbbbbbbbbbbbbbbbbb7" })], { settings });
+    const made = h.ops().find((m) => m.op === "list.create")!.sid;
+    await h.core.applyStandalone({ op: "task.create", sid: sid(951), list: made, fields: { title: "Mine" }, order: "a", now_ms: Date.now() });
+    await runAction("remove", { confirm: "Ninety.io" }, n.deps());
+    while ((await removeStep(n.deps())) === "more");
+    expect(h.task(createdFor(2))).toBeNull();
+    expect(h.task(sid(951))?.list_id).toBe(made);
+    await h.handler.drain();
+  });
+
+  it("remove resumes after a crash mid-way", async () => {
+    const todos = Array.from({ length: 30 }, (_, i) => todo(i + 1));
+    const { h, n } = await active(todos);
+    await runAction("remove", { confirm: "Ninety.io" }, n.deps());
+    let crashed = false;
+    h.potem.mutateHook = (batch) => {
+      if (!crashed && batch.some((m) => m.op === "task.delete")) {
+        crashed = true;
+        throw new Error("crash after the server applied the batch");
+      }
+    };
+    await expect(removeStep(n.deps())).rejects.toThrow("crash");
+    h.potem.mutateHook = undefined;
+    // The adapter restarts: the same batch goes again, then the rest.
+    let steps = 0;
+    while ((await removeStep(n.deps())) === "more") steps++;
+    expect(steps).toBeGreaterThan(0);
+    for (const t of todos) expect(h.task(createdSid(`todo-${t.id}`))).toBeNull();
+    const deletes = h.ops().filter((m) => m.op === "task.delete");
+    expect(new Set(deletes.map((m) => m.id)).size).toBe(30);
+    expect(deletes.every((m) => deletes.filter((d) => d.sid === m.sid).every((d) => d.id === m.id))).toBe(true);
+    // Finished: the server forgot the adapter, and the adapter its state.
+    expect(await h.core.adapterStates()).toEqual([]);
+    expect(await h.store.snapshots()).toEqual([]);
+    expect(await h.store.getSecret("token")).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("remove never calls Ninety", async () => {
+    const { h, n } = await active([todo(1), todo(2)]);
+    const builds = n.builds.length;
+    await runAction("remove", {}, n.deps());
+    await runAction("remove", { confirm: "Ninety.io" }, n.deps());
+    while ((await removeStep(n.deps())) === "more");
+    expect(n.builds.length).toBe(builds);
+    await h.handler.drain();
+  });
+
+  it("deletes the owned tasks before telling the server it is removed", async () => {
+    const { h, n } = await active([todo(1)]);
+    const order: string[] = [];
+    const real = { mutate: h.potem.mutate, reportSelf: h.potem.reportSelf };
+    h.potem.mutate = async (b) => {
+      order.push(...b.map((m) => m.op));
+      return real.mutate(b);
+    };
+    h.potem.reportSelf = async (s) => {
+      order.push(s.removed ? "removed" : `report ${s.state}`);
+      return real.reportSelf(s);
+    };
+    await runAction("remove", { confirm: "Ninety.io" }, n.deps());
+    while ((await removeStep(n.deps())) === "more");
+    expect(order.indexOf("task.delete")).toBeLessThan(order.indexOf("removed"));
+    expect(order.at(-1)).toBe("removed");
+    await h.handler.drain();
+  });
+
+  it("removal plans nothing", async () => {
+    const { h, n } = await active([todo(1), todo(2)]);
+    await n.setWrites("dry_run");
+    await syncPass(n.deps());
+    await h.core.applyStandalone({ op: "task.update", task: createdFor(1), fields: { title: "Owner title" }, now_ms: Date.now() });
+    await h.core.applyStandalone({ op: "task.delete", task: createdFor(2) });
+    await syncPass(n.deps());
+    expect((await h.store.snapshot(snapId(2)))?.state).toBe("owner_deleted");
+    await runAction("remove", { confirm: "Ninety.io" }, n.deps());
+    for (const s of await h.store.snapshots()) expect(s.state).toBe("deleted_by_adapter");
+    expect((await n.outbound()).planned).toEqual([]);
+    expect(await syncPass(n.deps())).toEqual({ ran: false, state: "removing" });
+    await h.handler.drain();
+  });
+});
+
+describe("the Potem credential", () => {
+  it("a 401 on the adapter credential stops the pass, sets error and keeps the state", async () => {
+    const { h, n } = await active();
+    await h.core.deleteAdapter("ninety");
+    h.requests.length = 0;
+    const r = await syncPass(n.deps());
+    expect(r).toMatchObject({ ran: true, stopped: "credential_revoked" });
+    expect(h.requests).toHaveLength(1);
+    expect(await localState(h.store)).toBe("error");
+    expect(await h.store.getSecret("token")).toBe("tok");
+    expect(await h.store.snapshot(snapId(1))).not.toBeNull();
+    // Stopped: the next pass doesn't try again.
+    h.requests.length = 0;
+    expect(await syncPass(n.deps())).toEqual({ ran: false, state: "error" });
+    expect(h.requests).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("an owner's removal after the server forgot the adapter wipes only the adapter's state", async () => {
+    const { h, n } = await active();
+    await h.core.deleteAdapter("ninety");
+    await runAction("remove", { confirm: "Ninety.io" }, n.deps());
+    expect(await removeStep(n.deps())).toBe("done");
+    expect(await h.store.getSecret("token")).toBeNull();
+    // The task stays: the server no longer knew it as the adapter's.
+    expect(h.task(createdFor(1))).not.toBeNull();
+    await h.handler.drain();
+  });
+});
+
+describe("token warnings", () => {
+  it("401 creates one warning task and stops", async () => {
+    const { h, n } = await active();
+    n.over.queryTodos = async () => {
+      throw new NinetyError("unauthorized", "refused", 401);
+    };
+    const r = await syncPass(n.deps());
+    expect(r).toMatchObject({ ran: true, stopped: "token_refused" });
+    expect(await localState(h.store)).toBe("error");
+    const warned = await warningTasks(h);
+    expect(warned).toHaveLength(1);
+    expect(warned[0]).toMatchObject({ title: "Ninety sync stopped: the token was refused", list_id: LIST_A, links: [] });
+    // Once: a later refusal of the same token adds none.
+    await h.store.putMeta("state", "active");
+    await syncPass(n.deps());
+    expect(await warningTasks(h)).toHaveLength(1);
+    await h.handler.drain();
+  });
+
+  it("a 401 when sending to Ninety stops too", async () => {
+    const { h, n } = await active();
+    await n.setWrites("dry_run");
+    await syncPass(n.deps());
+    await n.setWrites(["title"]);
+    await syncPass(n.deps());
+    await h.core.applyStandalone({ op: "task.update", task: createdFor(1), fields: { title: "Owner title" }, now_ms: Date.now() });
+    const factory = n.factory;
+    const refusing = { ...n.deps(), ninety: (t: string, o?: { allowWrites: boolean }) => {
+      const c = factory(t, o);
+      return o?.allowWrites ? { ...c, updateTodo: async () => { throw new NinetyError("unauthorized", "refused", 401); } } : c;
+    } };
+    expect(await syncPass(refusing)).toMatchObject({ stopped: "token_refused" });
+    expect(await warningTasks(h)).toHaveLength(1);
+    await h.handler.drain();
+  });
+
+  it("warning task 14 days before token_expires, once", async () => {
+    const h = await setup({ settings: settingsWith({ token_expires: "2026-12-20" }) });
+    const n = ninetyWorld(h, [todo(1)]);
+    await n.enabled("active");
+    // 17 days ahead: no warning yet.
+    await syncPass(n.deps(new Date(NOW.getTime())));
+    expect(await warningTasks(h)).toHaveLength(0);
+    const soon = new Date(Date.UTC(2026, 11, 6, 12));
+    await syncPass(n.deps(soon));
+    const warned = await warningTasks(h);
+    expect(warned).toHaveLength(1);
+    expect(warned[0].title).toBe("Ninety token expires on 2026-12-20");
+    await syncPass(n.deps(new Date(soon.getTime() + DAY)));
+    expect(await warningTasks(h)).toHaveLength(1);
+    expect(await localState(h.store)).toBe("active");
+    await h.handler.drain();
+  });
+});
+
+describe("actions", () => {
+  it("test_token on 401 answers 422 token_refused", async () => {
+    const { h, n } = await active();
+    n.over.teams = async () => {
+      throw new NinetyError("unauthorized", "refused", 401);
+    };
+    expect(await runAction("test_token", {}, n.deps())).toEqual({ status: 422, body: { error: "token_refused" } });
+    n.over.teams = async () => [{ id: TEAM_A, name: "Example Team" }];
+    expect(await runAction("test_token", {}, n.deps())).toEqual({ status: 200, body: { ok: true, teams: 1 } });
+    await h.handler.drain();
+  });
+
+  it("enable only from off or error", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, []);
+    expect(await runAction("enable", {}, n.deps(), { credential: h.token })).toEqual({ status: 200, body: { state: "enabling" } });
+    expect(await h.store.getSecret("credential")).toBe(h.token);
+    await h.store.putMeta("state", "active");
+    expect(await runAction("enable", {}, n.deps())).toEqual({ status: 409, body: { error: "invalid_state", state: "active" } });
+    await h.handler.drain();
+  });
+
+  it("confirm_deletions with the held count resumes the sync", async () => {
+    const todos = Array.from({ length: 7 }, (_, i) => todo(i + 1));
+    const { h, n } = await active(todos);
+    // Every to-do gone (404 on two ticks): more than the circuit breaker allows.
+    h.ninety.getTodo = async () => null;
+    n.todos.length = 0;
+    await syncPass(n.deps());
+    const held = await syncPass(n.deps());
+    expect(held).toMatchObject({ stopped: "deletions_held" });
+    expect(await localState(h.store)).toBe("error");
+    expect(await runAction("confirm_deletions", { count: 6 }, n.deps())).toMatchObject({ status: 422, body: { error: "confirmation_mismatch", pending_deletions: 7 } });
+    expect(await runAction("confirm_deletions", { count: 7 }, n.deps())).toEqual({ status: 200, body: { state: "active" } });
+    expect((await syncPass(n.deps())).inbound?.deleted).toBe(7);
+    await h.handler.drain();
+  });
+
+  it("an unknown action is 422 unknown_action", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, []);
+    expect(await runAction("nope" as never, {}, n.deps())).toEqual({ status: 422, body: { error: "unknown_action" } });
+    await h.handler.drain();
+  });
+});

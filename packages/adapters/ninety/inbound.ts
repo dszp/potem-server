@@ -68,6 +68,9 @@ export interface InboundReport {
   owner_deleted: number;
   // Live snapshots whose task isn't in the feed (see the top of this file).
   missing: number;
+  // Owner edits Ninety's value replaced (spec: Ninety wins a conflict), as
+  // "<snapshot id>:<field>"; the tick logs them.
+  overwritten: string[];
   // Codes and ids only, never titles or text.
   errors: string[];
   // Scope lists that block creates and adoptions (see the top of this file).
@@ -81,7 +84,9 @@ export interface InboundReport {
   pending_deletions?: number;
   // Why the run stopped early; the tick puts the adapter in state error.
   // credential_revoked: the server refused the adapter's credential (401).
-  // token_refused, identity_unknown, identity_mismatch: identity.ts.
+  // token_refused: Ninety answered 401, in the identity check (identity.ts)
+  // or any later read.
+  // identity_unknown, identity_mismatch: identity.ts.
   // deletions_held: gone.ts, until the owner's confirm_deletions.
   stopped?: "credential_revoked" | "token_refused" | "identity_unknown" | "identity_mismatch" | "deletions_held";
 }
@@ -95,7 +100,9 @@ const DAY_MS = 86_400_000;
 const AUTHOR_MAX = 200;
 const HEX24 = /^[0-9a-f]{24}$/;
 
-const newListKey = (name: string) => `new_list:${name}`;
+export const newListKey = (name: string) => `new_list:${name}`;
+// The sids of every list the adapter made, for removal (lifecycle.ts).
+export const CREATED_LISTS_META = "created_lists";
 const MAX_BACKOFF_MS = DAY_MS;
 
 // A refusal of a fixed id (a create, an adoption, a repair, a new list): the
@@ -154,7 +161,7 @@ function userName(u: NinetyUser): string {
 // --- the run ------------------------------------------------------------------
 
 class InboundRun {
-  readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, missing: 0, deleted: 0, errors: [], blocked_lists: [] };
+  readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, missing: 0, overwritten: [], deleted: 0, errors: [], blocked_lists: [] };
   private readonly feed: Feed;
   private snaps = new Map<string, Snapshot>();
   private byTask = new Map<string, string>();
@@ -409,6 +416,9 @@ class InboundRun {
         const o = outcome(r);
         const sid = creates.find((m) => m.id === r.id)!.sid;
         if (o.ok) {
+          // Recorded as made before the name's own record, so removal finds it.
+          const made = JSON.parse((await this.d.store.getMeta(CREATED_LISTS_META)) || "[]") as string[];
+          if (!made.includes(sid)) await this.d.store.putMeta(CREATED_LISTS_META, JSON.stringify([...made, sid]));
           await this.d.store.putMeta(newListKey(name), JSON.stringify({ sid, made: true }));
           this.newLists.set(name, sid);
         } else if (o.rejected) {
@@ -571,7 +581,18 @@ class InboundRun {
     }
     if (p.target !== snap.list_sid) return this.stored(p, snap, { kind: "move", list: p.target }, [{ op: "task.move", sid: snap.task_sid, fields: { list_id: p.target } }]);
     const fields = changed(snap.ninety, p.hashes);
-    return fields.length ? this.updateItem(p, snap, fields) : null;
+    if (fields.length === 0) return null;
+    await this.noteOverwrites(p, snap, fields);
+    return this.updateItem(p, snap, fields);
+  }
+
+  // Fields the owner changed since the snapshot, to another value than the
+  // one Ninety's is about to replace them with: a conflict Ninety wins.
+  private async noteOverwrites(p: Prepared, snap: Snapshot, fields: SyncedField[]): Promise<void> {
+    const task = await this.task(snap.task_sid);
+    if (!task) return;
+    const now = hashPotem(task);
+    for (const f of fields) if (now[f] !== snap.potem[f] && now[f] !== p.hashes[f]) this.report.overwritten.push(`${p.snapId}:${f}`);
   }
 
   // Repairs and links that the server refused wait like a refused create
@@ -915,6 +936,10 @@ export async function syncInbound(d: InboundDeps): Promise<InboundReport> {
       run.report.stopped = "credential_revoked";
     } else if (e instanceof PotemError) {
       run.report.errors.push(`potem_${e.status}_${errorCode(e.code)}`);
+    } else if (e instanceof NinetyError && e.code === "unauthorized") {
+      // Ninety refused the token on a later read: the same stop as identity's.
+      run.report.errors.push("ninety_unauthorized");
+      run.report.stopped = "token_refused";
     } else if (e instanceof NinetyError) {
       run.report.errors.push(`ninety_${e.code}`);
     } else {

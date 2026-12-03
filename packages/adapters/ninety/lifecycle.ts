@@ -1,0 +1,480 @@
+// The adapter's lifecycle (spec "Pause, resume and removal", "Status and
+// failures"; plan Task 17): the owner's actions, one sync pass (inbound, then
+// outbound), removal in resumable steps, token warnings, and saving settings
+// so that a dry run means what it says.
+//
+// The adapter's state lives in meta (STATE_META); "off" when unset. It is
+// reported to the server (PUT /adapter/self) when it or synced_fields change,
+// never as `enabling` (the server's enable owns that).
+//
+// A 401 from Potem on the adapter's credential (CredentialRevoked: the owner
+// removed the adapter on the server alone, or replaced the credential) stops
+// the pass and sets state error. It never retries in a loop and never wipes:
+// only removal reached by the owner's remove action wipes the adapter.
+//
+// Removal never calls Ninety. The owner's remove first answers a preview (no
+// confirm), then with `confirm` equal to the adapter's name sets removing,
+// flags every snapshot deleted_by_adapter (so outbound plans nothing for what
+// it deletes) and stores the plan: the owned tasks (task_source, as the feed's
+// `source` shows it: a step goes with its task, never on its own) and the
+// lists the adapter made. removeStep then deletes them 25 at a time under
+// fixed mutation ids, saving its place in REMOVE_CURSOR_META, so a crash
+// resends the same batch (answered `duplicate`) and goes on. The server
+// refuses a list that isn't the adapter's, is excluded or isn't empty; that
+// list stays. Last, PUT /adapter/self { removed: true } (after the tasks: the
+// server's deleteAdapter drops the ownership rows and leaves the tasks), then
+// store.wipe().
+
+import { NinetyError } from "@potem/ninety/client";
+import { sha256Hex } from "../sha256";
+import { FEED_META, type Mirror } from "./feed";
+import { confirmDeletions } from "./gone";
+import { ADAPTER, STATE_META } from "./ids";
+import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
+import { DRY_RUN_DONE_META, syncOutbound, WRITES_GEN_META, writesGen, type OutboundResult } from "./outbound";
+import type { AdapterDeps, AdapterStateName, AdapterStore, ListRef, Mutation, NinetySettings, PotemApi, Writes } from "./ports";
+import { CredentialRevoked, PotemError } from "./potem-api";
+import { errorCode, outcome } from "./results";
+
+export type LifecycleAction = "enable" | "pause" | "resume" | "test_token" | "remove" | "confirm_deletions";
+
+export const DEFAULT_NAME = "Ninety.io";
+const REMOVE_PLAN_META = "remove_plan";
+export const REMOVE_CURSOR_META = "remove_cursor";
+const REPORTED_META = "reported";
+const REMOVE_BATCH = 25;
+const WARNING_MARK = `${ADAPTER}:warning-token`;
+const WARN_DAYS = 14;
+const DAY_MS = 86_400_000;
+
+type Answer = { status: number; body: unknown };
+const ok = (body: unknown): Answer => ({ status: 200, body });
+const invalidState = (state: AdapterStateName): Answer => ({ status: 409, body: { error: "invalid_state", state } });
+
+// --- state ----------------------------------------------------------------------
+
+// core's ADAPTER_STATES; packages/adapters takes only types from core.
+const STATES: readonly AdapterStateName[] = ["off", "enabling", "active", "paused", "error", "removing"];
+const isAdapterStateName = (v: unknown): v is AdapterStateName => typeof v === "string" && (STATES as readonly string[]).includes(v);
+
+export async function localState(store: AdapterStore): Promise<AdapterStateName> {
+  const v = await store.getMeta(STATE_META);
+  return isAdapterStateName(v) ? v : "off";
+}
+
+async function setState(store: AdapterStore, s: AdapterStateName): Promise<void> {
+  await store.putMeta(STATE_META, s);
+}
+
+// The task fields the server marks as kept in step: only fields actually sent.
+function syncedFields(w: Writes): string[] {
+  if (!Array.isArray(w)) return [];
+  const out: string[] = [];
+  if (w.includes("title")) out.push("title");
+  if (w.includes("body")) out.push("body");
+  if (w.includes("due")) out.push("due");
+  if (w.includes("completed")) out.push("status");
+  return out;
+}
+
+// Tells the server the state and synced fields when they changed since the
+// last report. A refusal (409 while the owner's enable runs, or any other)
+// is tried again at the next report; a revoked credential is the caller's.
+async function report(d: AdapterDeps, potem: PotemApi, state: AdapterStateName): Promise<void> {
+  if (state === "enabling") return;
+  const { settings } = await d.store.getSettings();
+  const s = { state, synced_fields: syncedFields(settings.writes) };
+  const key = JSON.stringify(s);
+  if ((await d.store.getMeta(REPORTED_META)) === key) return;
+  try {
+    await potem.reportSelf(s);
+    await d.store.putMeta(REPORTED_META, key);
+  } catch (e) {
+    if (!(e instanceof PotemError)) throw e;
+    d.log("report_self_refused", { state, status: e.status, code: e.code });
+  }
+}
+
+// From an action: a failed report changes nothing the owner asked for.
+async function reportQuietly(d: AdapterDeps, state: AdapterStateName): Promise<void> {
+  const credential = await d.store.getSecret("credential");
+  if (!credential) return;
+  try {
+    await report(d, d.potem(credential), state);
+  } catch (e) {
+    if (!(e instanceof CredentialRevoked)) throw e;
+    d.log("credential_revoked", { during: "report" });
+  }
+}
+
+// --- settings -------------------------------------------------------------------
+
+const writesKey = (w: Writes) => JSON.stringify(Array.isArray(w) ? [...w].sort() : w);
+
+// Saves settings (throws StaleSettings). A change to `writes` starts a new
+// writes generation, which drops any completed dry run; it is written before
+// the settings, so a crash between the two only asks for another dry run.
+export async function saveSettings(store: AdapterStore, s: NinetySettings, rev: number): Promise<number> {
+  const { settings: current } = await store.getSettings();
+  if (writesKey(current.writes) !== writesKey(s.writes)) {
+    await store.putMeta(WRITES_GEN_META, String((await writesGen(store)) + 1));
+    await store.putMeta(DRY_RUN_DONE_META, "");
+  }
+  return store.putSettings(s, rev);
+}
+
+// A dry run finished a full pass since writes last changed, and writes is still dry_run.
+export async function dryRunCompleted(store: AdapterStore): Promise<boolean> {
+  const { settings } = await store.getSettings();
+  if (settings.writes !== "dry_run") return false;
+  return (await store.getMeta(DRY_RUN_DONE_META)) === String(await writesGen(store));
+}
+
+// validateSettings' context, from the store only: never from a request body.
+export async function settingsContext(store: AdapterStore): Promise<{ dryRunCompleted: boolean; currentWrites: Writes }> {
+  return { dryRunCompleted: await dryRunCompleted(store), currentWrites: (await store.getSettings()).settings.writes };
+}
+
+// --- the sync pass --------------------------------------------------------------
+
+// ran false: the state doesn't sync (paused, error, off, removing).
+export interface SyncPassResult {
+  ran: boolean;
+  state: AdapterStateName;
+  inbound?: InboundReport;
+  outbound?: OutboundResult;
+  // Why the pass stopped; the adapter is then in state error.
+  stopped?: InboundReport["stopped"] | OutboundResult["stopped"] | "not_configured";
+}
+
+// One pass while active or enabling: inbound, then outbound, then the
+// token-expiry warning and the report to the server. Anything that stops it
+// leaves the adapter in error, and nothing runs again until the owner acts.
+export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
+  const { store } = d;
+  const state = await localState(store);
+  if (state !== "active" && state !== "enabling") return { ran: false, state };
+  const credential = await store.getSecret("credential");
+  const token = await store.getSecret("token");
+  if (!credential || !token) {
+    await setState(store, "error");
+    return { ran: true, state: "error", stopped: "not_configured" };
+  }
+  const potem = d.potem(credential);
+  const now = d.now();
+  const inbound = await syncInbound({ potem, ninety: d.ninety(token), store, now });
+  for (const o of inbound.overwritten) {
+    const [snapshot, field] = o.split(":");
+    d.log("inbound_overwrote_owner_edit", { snapshot, field });
+  }
+  if (inbound.stopped) return stop(d, potem, token, inbound.stopped, { inbound });
+  const outbound = await syncOutbound({ store, potem, ninety: d.ninety, token, now, log: d.log });
+  if (outbound.stopped) return stop(d, potem, token, outbound.stopped, { inbound, outbound });
+  try {
+    await warnExpiry(d, potem, now);
+    await report(d, potem, state);
+  } catch (e) {
+    if (!(e instanceof CredentialRevoked)) throw e;
+    return stop(d, potem, token, "credential_revoked", { inbound, outbound });
+  }
+  return { ran: true, state, inbound, outbound };
+}
+
+async function stop(
+  d: AdapterDeps,
+  potem: PotemApi,
+  token: string,
+  why: NonNullable<InboundReport["stopped"] | OutboundResult["stopped"]>,
+  parts: { inbound?: InboundReport; outbound?: OutboundResult },
+): Promise<SyncPassResult> {
+  await setState(d.store, "error");
+  d.log("sync_stopped", { reason: why });
+  // The server no longer takes this credential: nothing more is sent to it.
+  if (why !== "credential_revoked") {
+    try {
+      if (why === "token_refused") await warnRefused(d, potem, token);
+      await report(d, potem, "error");
+    } catch (e) {
+      if (!(e instanceof CredentialRevoked)) throw e;
+      d.log("credential_revoked", { during: "stop" });
+    }
+  }
+  return { ran: true, state: "error", ...parts, stopped: why };
+}
+
+// --- token warnings -------------------------------------------------------------
+
+// The first list the settings map that the adapter's feed carries: personal,
+// then each team by id (to-dos, then rocks), then other teams.
+async function firstMappedList(store: AdapterStore, s: NinetySettings): Promise<string | null> {
+  const raw = await store.getMeta(FEED_META);
+  const lists = raw ? (JSON.parse(raw) as Mirror).lists : {};
+  const refs: (ListRef | null)[] = [s.personal.todos];
+  for (const id of Object.keys(s.teams).sort()) refs.push(s.teams[id].todos, s.teams[id].rocks);
+  refs.push(s.unmapped_teams);
+  for (const r of refs) {
+    const sid = await resolveRef(store, r);
+    if (sid && lists[sid]) return sid;
+  }
+  return null;
+}
+
+async function resolveRef(store: AdapterStore, r: ListRef | null): Promise<string | null> {
+  if (r === null) return null;
+  if (typeof r === "string") return r.toLowerCase();
+  const raw = await store.getMeta(newListKey(r.new));
+  const made = raw ? (JSON.parse(raw) as { sid: string | null; made: boolean }) : null;
+  return made?.made && made.sid ? made.sid : null;
+}
+
+// One owned task, with no link, in the first mapped list. Its mark is shared
+// by both warnings, so at most one is open at a time (the server refuses a
+// second as duplicate_link). `key` says what it warns about; each key warns
+// once, recorded once the server has answered. The sid and mutation id are
+// new for each key and stored before sending, so a resend is the same create
+// and a warning after a removal and a new enable isn't answered from the
+// server's record of the old one.
+async function warn(d: AdapterDeps, potem: PotemApi, kind: "refused" | "expiry", key: string, title: string, note: string): Promise<void> {
+  const metaKey = `token_warning:${kind}`;
+  const raw = await d.store.getMeta(metaKey);
+  const stored = raw ? (JSON.parse(raw) as { key: string; sid: string; done: boolean }) : null;
+  if (stored?.key === key && stored.done) return;
+  const sid = stored?.key === key ? stored.sid : crypto.randomUUID();
+  await d.store.putMeta(metaKey, JSON.stringify({ key, sid, done: false }));
+  const { settings } = await d.store.getSettings();
+  const list = await firstMappedList(d.store, settings);
+  if (!list) {
+    d.log("token_warning_no_list", { kind });
+    return;
+  }
+  const m: Mutation = {
+    id: `${ADAPTER}-warning-${sid}`,
+    at: d.now().toISOString(),
+    op: "task.create",
+    sid,
+    fields: { list_id: list, title, body: note, source_external_id: WARNING_MARK, link: null },
+  };
+  const o = outcome((await potem.mutate([m]))[0]);
+  if (!o.ok) {
+    if (!o.rejected) return; // not tried: again next time
+    if (errorCode(o.rejected) !== "duplicate_link") d.log("token_warning_refused", { kind, code: errorCode(o.rejected) });
+  }
+  await d.store.putMeta(metaKey, JSON.stringify({ key, sid, done: true }));
+}
+
+async function warnRefused(d: AdapterDeps, potem: PotemApi, token: string): Promise<void> {
+  // Keyed by the token, so a new token that is refused warns again.
+  const key = sha256Hex(token).slice(0, 16);
+  await warn(d, potem, "refused", key, "Ninety sync stopped: the token was refused", "Paste a new Ninety API token in the Ninety settings.");
+}
+
+async function warnExpiry(d: AdapterDeps, potem: PotemApi, now: Date): Promise<void> {
+  const { settings } = await d.store.getSettings();
+  const expires = settings.token_expires;
+  if (!expires) return;
+  const at = Date.parse(`${expires}T00:00:00.000Z`);
+  if (Number.isNaN(at) || now.getTime() < at - WARN_DAYS * DAY_MS) return;
+  await warn(d, potem, "expiry", expires, `Ninety token expires on ${expires}`, "Create a new Ninety API token and paste it in the Ninety settings.");
+}
+
+// --- removal --------------------------------------------------------------------
+
+interface RemovePlan {
+  // In each mutation id, so a later removal (after a new enable) isn't
+  // answered from the server's record of this one.
+  run: string;
+  tasks: string[];
+  lists: string[];
+}
+
+// What removal deletes, read now: the tasks the feed shows as the adapter's,
+// and the lists it made that the feed still carries.
+async function removePlan(store: AdapterStore, potem: PotemApi): Promise<RemovePlan> {
+  const tasks = new Set<string>();
+  const lists = new Set<string>();
+  let cursor: string | null = null;
+  for (let resets = 0; ; ) {
+    const page = await potem.changes(cursor);
+    if ("reset" in page) {
+      if (++resets > 2) throw new PotemError(410, "cursor_reset_loop");
+      cursor = null;
+      tasks.clear();
+      lists.clear();
+      continue;
+    }
+    for (const c of page.changes) {
+      const sid = c.id.toLowerCase();
+      if (c.kind === "task") {
+        if (!c.deleted && c.data.source?.adapter === ADAPTER) tasks.add(sid);
+        else tasks.delete(sid);
+      } else if (c.kind === "list") {
+        if (c.deleted) lists.delete(sid);
+        else lists.add(sid);
+      }
+    }
+    cursor = page.cursor;
+    if (!page.has_more) break;
+  }
+  const made = new Set<string>(JSON.parse((await store.getMeta(CREATED_LISTS_META)) || "[]") as string[]);
+  const { settings } = await store.getSettings();
+  const refs: (ListRef | null)[] = [settings.personal.todos, settings.unmapped_teams, ...Object.values(settings.teams).flatMap((t) => [t.todos, t.rocks])];
+  for (const r of refs) if (r !== null && typeof r === "object") {
+    const sid = await resolveRef(store, r);
+    if (sid) made.add(sid);
+  }
+  return { run: crypto.randomUUID().slice(0, 8), tasks: [...tasks].sort(), lists: [...made].filter((l) => lists.has(l)).sort() };
+}
+
+async function flagAll(store: AdapterStore): Promise<void> {
+  for (const s of await store.snapshots()) if (s.state !== "deleted_by_adapter") await store.putSnapshot({ ...s, state: "deleted_by_adapter" });
+}
+
+// One batch of the removal: "more" while anything is left, "done" once the
+// server has been told and the adapter's state is wiped.
+export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
+  const { store } = d;
+  if ((await localState(store)) !== "removing") return "done";
+  const credential = await store.getSecret("credential");
+  if (!credential) {
+    // Never enabled: nothing on the server is the adapter's.
+    await store.wipe();
+    return "done";
+  }
+  const potem = d.potem(credential);
+  try {
+    await flagAll(store);
+    let plan = JSON.parse((await store.getMeta(REMOVE_PLAN_META)) || "null") as RemovePlan | null;
+    if (!plan) {
+      plan = await removePlan(store, potem);
+      await store.putMeta(REMOVE_PLAN_META, JSON.stringify(plan));
+      await store.putMeta(REMOVE_CURSOR_META, "0");
+    }
+    const run = plan.run;
+    const items = [...plan.tasks.map((sid) => ({ kind: "task" as const, sid })), ...plan.lists.map((sid) => ({ kind: "list" as const, sid }))];
+    const at = Number(await store.getMeta(REMOVE_CURSOR_META)) || 0;
+    if (at < items.length) {
+      // Tasks and lists never share a batch: a list goes only once its tasks have.
+      const batch = items.slice(at, at + REMOVE_BATCH).filter((i) => i.kind === items[at].kind);
+      const mutations: Mutation[] = batch.map((i) => ({ id: `${ADAPTER}-remove-${run}-${i.kind}-${i.sid}`, at: d.now().toISOString(), op: `${i.kind}.delete`, sid: i.sid, fields: {} }));
+      const results = new Map((await potem.mutate(mutations)).map((r) => [r.id, r]));
+      let done = 0;
+      for (const m of mutations) {
+        const o = outcome(results.get(m.id));
+        // Not tried: this one and the rest go again next step.
+        if (!o.ok) {
+          if (!o.rejected) break;
+          // Refused for good (already gone, or a list the server keeps): it stays.
+          d.log("remove_refused", { op: m.op, sid: m.sid, code: errorCode(o.rejected) });
+        }
+        done++;
+      }
+      if (done === 0) throw new PotemError(503, "remove_not_applied");
+      await store.putMeta(REMOVE_CURSOR_META, String(at + done));
+      return "more";
+    }
+    // After the tasks: the server's deleteAdapter drops their ownership rows.
+    await potem.reportSelf({ state: "off", synced_fields: [], removed: true });
+    await store.wipe();
+    d.log("removed", { tasks: plan.tasks.length, lists: plan.lists.length });
+    return "done";
+  } catch (e) {
+    if (!(e instanceof CredentialRevoked)) throw e;
+    // The server forgot the adapter already (a server-only remove): its
+    // tasks are no longer the adapter's to delete. The owner asked for this
+    // removal, so the adapter's own state goes.
+    d.log("removed", { credential_revoked: true });
+    await store.wipe();
+    return "done";
+  }
+}
+
+// --- actions --------------------------------------------------------------------
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// `extra.credential`: enable's new adapter credential, which the relay
+// receives from the server (Task 18).
+export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDeps, extra: { credential?: string } = {}): Promise<Answer> {
+  const { store } = d;
+  const state = await localState(store);
+  switch (a) {
+    case "enable": {
+      if (state !== "off" && state !== "error") return invalidState(state);
+      if (extra.credential) await store.putSecret("credential", extra.credential);
+      await setState(store, "enabling");
+      return ok({ state: "enabling" });
+    }
+    case "pause": {
+      if (state !== "active" && state !== "error") return invalidState(state);
+      await setState(store, "paused");
+      await reportQuietly(d, "paused");
+      return ok({ state: "paused" });
+    }
+    case "resume": {
+      // The next pass compares Ninety and Potem with the snapshots as usual,
+      // so changes made on either side while paused apply by the normal rules.
+      if (state !== "paused") return invalidState(state);
+      await setState(store, "active");
+      await reportQuietly(d, "active");
+      return ok({ state: "active" });
+    }
+    case "test_token": {
+      const token = await store.getSecret("token");
+      if (!token) return { status: 422, body: { error: "token_missing" } };
+      try {
+        const teams = await d.ninety(token).teams();
+        return ok({ ok: true, teams: teams.length });
+      } catch (e) {
+        if (!(e instanceof NinetyError)) throw e;
+        if (e.code === "unauthorized") return { status: 422, body: { error: "token_refused" } };
+        return { status: 422, body: { error: `ninety_${e.code}` } };
+      }
+    }
+    case "confirm_deletions": {
+      const count = isObject(body) ? body.count : undefined;
+      if (typeof count !== "number" || !Number.isInteger(count)) return { status: 422, body: { error: "confirmation_mismatch" } };
+      const r = await confirmDeletions(store, count);
+      if ("error" in r) {
+        const { status, ...rest } = r;
+        return { status, body: rest };
+      }
+      // The held pass runs at the next tick.
+      if (state === "error") {
+        await setState(store, "active");
+        await reportQuietly(d, "active");
+      }
+      return ok({ state: state === "error" ? "active" : state });
+    }
+    case "remove":
+      return remove(body, d, state);
+    default:
+      return { status: 422, body: { error: "unknown_action" } };
+  }
+}
+
+async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName): Promise<Answer> {
+  const { store } = d;
+  if (state === "removing") return ok({ state: "removing" });
+  const b = isObject(body) ? body : {};
+  const credential = await store.getSecret("credential");
+  let plan: RemovePlan | null = null;
+  if (credential) {
+    try {
+      plan = await removePlan(store, d.potem(credential));
+    } catch (e) {
+      if (!(e instanceof CredentialRevoked) && !(e instanceof PotemError)) throw e;
+      // The server forgot the adapter, or can't answer: nothing to count now.
+    }
+  }
+  const preview = { tasks: plan?.tasks.length ?? 0, lists: plan?.lists.length ?? 0 };
+  if (!Object.hasOwn(b, "confirm")) return ok({ preview });
+  if (b.confirm !== (d.name ?? DEFAULT_NAME)) return { status: 422, body: { error: "confirmation_mismatch", preview } };
+  await setState(store, "removing");
+  await flagAll(store);
+  // Without a plan (the server didn't answer), removeStep reads one.
+  await store.putMeta(REMOVE_PLAN_META, plan ? JSON.stringify(plan) : "");
+  await store.putMeta(REMOVE_CURSOR_META, "0");
+  await reportQuietly(d, "removing");
+  d.log("remove_started", preview);
+  return ok({ state: "removing", preview });
+}
