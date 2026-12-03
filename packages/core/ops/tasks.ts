@@ -7,7 +7,9 @@ import { createChecklistItem, createLinkedResource, getFileAttachment, getTaskWi
 import { loadAttachmentConfig, loadLinkRules } from "../config/loader";
 import { runLinkRules, type LinkRuleMatch } from "../config/link-rules-engine";
 import { refusesExternalId } from "../adapters/mark";
-import { parseAdapters } from "../adapters/registry";
+import { adapterNames, parseAdapters } from "../adapters/registry";
+import { composeGraphBody, cutGraphBody } from "../adapters/comments-body";
+import type { SourceComment } from "../adapters/comments";
 import type { AppEnv } from "../ports";
 import { attachFile, bytesFromBase64, PER_FILE_MAX_BYTES } from "../upload/graph-upload";
 import { toGraphDate, toGraphDateTime } from "../util/dates";
@@ -193,7 +195,12 @@ export function createTask(
     const dates = graphDateFields(ctx.env.TIMEZONE, input);
     if (!dates.ok) return dates;
     const graphBody: Record<string, unknown> = { title: input.title, ...dates.value };
-    if (input.body !== undefined) graphBody.body = { content: input.body, contentType: input.body_type ?? "text" };
+    if (input.body !== undefined) {
+      // An adapter's task has no comments yet; composing escapes any line
+      // that would read as the separator when the body comes back.
+      const content = input.source && input.body_type !== "html" ? composeGraphBody(input.body, "", []) : input.body;
+      graphBody.body = { content, contentType: input.body_type ?? "text" };
+    }
     if (input.importance !== undefined) graphBody.importance = input.importance;
     if (input.status !== undefined) graphBody.status = input.status;
     if (input.isReminderOn !== undefined) graphBody.isReminderOn = input.isReminderOn;
@@ -329,7 +336,44 @@ export type UpdateTaskInput = {
   recurrence?: TodoTask["recurrence"] | null;
   // ETag from a prior read; sent as If-Match.
   if_match?: string;
+  // An adapter's new comments for its task (capped, as they will be stored),
+  // to write into the Graph body. Graph mode only (sync/executor.ts).
+  source_comments?: SourceComment[];
 };
+
+// The Graph body an update writes. A task an adapter owns keeps its comments
+// in the body below a separator (adapters/comments-body.ts), so a new
+// description goes in with the stored comments, and new comments go in with
+// the description Graph holds now: read under the lease and cut, so an edit
+// the owner made in To Do that delta hasn't brought yet is kept. When that
+// body can't be cut, comments alone write nothing (`unchanged` is the task
+// as read). An HTML body is written as sent, without the comments. Every
+// other task gets the body as sent.
+type GraphBody = { content: string; contentType: string };
+async function graphBodyFor(
+  ctx: OpsContext,
+  input: UpdateTaskInput,
+  url: string,
+): Promise<ToolResult<{ body?: GraphBody; unchanged?: TodoTask }>> {
+  const plain = input.body === undefined ? {} : { body: { content: input.body, contentType: input.body_type ?? "text" } };
+  if (input.body === undefined && input.source_comments === undefined) return ok({});
+  if (input.body_type === "html") return ok(plain);
+  const owned = await ctx.index.ownedTaskSource(input.task_id);
+  if (!owned) return ok(plain);
+  const name = adapterNames(ctx.env.ADAPTERS)[owned.adapter_id] ?? owned.adapter_id;
+  const comments = input.source_comments ?? owned.comments;
+  if (input.body !== undefined) return ok({ body: { content: composeGraphBody(input.body, name, comments), contentType: "text" } });
+  let current: TodoTask;
+  try {
+    current = await ctx.graph.getJson(url, TodoTaskSchema);
+  } catch (e) {
+    if (isGraphNotFound(e)) return err("task_not_found", { list_id: input.list_id, task_id: input.task_id });
+    throw e;
+  }
+  const cut = cutGraphBody(current.body?.content ?? "");
+  if ("unreadable" in cut) return ok({ unchanged: current });
+  return ok({ body: { content: composeGraphBody(cut.description, name, comments), contentType: "text" } });
+}
 
 // The day a task's completion is stamped on, as Graph returns it.
 const completedDay = (t: TodoTask): string | null => t.completedDateTime?.dateTime?.slice(0, 10) ?? null;
@@ -349,7 +393,9 @@ export function updateTask(
     if (!dates.ok) return dates;
     const graphBody: Record<string, unknown> = { ...dates.value };
     if (input.title !== undefined) graphBody.title = input.title;
-    if (input.body !== undefined) graphBody.body = { content: input.body, contentType: input.body_type ?? "text" };
+    const body = await graphBodyFor(ctx, input, url);
+    if (!body.ok) return body;
+    if (body.value.body) graphBody.body = body.value.body;
     // completed_date stays a UTC date: converting local midnight to UTC would
     // move the date back a day for any zone east of UTC.
     if (completed_date !== undefined) {
@@ -407,6 +453,13 @@ export function updateTask(
       }
     }
 
+    // Only comments were to be written, into a body the server can't cut:
+    // the body is left as it is.
+    const unchanged = body.value.unchanged;
+    if (Object.keys(graphBody).length === 0 && unchanged) {
+      await upsertTask(ctx, unchanged, list_id);
+      return ok({ list_id, task: unchanged });
+    }
     let task: TodoTask;
     try {
       task = await ctx.graph.patchJson(url, graphBody, TodoTaskSchema, { ifMatch: mainIfMatch });

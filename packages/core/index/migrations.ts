@@ -805,6 +805,36 @@ const MIGRATIONS: Migration[] = [
       if (!cols.includes("adapter_id")) sql.exec("ALTER TABLE sync_log ADD COLUMN adapter_id TEXT");
     },
   },
+  {
+    version: 17,
+    apply: (sql) => {
+      // Every task's log row names the adapter that owns the task when it is
+      // logged, so a deletion still reaches the adapter's feed. One trigger
+      // on the log covers every writer of it (the task triggers and the
+      // explicit inserts alike).
+      sql.exec(`
+        CREATE TRIGGER IF NOT EXISTS sync_log_task_adapter AFTER INSERT ON sync_log
+        WHEN new.kind = 'task'
+        BEGIN
+          UPDATE sync_log SET adapter_id = (SELECT adapter_id FROM task_source WHERE task_sid = new.sid)
+           WHERE seq = new.seq;
+        END
+      `);
+      // The Graph body came back with the comments separator somewhere the
+      // server can't cut it (adapters/comments-body.ts); the description kept
+      // is the last one read.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(task_source)").toArray().map((c) => c.name);
+      if (!cols.includes("body_unreadable")) sql.exec("ALTER TABLE task_source ADD COLUMN body_unreadable INTEGER NOT NULL DEFAULT 0");
+      // Bumped whenever an adapter's scope changes. Its feed cursors carry the
+      // generation they were issued under; an older one answers 410.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS adapter_scope_gen (
+          adapter_id TEXT PRIMARY KEY,
+          gen        INTEGER NOT NULL
+        )
+      `);
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in

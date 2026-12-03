@@ -10,13 +10,13 @@
 import type { SqlDb, SqlValue } from "../ports";
 import type {
   FeedScope, FeedStep, FeedLink, FeedAttachment, FeedTask, FeedList, FeedListGroup, FeedThemeImage,
-  SmartList, ImageStyle, SmartListTheme, FeedAppSettings, FeedKind, FeedChange, FeedResult,
+  SmartList, ImageStyle, SmartListTheme, FeedAppSettings, FeedKind, FeedChange, FeedResult, FeedComment, FeedSource,
 } from "./feed-types";
 import { SMART_LISTS } from "./feed-types";
 
 export type {
   FeedScope, FeedStep, FeedLink, FeedAttachment, FeedTask, FeedList, FeedListGroup, FeedThemeImage,
-  SmartList, ImageStyle, SmartListTheme, FeedAppSettings, FeedKind, FeedChange, FeedPage, FeedResult,
+  SmartList, ImageStyle, SmartListTheme, FeedAppSettings, FeedKind, FeedChange, FeedPage, FeedResult, FeedComment, FeedSource,
 } from "./feed-types";
 export { SMART_LISTS } from "./feed-types";
 // The wire types live in ./feed-types and are re-exported here, so server code
@@ -43,13 +43,17 @@ export function currentCursor(sql: SqlDb): string {
 
 // Parses "<epoch>.<seq>", or "<epoch>.<seq>.f<start>" while a full sync is
 // still paging (<start>: the top of the log when the walk began); "", "0" and
-// undefined start a full sync. Clients treat the cursor as opaque.
+// undefined start a full sync. An adapter's cursor ends ".g<gen>": the
+// generation of its scope it was issued under. Clients treat the cursor as
+// opaque.
 export function parseCursor(
   raw: string | null | undefined,
-): { epoch: string; seq: number; walkStart: number | null } | null | "bad" {
+): { epoch: string; seq: number; walkStart: number | null; gen: number | null } | null | "bad" {
   if (raw == null || raw === "" || raw === "0") return null;
-  const m = /^([0-9a-f]{1,32})\.(\d{1,15})(?:\.f(\d{1,15}))?$/.exec(raw);
-  return m ? { epoch: m[1], seq: Number(m[2]), walkStart: m[3] === undefined ? null : Number(m[3]) } : "bad";
+  const m = /^([0-9a-f]{1,32})\.(\d{1,15})(?:\.f(\d{1,15}))?(?:\.g(\d{1,15}))?$/.exec(raw);
+  return m
+    ? { epoch: m[1], seq: Number(m[2]), walkStart: m[3] === undefined ? null : Number(m[3]), gen: m[4] === undefined ? null : Number(m[4]) }
+    : "bad";
 }
 
 const iso = (ms: number | null): string | null => (ms == null ? null : new Date(ms).toISOString());
@@ -115,10 +119,19 @@ function inPlaceholders(n: number): string {
   return Array.from({ length: n }, () => "?").join(",");
 }
 
+// Adapter ids to their display names (ADAPTERS), for a task's `source.name`.
+// An adapter missing here is named by its id.
+export type AdapterNames = Record<string, string>;
+
 // Builds FeedTask payloads for a set of task Graph IDs (a page's worth), with
 // their steps, links and attachments, every reference translated to a sid.
 // Tasks whose row is gone are absent from the result.
-export function buildTasks(sql: SqlDb, taskIds: string[], timeZone: string): Map<string, { data: FeedTask; field_clock: Record<string, number> }> {
+export function buildTasks(
+  sql: SqlDb,
+  taskIds: string[],
+  timeZone: string,
+  names: AdapterNames = {},
+): Map<string, { data: FeedTask; field_clock: Record<string, number> }> {
   const out = new Map<string, { data: FeedTask; field_clock: Record<string, number> }>();
   if (taskIds.length === 0) return out;
   const tasks: Row[] = [];
@@ -201,6 +214,7 @@ export function buildTasks(sql: SqlDb, taskIds: string[], timeZone: string): Map
 
   const clocks = new Map<string, Record<string, number>>();
   const sids = [...taskSids.values()];
+  const sources = taskSources(sql, sids);
   for (let i = 0; i < sids.length; i += IN_CHUNK) {
     const chunk = sids.slice(i, i + IN_CHUNK);
     const rows = sql
@@ -241,11 +255,48 @@ export function buildTasks(sql: SqlDb, taskIds: string[], timeZone: string): Map
         steps: stepsBy.get(id) ?? [],
         links: linksBy.get(id) ?? [],
         attachments: attsBy.get(id) ?? [],
+        source: sid ? feedSource(sources.get(sid), linksBy.get(id) ?? [], names) : null,
       },
       field_clock: (sid && clocks.get(sid)) || {},
     });
   }
   return out;
+}
+
+type SourceRow = { task_sid: string; adapter_id: string; external_id: string; comments: string; comments_dropped: number; body_unreadable: number };
+
+// The task_source rows of these task sids.
+function taskSources(sql: SqlDb, sids: string[]): Map<string, SourceRow> {
+  const out = new Map<string, SourceRow>();
+  for (let i = 0; i < sids.length; i += IN_CHUNK) {
+    const chunk = sids.slice(i, i + IN_CHUNK);
+    const rows = sql
+      .exec<SourceRow>(
+        `SELECT task_sid, adapter_id, external_id, comments, comments_dropped, body_unreadable
+           FROM task_source WHERE task_sid IN (${inPlaceholders(chunk.length)})`,
+        ...chunk,
+      )
+      .toArray();
+    for (const r of rows) out.set(r.task_sid, r);
+  }
+  return out;
+}
+
+// A task's `source`: only from its task_source row. The URL is the task's
+// link carrying the row's mark, when there is one and it is http(s).
+function feedSource(row: SourceRow | undefined, links: FeedLink[], names: AdapterNames): FeedSource | null {
+  if (!row) return null;
+  const mark = `${row.adapter_id}:${row.external_id}`;
+  const url = links.find((l) => l.external_id === mark)?.url ?? null;
+  return {
+    adapter: row.adapter_id,
+    external_id: row.external_id,
+    url: url !== null && /^https?:\/\//i.test(url) ? url : null,
+    name: names[row.adapter_id] ?? row.adapter_id,
+    comments: parseJson<FeedComment[]>(row.comments, []),
+    comments_dropped: row.comments_dropped,
+    body_unreadable: row.body_unreadable === 1,
+  };
 }
 
 function buildLists(sql: SqlDb, listIds: string[]): Map<string, FeedList> {
@@ -344,24 +395,52 @@ export function appSettingsData(sql: SqlDb): FeedAppSettings {
 // filter (IndexCore #runChecklistScanBatch) so this can reach zero: flagged
 // email is never scanned, and a reference list's completed tasks aren't
 // either (section 1.2).
-export function backfillRemaining(sql: SqlDb): number {
+// For an adapter, only the tasks its feed carries are counted.
+export function backfillRemaining(sql: SqlDb, adapterId?: string): number {
+  const visible = adapterId === undefined ? "" : `AND (${ADAPTER_SEES_LIST("t.list_id")} OR ${ADAPTER_OWNS_TASK("t.task_id")})`;
   return sql
     .exec<{ n: number }>(
       `SELECT count(*) n FROM tasks t JOIN lists l ON l.list_id = t.list_id
        WHERE t.checklist_synced_at IS NULL AND (l.wellknown IS NULL OR l.wellknown <> 'flaggedEmails')
-         AND NOT (l.sync IS 'reference' AND t.status = 'completed')`,
+         AND NOT (l.sync IS 'reference' AND t.status = 'completed') ${visible}`,
+      ...(adapterId === undefined ? [] : [adapterId, adapterId]),
     )
     .one().n;
 }
 
+// SQL for "this list (Graph ID) is in the adapter's scope" and "the adapter
+// owns this task (Graph ID)"; each binds the adapter id once.
+const ADAPTER_SEES_LIST = (listCol: string) =>
+  `(SELECT lower(sid) FROM entity_map WHERE kind = 'list' AND graph_id = ${listCol})
+     IN (SELECT list_sid FROM adapter_scopes WHERE adapter_id = ?)`;
+const ADAPTER_OWNS_TASK = (taskCol: string) =>
+  `EXISTS (SELECT 1 FROM entity_map m JOIN task_source s ON s.task_sid = m.sid
+            WHERE m.kind = 'task' AND m.graph_id = ${taskCol} AND s.adapter_id = ?)`;
+
+// An adapter's view of the feed: which adapter, and the generation of its
+// scope (IndexCore.adapterScopeGeneration).
+export interface FeedAdapter {
+  id: string;
+  gen: number;
+}
+
+// An adapter's feed (opts.adapter) carries only the lists in its scope, the
+// tasks logged in those lists, and the tasks it owned when they were logged
+// (sync_log.adapter_id, so a deletion or a move out of scope reaches it too).
+// No list group, theme image or app settings. A change of its scope moves the
+// generation, and a cursor of another generation is cursor_reset: the
+// adapter starts over and sees what the new scope holds.
 export function changesSince(
   sql: SqlDb,
-  opts: { cursor?: string | null; limit?: number; scope?: string; now?: number; timeZone?: string },
+  opts: { cursor?: string | null; limit?: number; scope?: string; now?: number; timeZone?: string; names?: AdapterNames; adapter?: FeedAdapter },
 ): FeedResult {
   const scope = (opts.scope ?? "all") as FeedScope;
   if (scope !== "all" && scope !== "active") return { ok: false, error: "bad_scope" };
   const parsed = parseCursor(opts.cursor);
   if (parsed === "bad") return { ok: false, error: "bad_cursor" };
+  const adapter = opts.adapter;
+  // Only an adapter's feed issues a generation.
+  if (parsed && !adapter && parsed.gen !== null) return { ok: false, error: "bad_cursor" };
   const epoch = readEpoch(sql);
   const top = maxSeq(sql);
   let from = 0;
@@ -369,6 +448,7 @@ export function changesSince(
     // Another epoch, or a position the log never reached (the database was
     // restored to an earlier point): the client starts over.
     if (parsed.epoch !== epoch || parsed.seq > top) return { ok: false, error: "cursor_reset" };
+    if (adapter && parsed.gen !== adapter.gen) return { ok: false, error: "cursor_reset" };
     // Retention (section 3.4) isn't built: nothing is pruned, so no cursor is
     // too old yet. When it is, a cursor below min_cursor returns cursor_expired.
     from = parsed.seq;
@@ -396,6 +476,11 @@ export function changesSince(
       : "0";
   const where: string[] = ["l.seq > ?"];
   const params: SqlValue[] = scope === "active" ? [cutoff, from] : [from];
+  if (adapter) {
+    where.push(`((l.kind = 'list' AND lower(l.sid) IN (SELECT list_sid FROM adapter_scopes WHERE adapter_id = ?))
+      OR (l.kind = 'task' AND (l.adapter_id = ? OR lower(l.list_sid) IN (SELECT list_sid FROM adapter_scopes WHERE adapter_id = ?))))`);
+    params.push(adapter.id, adapter.id, adapter.id);
+  }
   if (walk) {
     if (scope === "active") {
       where.push(`(l.seq > ? OR (l.deleted = 0 AND NOT ${outExpr}))`);
@@ -435,7 +520,7 @@ export function changesSince(
     }
   }
   const live = (r: (typeof rows)[number]) => r.deleted === 0 && !r.out && !!r.graph_id;
-  const taskData = buildTasks(sql, pageRows.filter((r) => r.kind === "task" && live(r)).map((r) => r.graph_id!), timeZone);
+  const taskData = buildTasks(sql, pageRows.filter((r) => r.kind === "task" && live(r)).map((r) => r.graph_id!), timeZone, opts.names);
   const listData = buildLists(sql, pageRows.filter((r) => r.kind === "list" && live(r)).map((r) => r.graph_id!));
   const groupData = buildGroups(sql, pageRows.filter((r) => r.kind === "list_group" && live(r)).map((r) => r.graph_id!));
   const imageData = buildThemeImages(sql, pageRows.filter((r) => r.kind === "theme_image" && live(r)).map((r) => r.graph_id!));
@@ -481,22 +566,27 @@ export function changesSince(
   return {
     ok: true,
     page: {
-      cursor: `${epoch}.${cursorSeq}${walk && hasMore ? `.f${walkStart}` : ""}`,
+      cursor: `${epoch}.${cursorSeq}${walk && hasMore ? `.f${walkStart}` : ""}${adapter ? `.g${adapter.gen}` : ""}`,
       has_more: hasMore,
       changes,
-      backfill: { remaining: backfillRemaining(sql) },
+      backfill: { remaining: backfillRemaining(sql, adapter?.id) },
     },
   };
 }
 
 // One task by sid, for GET /api/v1/tasks/{sid}: a search hit or a link to a
 // task outside the device's scope.
-export function taskBySid(sql: SqlDb, sid: string, timeZone: string): { id: string; data: FeedTask; field_clock: Record<string, number> } | null {
+export function taskBySid(
+  sql: SqlDb,
+  sid: string,
+  timeZone: string,
+  names: AdapterNames = {},
+): { id: string; data: FeedTask; field_clock: Record<string, number> } | null {
   const m = sql
     .exec<{ graph_id: string | null }>("SELECT graph_id FROM entity_map WHERE kind = 'task' AND sid = ?", sid)
     .toArray()[0];
   if (!m?.graph_id) return null;
-  const t = buildTasks(sql, [m.graph_id], timeZone).get(m.graph_id);
+  const t = buildTasks(sql, [m.graph_id], timeZone, names).get(m.graph_id);
   return t ? { id: sid, ...t } : null;
 }
 

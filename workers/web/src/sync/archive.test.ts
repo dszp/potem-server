@@ -25,6 +25,7 @@ function taskData(over: Partial<FeedTask> = {}): FeedTask {
     steps: [],
     links: [],
     attachments: [],
+    source: null,
     ...over,
   };
 }

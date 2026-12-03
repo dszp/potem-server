@@ -96,6 +96,7 @@ function newTask(m: Mutation, ctx: OverlayContext): MirrorTask {
     steps: [],
     links: [],
     attachments: [],
+    source: null,
   };
   return withFields(blank, { status: "notStarted", ...f }, ctx.today);
 }

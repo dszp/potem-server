@@ -66,3 +66,15 @@ export function parseAdapters(raw: string | undefined): AdapterEntry[] {
     return { id, name: name as string, icon: icon as string, linkPattern };
   });
 }
+
+// Adapter ids to display names, for a task's `source.name`. A value that
+// doesn't parse names none (each adapter is then named by its id): a bad
+// ADAPTERS fails the adapter paths, not the owner's feed.
+export function adapterNames(raw: string | undefined): Record<string, string> {
+  try {
+    return Object.fromEntries(parseAdapters(raw).map((a) => [a.id, a.name]));
+  } catch (e) {
+    if (e instanceof AdaptersConfigError) return {};
+    throw e;
+  }
+}

@@ -49,7 +49,7 @@ import {
 } from "../ops/tasks";
 import { parseMark } from "../adapters/mark";
 import type { AdapterEntry } from "../adapters/registry";
-import { parseSourceComments } from "../adapters/comments";
+import { capComments, parseSourceComments } from "../adapters/comments";
 import { WriteBusyError } from "../ops/write-lease";
 import { attachmentBlobKey, THEME_IMAGE_ID, themeImageBlobKey } from "../blobs";
 import type { ImageStyle, SmartList, SmartListTheme } from "../index/change-feed";
@@ -575,7 +575,10 @@ function adapterSource(adapter: AdapterEntry, fields: Record<string, unknown>): 
 // ownership). Status: only `completed`, which first remembers the status it
 // replaces, and `reopen`, which puts that status back (else notStarted) and
 // changes nothing on a task that isn't completed, so the owner's inProgress or
-// waitingOnOthers stays. `source_comments` is stored beside the task.
+// waitingOnOthers stays. `source_comments` is stored beside the task and, in
+// Graph mode, written into the task's body (ops/tasks.ts graphBodyFor) when
+// it changed: Graph first, so a failed write leaves the stored list as it was
+// and the adapter's retry writes both.
 async function adapterTaskUpdate(ctx: OpsContext, input: ExecInput, list_id: string): Promise<ExecOutcome> {
   const graphId = input.graphId ?? "";
   const { source_comments, status, ...rest } = input.fields;
@@ -596,11 +599,18 @@ async function adapterTaskUpdate(ctx: OpsContext, input: ExecInput, list_id: str
       reopened = true;
     }
   }
-  if (Object.keys(t).length > 0) {
-    let r = await updateTask(ctx, { list_id, task_id: graphId, ...t });
+  let toGraph: Pick<UpdateTaskInput, "source_comments"> = {};
+  if (comments !== undefined && ctx.source !== "standalone") {
+    const { kept, dropped } = capComments(comments);
+    const stored = await ctx.index.taskSource(input.sid);
+    const changed = !stored || JSON.stringify(stored.comments) !== JSON.stringify(kept) || stored.comments_dropped !== dropped;
+    if (changed) toGraph = { source_comments: kept };
+  }
+  if (Object.keys(t).length > 0 || toGraph.source_comments) {
+    let r = await updateTask(ctx, { list_id, task_id: graphId, ...t, ...toGraph });
     if (ctx.source !== "standalone" && !r.ok && r.reason === "recurring_completion_unsupported") {
       const { completed_date: _dropped, ...without } = t;
-      r = await updateTask(ctx, { list_id, task_id: graphId, ...without, status: without.status ?? "completed" });
+      r = await updateTask(ctx, { list_id, task_id: graphId, ...without, ...toGraph, status: without.status ?? "completed" });
     }
     if (!r.ok) return rejected(r.reason);
   }

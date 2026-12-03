@@ -82,7 +82,7 @@ function showcase(today: string): FeedChange[] {
     reminder: { on: false, at: null }, completed_at: null, recurrence: null,
     created_at: `${day(-3)}T15:04:05Z`, modified_at: `${day(-1)}T15:04:05Z`,
     my_day: { committed_day: null, committed_order: null, postponed_day: null },
-    subresources_complete: true, steps: [], links: [], attachments: [], body: null, due: null,
+    subresources_complete: true, steps: [], links: [], attachments: [], source: null, body: null, due: null,
   } satisfies Omit<FeedTask, "title" | "order">;
   // Order keys are instants (later nearer the top), as the server's are: on
   // today's date, above the generated tasks, which start in 2025.
@@ -181,7 +181,7 @@ function oldTasks(today: string): FeedChange[] {
       reminder: { on: false, at: null }, completed_at: `${day(120 + n)}T15:00:00Z`, recurrence: null,
       created_at: `${day(200 + n)}T15:00:00Z`, modified_at: `${day(120 + n)}T15:00:00Z`, order: `${day(120 + n)}T15:00:00.0000000Z`,
       my_day: { committed_day: null, committed_order: null, postponed_day: null },
-      subresources_complete: true, steps: [], links: [], attachments: [], body: null, ...over,
+      subresources_complete: true, steps: [], links: [], attachments: [], source: null, body: null, ...over,
     },
   });
   return [
@@ -257,7 +257,7 @@ function applyMutation(
         due: null, start: null, reminder: { on: false, at: null }, completed_at: null, recurrence: null,
         created_at: now, modified_at: now, order: orderBetween(null, null, new Date()),
         my_day: { committed_day: null, committed_order: null, postponed_day: null },
-        subresources_complete: true, steps: [], links: [], attachments: [],
+        subresources_complete: true, steps: [], links: [], attachments: [], source: null,
         ...(pick(TASK_FIELDS) as Partial<FeedTask>),
       }),
     };

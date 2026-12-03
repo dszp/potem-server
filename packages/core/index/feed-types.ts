@@ -25,6 +25,30 @@ export interface FeedAttachment {
   size: number | null;
   content_type: string | null;
 }
+// An adapter's comment on a task it owns (section 5.7). Plain text, never HTML.
+export interface FeedComment {
+  author: string;
+  // ISO 8601.
+  at: string;
+  edited_at: string | null;
+  text: string;
+}
+// The adapter that owns a task (section 4.2, `source`), from the server's
+// ownership row only: a link that merely looks like a mark gives null.
+export interface FeedSource {
+  adapter: string;
+  // The upstream id, without the adapter's prefix.
+  external_id: string;
+  // The task's marked link's URL (http or https), or null when it has none.
+  url: string | null;
+  // The adapter's display name, or its id when it is no longer configured.
+  name: string;
+  comments: FeedComment[];
+  comments_dropped: number;
+  // The note in To Do carried the comments separator somewhere the server
+  // can't cut it; `body` is the last description the server could read.
+  body_unreadable: boolean;
+}
 export interface FeedTask {
   list_id: string | null;
   title: string;
@@ -48,6 +72,7 @@ export interface FeedTask {
   steps: FeedStep[];
   links: FeedLink[];
   attachments: FeedAttachment[];
+  source: FeedSource | null;
 }
 export interface FeedList {
   name: string | null;

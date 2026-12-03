@@ -8,7 +8,7 @@ import { stateStore } from "../src/hosts/node/state-store";
 import { buildNodeEnv, type NodeEnv } from "../src/hosts/node/env";
 import { createHandler } from "../src/hosts/node/http";
 import { IndexCore } from "@potem/core/index/index-core";
-import { runAdapterApiChecks, runAdapterChecks, runAdapterScopeRuleChecks, runAdapterWriteChecks } from "../test/_adapter-checks";
+import { runAdapterApiChecks, runAdapterChecks, runAdapterFeedChecks, runAdapterScopeRuleChecks, runAdapterWriteChecks } from "../test/_adapter-checks";
 import { ORIGIN } from "./_oauth-client";
 
 afterEach(() => {
@@ -101,6 +101,28 @@ describe("the adapter entry and the public /api/v1 (node)", () => {
       return h;
     };
     const r = await runAdapterWriteChecks({
+      env,
+      publicFetch: (e, req) => handler(e as NodeEnv).fetch(req),
+      adapterFetch: (e, req) => handler(e as NodeEnv).adapterApi(req),
+      principalOf: async () => null,
+    });
+    for (const h of handlers) await h.drain();
+    expect(Object.entries(r).filter(([, ok]) => !ok).map(([name]) => name)).toEqual([]);
+  }, 15_000);
+
+  it("the feed's source, the adapter's feed and comments in the Graph body", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = openDatabase(":memory:");
+    const { env } = buildNodeEnv(db, vars);
+    const handlers: ReturnType<typeof createHandler>[] = [];
+    const handler = (e: NodeEnv) => {
+      const h = createHandler(e, { publicOrigin: ORIGIN });
+      handlers.push(h);
+      return h;
+    };
+    const r = await runAdapterFeedChecks({
       env,
       publicFetch: (e, req) => handler(e as NodeEnv).fetch(req),
       adapterFetch: (e, req) => handler(e as NodeEnv).adapterApi(req),

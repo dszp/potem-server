@@ -74,7 +74,8 @@ describe("handleApiRequest", () => {
     const { env, index } = fakeEnv();
     const res = await handleApiRequest(req("/sync/changes?cursor=ab.1&limit=20&scope=active"), env, PROPS, BG);
     expect(await body(res)).toEqual([200, PAGE]);
-    expect(index.syncChanges).toHaveBeenCalledWith({ cursor: "ab.1", limit: 20, scope: "active" });
+    // names: ADAPTERS is unset here, so no adapter has a display name.
+    expect(index.syncChanges).toHaveBeenCalledWith({ cursor: "ab.1", limit: 20, scope: "active", names: {} });
   });
 
   it.each([
@@ -121,7 +122,7 @@ describe("handleApiRequest", () => {
     const { env, index } = fakeEnv();
     const res = await handleApiRequest(req(`/search?q=${encodeURIComponent('pay "the" bill')}`), env, PROPS, BG);
     expect(await body(res)).toEqual([200, { results: [{ kind: "task", id: "sid-G1", data: {}, field_clock: {} }] }]);
-    expect(index.syncSearch).toHaveBeenCalledWith('"pay"* """the"""* "bill"*', 50);
+    expect(index.syncSearch).toHaveBeenCalledWith('"pay"* """the"""* "bill"*', 50, {});
   });
 
   it.each(["", "   ", "x".repeat(257)])("refuses search q=%j", async (q) => {

@@ -476,9 +476,10 @@ export async function runAdapterApiChecks(h: AdapterApiHarness): Promise<Record<
       inScope.status === 200 && ((await inScope.json()) as { id: string }).id === T1;
     out["GET /tasks/{sid} is 404 to an adapter for a task outside its scope"] = outOfScope.status === 404;
     const changes = await adapter("/api/v1/sync/changes");
-    // Task 7 adds the scope-or-owned feed; until then an adapter gets no feed.
-    out["GET /sync/changes is adapter_scope for an adapter until the filtered feed exists"] =
-      changes.status === 403 && (await errorOf(changes)) === "adapter_scope";
+    const ids = changes.status === 200 ? ((await changes.json()) as { changes: Array<{ id: string }> }).changes.map((c) => c.id) : [];
+    // runAdapterFeedChecks holds the rest of the adapter's feed.
+    out["GET /sync/changes answers an adapter with its scope lists and their tasks"] =
+      ids.includes(L1) && ids.includes(T1) && !ids.includes(L2) && !ids.includes(T2);
   }
 
   // Mutations.
@@ -1094,5 +1095,256 @@ export async function runAdapterWriteChecks(h: AdapterApiHarness): Promise<Recor
     out["adapter list.delete of its own empty list is applied"] = empty?.status === "applied" && !graph.lists.has(graphId);
   }
 
+  return out;
+}
+
+// ---- The feed's source, the adapter's feed, comments in the Graph body (plan Task 7)
+export async function runAdapterFeedChecks(h: AdapterApiHarness): Promise<Record<string, boolean>> {
+  const { composeGraphBody } = await import("@potem/core/adapters/comments-body");
+  const out: Record<string, boolean> = {};
+  const on: AppEnv = { ...h.env, ADAPTERS: EXAMPLE_ADAPTERS };
+  const graph = fakeGraph();
+  stubMicrosoft("test-owner@example.com", async (url, init) => graph.handler(url, init));
+  const index = ownerIndex(h.env);
+  const SEP = "⸻ Comments (from Example) · managed by Potem ⸻";
+
+  type Task = { title: string; list_id: string; body: { type: string; content: string } | null; source: Record<string, unknown> | null };
+  type Page = { cursor: string; has_more: boolean; changes: Array<{ kind: string; id: string; deleted: boolean; data?: Task }> };
+  const get = (fetcher: (r: Request) => Promise<Response>, token: string, path: string) =>
+    fetcher(new Request(`${API_ORIGIN}${path}`, { headers: { authorization: `Bearer ${token}` } }));
+  // Every page from `cursor` on; the status when one isn't 200.
+  const pull = async (fetcher: (r: Request) => Promise<Response>, token: string, cursor: string | null) => {
+    const changes: Page["changes"] = [];
+    let at = cursor;
+    for (;;) {
+      const res = await get(fetcher, token, `/api/v1/sync/changes${at ? `?cursor=${encodeURIComponent(at)}` : ""}`);
+      if (res.status !== 200) return { status: res.status, error: ((await res.json()) as { error?: string }).error, cursor: at, changes };
+      const page = (await res.json()) as Page;
+      changes.push(...page.changes);
+      at = page.cursor;
+      if (!page.has_more) return { status: 200, error: undefined, cursor: at, changes };
+    }
+  };
+
+  // Seed: a scope list with a plain task and one whose link only looks like
+  // the adapter's mark, a list outside scope, and a task whose To Do body
+  // already holds a separator line.
+  const seed = async (listId: string, name: string, tasks: Array<{ id: string; title: string; body?: string; link?: FakeLink }>) => {
+    graph.lists.set(listId, new Map());
+    await index.upsertList({ id: listId, displayName: name } as never);
+    for (const t of tasks) {
+      const body = t.body === undefined ? undefined : { content: t.body, contentType: "text" };
+      graph.lists.get(listId)!.set(t.id, { id: t.id, title: t.title, status: "notStarted", ...(body ? { body } : {}), lastModifiedDateTime: "2026-11-24T10:00:00Z", links: t.link ? [{ ...t.link }] : [] });
+      await index.upsertTask({ id: t.id, title: t.title, status: "notStarted", ...(body ? { body } : {}), lastModifiedDateTime: "2026-11-24T10:00:00Z" } as never, listId);
+      if (t.link) await index.upsertLinkedResource(t.id, listId, t.link as never);
+    }
+  };
+  const preexisting = `Owner's own text\r\n\r\n${SEP}  \r\n**Someone** · 2026-11-01 10:00 UTC\r\nwritten by hand`;
+  await seed("L-in", "Scope", [
+    { id: "T-plain", title: "Plain" },
+    { id: "T-look", title: "Look-alike", link: { id: "K-look", webUrl: "https://app.example.com/r/zz", applicationName: "Example", externalId: "example:zz" } },
+    { id: "T-sep", title: "Has separator", body: preexisting },
+  ]);
+  await seed("L-out", "Outside", [{ id: "T-out", title: "Outside" }]);
+
+  const owner = oauthClient((r) => h.publicFetch(h.env, r));
+  const { access_token: ownerToken } = await owner.connect(`${API_ORIGIN}/api/v1`);
+  const ownerPull = (e: AppEnv, cursor: string | null = null) => pull((r) => h.publicFetch(e, r), ownerToken, cursor);
+  const first = await ownerPull(h.env);
+  const live = (changes: Page["changes"]) => new Map(changes.filter((c) => !c.deleted).map((c) => [c.id, c]));
+  const sidOf = (kind: string, title: string) =>
+    first.changes.find((c) => c.kind === kind && ((c.data as unknown as { name?: string; title?: string })?.name ?? c.data?.title) === title)!.id;
+  const LIN = sidOf("list", "Scope");
+  const LOUT = sidOf("list", "Outside");
+  const PLAIN = sidOf("task", "Plain");
+  const LOOK = sidOf("task", "Look-alike");
+  const SEPT = sidOf("task", "Has separator");
+  const OUT = sidOf("task", "Outside");
+
+  // -- ADAPTERS empty: nothing changes ----------------------------------------------
+  {
+    const tasks = first.changes.filter((c) => c.kind === "task" && !c.deleted);
+    out["with ADAPTERS empty, the owner feed has source null everywhere"] =
+      first.status === 200 && tasks.length === 4 && tasks.every((c) => c.data?.source === null);
+    const sep = live(first.changes).get(SEPT)?.data;
+    out["with ADAPTERS empty, a Graph body holding the separator line is served byte for byte"] =
+      sep?.body?.content === preexisting && (await index.syncTask(SEPT))?.data.body?.content === preexisting;
+  }
+
+  // -- An adapter and its tasks -------------------------------------------------------
+  const minted = await index.mintAdapterCredential("example");
+  await index.commitAdapterCredential("example", minted.pendingHash);
+  await index.addAdapterScope("example", [LIN]);
+  const adapterPull = (cursor: string | null = null) => pull((r) => h.adapterFetch(on, r), minted.token, cursor);
+  const adapterGet = (path: string) => get((r) => h.adapterFetch(on, r), minted.token, path);
+  let n = 0;
+  const send = async (fetcher: (r: Request) => Promise<Response>, token: string, op: string, sid: string, fields: Record<string, unknown>) => {
+    const res = await fetcher(
+      new Request(`${API_ORIGIN}/api/v1/sync/mutations`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ client_id: "feed-checks", mutations: [{ id: `feed-m-${++n}`, at: new Date().toISOString(), op, sid, fields }] }),
+      }),
+    );
+    return res.status === 200 ? ((await res.json()) as { results: MutationResultOut[] }).results[0] : undefined;
+  };
+  const adapter = (op: string, sid: string, fields: Record<string, unknown>) => send((r) => h.adapterFetch(on, r), minted.token, op, sid, fields);
+  const ownerSend = (op: string, sid: string, fields: Record<string, unknown>) => send((r) => h.publicFetch(on, r), ownerToken, op, sid, fields);
+  const S1 = "0190a1b2-c3d4-7e5f-8a9b-00000000e001";
+  const S2 = "0190a1b2-c3d4-7e5f-8a9b-00000000e002";
+  const created = await adapter("task.create", S1, {
+    list_id: LIN, title: "Owned", body: "Desc", source_external_id: "example:s1",
+    link: { url: "https://app.example.com/r/s1", title: "S1", external_id: "example:s1" },
+  });
+  const graphTask = (title: string) => [...graph.lists.values()].flatMap((l) => [...l.values()]).find((t) => t.title === title)!;
+  const graphBody = (title: string) => (graphTask(title).body as { content?: string } | undefined)?.content;
+  const feedTask = async (sid: string) => (await index.syncTask(sid))?.data;
+
+  {
+    const owned = live((await ownerPull(on)).changes).get(S1)?.data;
+    out["feed carries source for an owned task and null otherwise"] =
+      created?.status === "applied" &&
+      JSON.stringify(owned?.source) === JSON.stringify({
+        adapter: "example", external_id: "s1", url: "https://app.example.com/r/s1", name: "Example",
+        comments: [], comments_dropped: 0, body_unreadable: false,
+      }) &&
+      live((await ownerPull(on)).changes).get(PLAIN)?.data?.source === null;
+    out["a look-alike link gives source null"] = live((await ownerPull(on)).changes).get(LOOK)?.data?.source === null;
+    const gone = JSON.parse(EXAMPLE_ADAPTERS.replace("example", "other_one")) as unknown[];
+    const unnamed = live((await ownerPull({ ...h.env, ADAPTERS: JSON.stringify(gone) })).changes).get(S1)?.data?.source;
+    out["an adapter no longer configured is named by its id"] = unnamed?.name === "example" && unnamed.adapter === "example";
+  }
+
+  // -- Comments in the Graph body -------------------------------------------------
+  const c = (i: number) => ({ author: `Pat ${i}`, at: new Date(Date.UTC(2026, 10, 30, 10, i)).toISOString(), edited_at: null, text: `comment ${i}` });
+  {
+    const r = await adapter("task.update", S1, { source_comments: [c(1)] });
+    const t = await feedTask(S1);
+    out["a comments update writes the description, the separator and the comments to Graph"] =
+      r?.status === "applied" && graphBody("Owned") === composeGraphBody("Desc", "Example", [c(1)]) &&
+      t?.body?.content === "Desc" && JSON.stringify(t?.source?.comments) === JSON.stringify([c(1)]);
+  }
+  {
+    // Delta brings the body back as To Do keeps it: CRLF, trailing spaces.
+    const g = graphTask("Owned");
+    const content = composeGraphBody("Desc", "Example", [c(1)]).replaceAll("\n", " \r\n");
+    await index.upsertTask({ ...g, links: undefined, body: { content, contentType: "text" }, lastModifiedDateTime: new Date().toISOString() } as never, "L-in");
+    out["a Graph read-back of an owned task yields the description only"] = (await feedTask(S1))?.body?.content === "Desc";
+  }
+  {
+    (graphTask("Owned").body as { content: string }).content = `${composeGraphBody("Desc", "Example", [c(1)])}\n\nedited below in To Do`;
+    const r = await adapter("task.update", S1, { source_comments: [c(1), c(2)] });
+    out["an edit below the separator in To Do is discarded on the next write"] =
+      r?.status === "applied" && graphBody("Owned") === composeGraphBody("Desc", "Example", [c(1), c(2)]);
+  }
+  {
+    // The owner edits the note in To Do; delta hasn't brought it yet.
+    (graphTask("Owned").body as { content: string }).content = composeGraphBody("Desc edited in To Do", "Example", [c(1), c(2)]);
+    const r = await adapter("task.update", S1, { source_comments: [c(1), c(2), c(3)] });
+    out["a comments update keeps an owner edit delta hasn't applied"] =
+      r?.status === "applied" && graphBody("Owned") === composeGraphBody("Desc edited in To Do", "Example", [c(1), c(2), c(3)]) &&
+      (await feedTask(S1))?.body?.content === "Desc edited in To Do";
+  }
+  {
+    const r = await ownerSend("task.update", S1, { body: "Owner note" });
+    out["an owner note edit on an owned task keeps the comments in Graph"] =
+      r?.status === "applied" && graphBody("Owned") === composeGraphBody("Owner note", "Example", [c(1), c(2), c(3)]) &&
+      (await feedTask(S1))?.body?.content === "Owner note";
+  }
+  {
+    const r = await adapter("task.update", S1, { body: "From upstream" });
+    out["an adapter description update keeps the stored comments"] =
+      r?.status === "applied" && graphBody("Owned") === composeGraphBody("From upstream", "Example", [c(1), c(2), c(3)]) &&
+      (await feedTask(S1))?.body?.content === "From upstream";
+  }
+  {
+    const r = await adapter("task.update", S1, { source_comments: [c(1), c(2), c(3)] });
+    out["an unchanged comments list writes nothing to Graph"] = r?.status === "applied" && graphBody("Owned") === composeGraphBody("From upstream", "Example", [c(1), c(2), c(3)]);
+  }
+  {
+    // The separator token inside markup: the server can't tell where the description ends.
+    const unreadable = `<p>From upstream</p><p>${SEP}</p>`;
+    const g = graphTask("Owned");
+    (g.body as { content: string }).content = unreadable;
+    const before = await index.syncChanges({ scope: "all" });
+    await index.upsertTask({ ...g, links: undefined, lastModifiedDateTime: new Date().toISOString() } as never, "L-in");
+    const t = await feedTask(S1);
+    const after = await index.syncChanges({ cursor: before.ok ? before.page.cursor : null, scope: "all" });
+    out["an unreadable read-back keeps the description and sets source.body_unreadable"] =
+      t?.body?.content === "From upstream" && t?.source?.body_unreadable === true &&
+      after.ok && after.page.changes.some((x) => x.id === S1);
+    const r = await adapter("task.update", S1, { source_comments: [c(1), c(2), c(3), c(4)] });
+    out["a comments update leaves an unreadable Graph body alone"] =
+      r?.status === "applied" && graphBody("Owned") === unreadable && (await index.taskSource(S1))?.comments.length === 4;
+    (g.body as { content: string }).content = composeGraphBody("Readable again", "Example", [c(1)]);
+    await index.upsertTask({ ...g, links: undefined, lastModifiedDateTime: new Date().toISOString() } as never, "L-in");
+    const back = await feedTask(S1);
+    out["a readable read-back clears body_unreadable"] = back?.body?.content === "Readable again" && back?.source?.body_unreadable === false;
+  }
+
+  {
+    const S3 = "0190a1b2-c3d4-7e5f-8a9b-00000000e003";
+    const description = `Intro\n${SEP}\nMore`;
+    const r = await adapter("task.create", S3, { list_id: LIN, title: "Escaped", body: description, source_external_id: "example:s3", link: null });
+    out["an adapter create escapes a description line that reads as the separator"] =
+      r?.status === "applied" && graphBody("Escaped") === `Intro\n\\${SEP}\nMore` && (await feedTask(S3))?.body?.content === description;
+  }
+
+  // -- The adapter's feed ---------------------------------------------------------
+  const full = await adapterPull();
+  {
+    const ids = new Set(full.changes.map((x) => x.id));
+    out["adapter feed excludes unowned tasks and lists outside scope"] =
+      full.status === 200 && ids.has(LIN) && ids.has(S1) && ids.has(PLAIN) && ids.has(LOOK) && ids.has(SEPT) &&
+      !ids.has(LOUT) && !ids.has(OUT) && full.changes.every((x) => x.kind === "task" || x.kind === "list");
+  }
+  {
+    // To Do moves the owned task to a list outside scope (delta), and changes the outside task.
+    await index.upsertTask({ ...graphTask("Owned"), links: undefined, lastModifiedDateTime: new Date().toISOString() } as never, "L-out");
+    await index.upsertTask({ id: "T-out", title: "Outside, renamed", status: "notStarted", lastModifiedDateTime: new Date().toISOString() } as never, "L-out");
+    const next = await adapterPull(full.cursor);
+    const moved = live(next.changes).get(S1)?.data;
+    out["adapter feed includes an owned task moved to an unscoped list"] =
+      next.status === 200 && moved?.list_id === LOUT && !next.changes.some((x) => x.id === OUT || x.id === LOUT);
+  }
+  {
+    const made = await adapter("task.create", S2, { list_id: LIN, title: "Owned two", source_external_id: "example:s2", link: null });
+    const before = await adapterPull(full.cursor);
+    await index.deleteTask(graphTask("Owned two").id);
+    await index.deleteTask("T-out");
+    const next = await adapterPull(before.cursor);
+    out["adapter feed includes the deletion of an owned task"] =
+      made?.status === "applied" && next.status === 200 &&
+      next.changes.some((x) => x.id === S2 && x.deleted) && !next.changes.some((x) => x.id === OUT);
+  }
+  {
+    const owned = await adapterGet(`/api/v1/tasks/${S1}`);
+    const inScope = await adapterGet(`/api/v1/tasks/${PLAIN}`);
+    await index.upsertTask({ id: "T-out2", title: "Outside two", status: "notStarted", lastModifiedDateTime: new Date().toISOString() } as never, "L-out");
+    const outside = (await ownerPull(h.env)).changes.find((x) => x.data?.title === "Outside two")!.id;
+    const notMine = await adapterGet(`/api/v1/tasks/${outside}`);
+    out["GET /tasks/{sid} for an adapter follows the same rule"] =
+      owned.status === 200 && ((await owned.json()) as { data: Task }).data.source?.adapter === "example" &&
+      inScope.status === 200 && notMine.status === 404;
+  }
+  {
+    const at = await adapterPull();
+    const ownerAt = await ownerPull(h.env);
+    await index.addAdapterScope("example", [LIN]);
+    const same = await adapterPull(at.cursor);
+    await index.addAdapterScope("example", [LOUT]);
+    const added = await adapterPull(at.cursor);
+    const ownerAfter = await ownerPull(h.env, ownerAt.cursor);
+    const restart = await adapterPull();
+    await index.removeAdapterScope("example", [LOUT]);
+    const removed = await adapterPull(restart.cursor);
+    out["a scope change answers 410 to the adapter's next pull"] =
+      same.status === 200 && added.status === 410 && added.error === "cursor_reset" &&
+      restart.status === 200 && restart.changes.some((x) => x.id === LOUT) &&
+      removed.status === 410 && ownerAfter.status === 200;
+    const ownerCursor = ownerAt.cursor ?? "";
+    out["an owner's cursor is refused to an adapter, and an adapter's to the owner"] =
+      (await adapterPull(ownerCursor)).status === 410 && (await ownerPull(h.env, restart.cursor)).status === 400;
+  }
   return out;
 }

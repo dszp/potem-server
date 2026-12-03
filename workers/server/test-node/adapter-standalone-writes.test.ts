@@ -59,7 +59,7 @@ async function setup() {
   const adapter = (op: string, s: string, fields: Record<string, unknown>) => send((r) => handler.adapterApi(r), minted.token, op, s, fields);
   const ownerSend = (op: string, s: string, fields: Record<string, unknown>) => send((r) => handler.fetch(r), ownerToken, op, s, fields);
   const links = (taskSid: string) => core.syncTask(taskSid)?.data.links ?? [];
-  return { core, handler, adapter, ownerSend, links };
+  return { core, handler, adapter, ownerSend, links, token: minted.token };
 }
 
 describe("adapter writes (standalone)", () => {
@@ -118,5 +118,24 @@ describe("adapter writes (standalone)", () => {
     expect((await h.adapter("task.update", sid(1), { source_comments: comments })).status).toBe("applied");
     expect(await h.core.taskSource(sid(1))).toMatchObject({ comments_dropped: 1 });
     await h.handler.drain();
+  });
+
+  it("the feed carries source and comments; the body is the description as written", async () => {
+    const h = await setup();
+    await h.adapter("task.create", sid(30), {
+      list_id: LIST_IN, title: "With comments", body: "Desc", source_external_id: "example:c1",
+      link: { url: "https://app.example.com/r/c1", title: "C1", external_id: "example:c1" },
+    });
+    const comment = { author: "Pat Example", at: "2026-12-01T10:00:00.000Z", edited_at: null, text: "noted" };
+    expect((await h.adapter("task.update", sid(30), { source_comments: [comment] })).status).toBe("applied");
+    const res = await h.handler.adapterApi(
+      new Request(`${ORIGIN}/api/v1/tasks/${sid(30)}`, { headers: { authorization: `Bearer ${h.token}` } }),
+    );
+    const t = ((await res.json()) as { data: { body: { content: string } | null; source: unknown } }).data;
+    expect(t.body?.content).toBe("Desc");
+    expect(t.source).toEqual({
+      adapter: "example", external_id: "c1", url: "https://app.example.com/r/c1", name: "Example",
+      comments: [comment], comments_dropped: 0, body_unreadable: false,
+    });
   });
 });
