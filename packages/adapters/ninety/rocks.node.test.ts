@@ -425,7 +425,10 @@ describe("rocks and milestones against the Node handler", () => {
     expect(r.stopped).toBeUndefined();
     expect(h.ops("task.delete").map((m) => m.sid)).toEqual([rockTask(1)]);
     expect(h.ops("step.delete")).toEqual([]);
-    for (const n of [1, 2, 3, 4, 5, 6]) expect((await h.store.snapshot(`milestone-${msId(n)}`))?.state).toBe("deleted_by_adapter");
+    // Forgotten once the rock's delete applied: nothing of theirs was pending.
+    for (const n of [1, 2, 3, 4, 5, 6]) expect(await h.store.snapshot(`milestone-${msId(n)}`)).toBeNull();
+    // Gone from Ninety with the rock: not made again.
+    expect(await h.run()).toMatchObject({ created: 0 });
     await h.handler.drain();
   });
 
@@ -478,17 +481,111 @@ describe("rocks and milestones against the Node handler", () => {
     await h.handler.drain();
   });
 
-  it("an admin's deleted milestone is proven by the deleted listing, with no read by id", async () => {
+  it("an admin's milestone missing from the listing is judged by its read by id", async () => {
     const h = await rockSetup();
     h.world.admin = true;
     h.world.rocks = [rock(1)];
     h.world.milestones = [milestone(1, 1), milestone(2, 1)];
     await h.run();
-    h.world.deletedMilestones = [milestone(1, 1)];
+    h.world.deletedMilestones = [milestone(1, 1, { isDeleted: true })];
     h.world.milestones = [milestone(2, 1)];
+    const gets: string[] = [];
+    h.ninety.getMilestone = async (id) => {
+      gets.push(id);
+      return milestone(1, 1, { isDeleted: true });
+    };
     expect(await h.run()).toMatchObject({ deleted: 1, errors: [] });
     expect(h.task(msTask(1))).toBeNull();
-    expect(h.reads).toContain("company true");
+    expect(gets).toEqual([msId(1)]);
+    expect(h.reads).not.toContain("company true");
+    await h.handler.drain();
+  });
+
+  it("a live milestone missing from the normal listing but in the deleted one is not deleted", async () => {
+    // A short cursor walk, or the two listings read at different moments.
+    const h = await rockSetup();
+    h.world.admin = true;
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1), milestone(2, 1)];
+    await h.run();
+    h.world.milestones = [milestone(2, 1)];
+    h.world.deletedMilestones = [milestone(1, 1)];
+    h.ninety.getMilestone = async () => milestone(1, 1);
+    h.ninety.getRock = async () => rock(1);
+    for (let i = 0; i < 3; i++) expect(await h.run()).toMatchObject({ deleted: 0 });
+    expect(h.task(msTask(1))).not.toBeNull();
+    expect((await h.store.snapshot(`milestone-${msId(1)}`))?.state).toBe("live");
+    await h.handler.drain();
+  });
+
+  it("a milestone on a rock that was archived is parked until it is listed again", async () => {
+    const h = await rockSetup();
+    h.world.admin = true;
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1), milestone(2, 9)];
+    await h.run();
+    expect(h.task(msTask(2))).not.toBeNull();
+    // The colleague archives rock 9: the listing leaves its milestones out.
+    h.world.milestones = [milestone(1, 1)];
+    const gets: string[] = [];
+    h.ninety.getMilestone = async (id) => {
+      gets.push(`milestone ${id}`);
+      return milestone(2, 9);
+    };
+    h.ninety.getRock = async (id) => {
+      gets.push(`rock ${id}`);
+      return rock(9, { userId: SOMEONE, archived: true });
+    };
+    expect(await h.run()).toMatchObject({ deleted: 0 });
+    expect((await h.store.snapshot(`milestone-${msId(2)}`))?.parent_archived).toBe(true);
+    expect(gets).toEqual([`milestone ${msId(2)}`, `rock ${rockId(9)}`]);
+    for (let i = 0; i < 2; i++) expect(await h.run()).toMatchObject({ deleted: 0 });
+    expect(gets).toHaveLength(2);
+    // Back in the listing (the rock unarchived): judged again from then on.
+    h.world.milestones = [milestone(1, 1), milestone(2, 9, { title: "Renamed" })];
+    expect(await h.run()).toMatchObject({ updated: 1 });
+    expect((await h.store.snapshot(`milestone-${msId(2)}`))?.parent_archived).toBeUndefined();
+    expect(h.task(msTask(2))?.title).toBe("Renamed");
+    await h.handler.drain();
+  });
+
+  it("a step whose rock snapshot points at another task is left as it is", async () => {
+    const h = await rockSetup({ settings: withRocks("steps") });
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1)];
+    await h.run();
+    const other = sid(960);
+    await h.core.applyStandalone({ op: "task.create", sid: other, list: LIST_R, fields: { title: "Elsewhere" }, order: "2026-12-01T00:00:00Z", now_ms: NOW.getTime() });
+    const rs = (await h.store.snapshot(`rock-${rockId(1)}`))!;
+    await h.store.putSnapshot({ ...rs, task_sid: other });
+    const before = (await h.store.snapshot(`milestone-${msId(1)}`))!;
+    const stepOps = () => h.ops("step.create").length + h.ops("step.update").length + h.ops("step.delete").length;
+    const sent = stepOps();
+    for (let i = 0; i < 2; i++) expect(await h.run()).toMatchObject({ released: 0, owner_deleted: 0 });
+    expect(await h.store.snapshot(`milestone-${msId(1)}`)).toEqual(before);
+    expect(stepOps()).toBe(sent);
+    await h.handler.drain();
+  });
+
+  it("a reassigned rock's steps are forgotten, and its milestones come back as tasks", async () => {
+    const h = await rockSetup({ settings: withRocks("steps") });
+    h.world.admin = true;
+    h.world.rocks = [rock(1)];
+    h.world.milestones = [milestone(1, 1)];
+    await h.run();
+    expect(h.task(rockTask(1))?.steps.map((x) => x.id)).toEqual([msStep(1)]);
+    // Rock 1 is now a colleague's; the milestone is still the user's.
+    h.world.rocks = [rock(1, { userId: SOMEONE })];
+    h.ninety.getRock = async () => rock(1, { userId: SOMEONE });
+    expect(await h.run()).toMatchObject({ deleted: 1 });
+    expect(h.task(rockTask(1))).toBeNull();
+    expect(h.ops("step.delete")).toEqual([]);
+    expect(await h.run()).toMatchObject({ errors: [] });
+    const s = await h.store.snapshot(`milestone-${msId(1)}`);
+    expect(s?.state).toBe("live");
+    expect(s?.step).toBeUndefined();
+    expect(h.task(msTask(1))).toMatchObject({ list_id: LIST_R, title: "Milestone 1" });
+    expect(h.task(msTask(1))?.links).toMatchObject([{ url: rockUrl(1) }]);
     await h.handler.drain();
   });
 

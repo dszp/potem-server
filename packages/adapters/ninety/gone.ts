@@ -31,19 +31,23 @@
 //   milestones undeleted (GET /milestones/company?deleted=true lists
 //   "Milestones whose parent Rock is deleted"). One whose rock is a candidate
 //   resolved deleted or reassigned in this pass is deleted unread.
-// - Admins (this tick's milestones came from GET /milestones/company): the
-//   caller's milestone in the deleted=true listing, absent from the one
-//   without (it is a candidate), is deleted. That listing has no deleted
-//   flag; the difference of the two is the proof.
 // - Otherwise GET /milestones/{id}: 404 twice, marked deleted, or another
 //   owner, as for rocks. A live one is then judged by its rock (GET
 //   /rocks/{id}, once per rock a pass): a rock marked deleted, or 404 on two
-//   ticks in a row, deletes it; a rock that is someone else's doesn't.
+//   ticks in a row, deletes it; a rock that is someone else's doesn't; an
+//   archived rock parks it (snapshot parent_archived: no more reads until
+//   the milestone is listed again, rocks.ts covers).
+// - Absence from GET /milestones/company only makes a milestone a
+//   candidate. Its deleted=true listing proves nothing: it lists live
+//   milestones too, with no flag, so a short cursor walk, an archived rock
+//   or the two listings read at different moments would all look deleted.
 // Only snapshots the tick actually read can be judged (covers): a failed or
 // partial rock read judges none of them. A milestone kept as a step of a
 // rock task being deleted goes with that task: nothing is sent for it and it
-// doesn't count toward the circuit breaker; its snapshot is flagged with the
-// rock's.
+// doesn't count toward the circuit breaker, and once the task's delete
+// applies its snapshot is dropped (it had nothing pending). A milestone of a
+// reassigned rock then comes back as a colleague's rock's milestone task;
+// one deleted with its rock doesn't come back.
 // The caller runs this only after the tick's identity check passed, so the
 // self user id is known.
 
@@ -52,7 +56,8 @@ import { mutationId, pendingKey, rejectionsKey } from "./ids";
 import type { AdapterStore, Mutation, PotemApi, Snapshot } from "./ports";
 import { errorCode, outcome } from "./results";
 
-export type GoneState = "present" | "deleted" | "reassigned" | "unknown";
+// archived: a live milestone whose rock is archived (milestones only).
+export type GoneState = "present" | "deleted" | "reassigned" | "unknown" | "archived";
 
 export const ROLE_META = "role";
 const HELD_META = "deletions:held";
@@ -104,8 +109,6 @@ export interface RecordsGoneDeps {
   ninety: NinetyClient;
   selfUserId: string;
   store: AdapterStore;
-  // This tick's milestones came from the company listing (rocks.ts).
-  companyMilestones?: boolean;
 }
 
 // Rocks and milestones by snapshot id (rock-<id>, milestone-<id>), with a
@@ -123,6 +126,7 @@ export async function resolveRecordsGone(cands: { id: string; parent?: string }[
   };
   // A rock read once per pass; a failed read is null-ish "unknown".
   const rockReads = new Map<string, GoneState>();
+  const archivedRocks = new Set<string>();
   const rockState = async (rockId: string): Promise<GoneState> => {
     const known = rockReads.get(rockId);
     if (known) return known;
@@ -131,7 +135,10 @@ export async function resolveRecordsGone(cands: { id: string; parent?: string }[
       const r = await d.ninety.getRock(rockId);
       if (r === null) g = notFoundTwice(`rock-${rockId}`) ? "deleted" : "unknown";
       else if (r.deleted === true) g = "deleted";
-      else g = r.userId === d.selfUserId ? "present" : "reassigned";
+      else {
+        if (r.archived === true) archivedRocks.add(rockId);
+        g = r.userId === d.selfUserId ? "present" : "reassigned";
+      }
     } catch (e) {
       if (!(e instanceof NinetyError) || unauthorized(e)) throw e;
     }
@@ -142,23 +149,11 @@ export async function resolveRecordsGone(cands: { id: string; parent?: string }[
   for (const c of cands) if (c.id.startsWith("rock-")) out.set(c.id, await rockState(idOf(c.id)));
 
   const milestones = cands.filter((c) => c.id.startsWith("milestone-"));
-  let deletedListing: Set<string> | null = null;
-  if (d.companyMilestones && milestones.length > 0) {
-    try {
-      deletedListing = new Set((await d.ninety.companyMilestones({ deleted: true })).filter((m) => m.userId === d.selfUserId).map((m) => m.id));
-    } catch (e) {
-      if (!(e instanceof NinetyError) || unauthorized(e)) throw e;
-    }
-  }
   for (const c of milestones) {
     const id = idOf(c.id);
     // Its rock went this pass: so does the milestone.
     const parentPass = c.parent ? out.get(`rock-${c.parent}`) : undefined;
     if (parentPass === "deleted" || parentPass === "reassigned") {
-      out.set(c.id, "deleted");
-      continue;
-    }
-    if (deletedListing?.has(id)) {
       out.set(c.id, "deleted");
       continue;
     }
@@ -169,11 +164,11 @@ export async function resolveRecordsGone(cands: { id: string; parent?: string }[
       } else if (m.userId !== d.selfUserId) out.set(c.id, "reassigned");
       else if (m.isDeleted === true) out.set(c.id, "deleted");
       else {
-        // Live by its own record: judged by its rock. A colleague's rock
-        // (reassigned) keeps it.
+        // Live by its own record: judged by its rock, whoever's it is (a
+        // colleague's rock reads reassigned and keeps it).
         const rock = c.parent ?? m.rockId;
         const g = rock ? await rockState(rock) : "present";
-        out.set(c.id, g === "deleted" || g === "unknown" ? g : "present");
+        out.set(c.id, g === "deleted" || g === "unknown" ? g : archivedRocks.has(rock!) ? "archived" : "present");
       }
     } catch (e) {
       if (!(e instanceof NinetyError) || unauthorized(e)) throw e;
@@ -211,8 +206,6 @@ export interface GoneDeps {
   store: AdapterStore;
   now: Date;
   selfUserId: string;
-  // This tick's milestones came from the company listing (rocks.ts).
-  companyMilestones?: boolean;
 }
 
 export interface GoneResult {
@@ -239,6 +232,11 @@ export async function deleteGone(d: GoneDeps, seen: Seen): Promise<GoneResult> {
   // A missing snapshot's task isn't in the feed: it counts as nothing here
   // and is never deleted.
   const live = snaps.filter((s) => s.state === "live" && !s.missing);
+  // A parked milestone listed again is judged again.
+  for (const s of live) if (s.parent_archived && seen.present.has(s.id)) {
+    const { parent_archived: _, ...rest } = s;
+    await d.store.putSnapshot(rest);
+  }
   const candidates = live.filter((s) => seen.covers(s) && !seen.present.has(s.id));
   const todos = candidates.filter((s) => s.kind === "todo");
   const todoStates = await resolveGone(todos.map(todoIdOf), d);
@@ -247,11 +245,19 @@ export async function deleteGone(d: GoneDeps, seen: Seen): Promise<GoneResult> {
     const g = s.kind === "todo" ? todoStates.get(todoIdOf(s)) : recordStates.get(s.id);
     return g === "deleted" || g === "reassigned";
   });
-  // Steps on a task this pass deletes go with it (riders): every live step
-  // snapshot on that task, gone or not.
-  const deletedTasks = new Set(gone.filter((s) => !s.step).map((s) => s.task_sid));
-  const riders = live.filter((s) => s.step && deletedTasks.has(s.task_sid));
-  const doomed = gone.filter((s) => !(s.step && deletedTasks.has(s.task_sid)));
+  for (const s of candidates) if (recordStates.get(s.id) === "archived") await d.store.putSnapshot({ ...s, parent_archived: true });
+  // Steps on a task this pass deletes, or a stored delete sends again, go
+  // with it (riders): every live step snapshot on that task, gone or not.
+  const resends = new Map<string, Mutation>();
+  for (const s of snaps) {
+    if (s.state !== "deleted_by_adapter") continue;
+    const raw = await d.store.getMeta(pendingKey(s.id));
+    const p = raw ? (JSON.parse(raw) as { kind: string; mutations: Mutation[] }) : null;
+    if (p?.kind === "delete") resends.set(s.id, p.mutations[0]);
+  }
+  const deletedTasks = new Set([...gone, ...snaps.filter((s) => resends.has(s.id))].filter((s) => !s.step).map((s) => s.task_sid));
+  const riding = (s: Snapshot) => !!s.step && deletedTasks.has(s.task_sid);
+  const doomed = gone.filter((s) => !riding(s));
 
   const pass: Pass = { ids: doomed.map((s) => s.id).sort(), count: doomed.length };
   if (pass.count > MAX_PASS || pass.count > live.length * MAX_SHARE) {
@@ -273,12 +279,10 @@ export async function deleteGone(d: GoneDeps, seen: Seen): Promise<GoneResult> {
   // never recreates a deleted_by_adapter snapshot).
   const send: { snapId: string; m: Mutation }[] = [];
   for (const s of snaps) {
-    if (s.state !== "deleted_by_adapter") continue;
-    const raw = await d.store.getMeta(pendingKey(s.id));
-    const p = raw ? (JSON.parse(raw) as { kind: string; mutations: Mutation[] }) : null;
-    if (p?.kind !== "delete") continue;
+    const m = resends.get(s.id);
+    if (!m) continue;
     if (seen.present.has(s.id)) await d.store.putMeta(pendingKey(s.id), "");
-    else send.push({ snapId: s.id, m: p.mutations[0] });
+    else send.push({ snapId: s.id, m });
   }
   for (const s of doomed) {
     const counter = s.counter + 1;
@@ -299,11 +303,6 @@ export async function deleteGone(d: GoneDeps, seen: Seen): Promise<GoneResult> {
     // the feed is known as the adapter's own and the to-do is never recreated.
     await d.store.putSnapshot({ ...s, state: "deleted_by_adapter", counter });
     send.push({ snapId: s.id, m });
-    for (const r of riders) {
-      if (r.task_sid !== s.task_sid) continue;
-      await d.store.putMeta(rejectionsKey(r.id), "");
-      await d.store.putSnapshot({ ...r, state: "deleted_by_adapter" });
-    }
   }
 
   for (let i = 0; i < send.length; i += MAX_BATCH) {
@@ -311,7 +310,18 @@ export async function deleteGone(d: GoneDeps, seen: Seen): Promise<GoneResult> {
     const results = new Map((await d.potem.mutate(batch.map((b) => b.m))).map((r) => [r.id, r]));
     for (const { snapId, m } of batch) {
       const o = outcome(results.get(m.id));
-      if (o.ok) result.deleted++;
+      if (o.ok) {
+        result.deleted++;
+        // The task's steps went with it: their snapshots are dropped.
+        if (m.op === "task.delete") {
+          for (const r of live) {
+            if (!r.step || r.task_sid !== m.sid) continue;
+            await d.store.putMeta(rejectionsKey(r.id), "");
+            await d.store.putMeta(pendingKey(r.id), "");
+            await d.store.deleteSnapshot(r.id);
+          }
+        }
+      }
       else if (o.rejected) result.errors.push(`${snapId}: ${errorCode(o.rejected)}`);
       // Answered either way: a rejection is final for this id.
       if (o.ok || o.rejected) await d.store.putMeta(pendingKey(snapId), "");

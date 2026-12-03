@@ -51,6 +51,9 @@ export interface Snapshot {
   // A milestone task whose plain rock link was added (or found): it is never
   // added again, so an owner who removes it keeps it removed.
   linked?: boolean;
+  // A milestone whose rock read archived when it left the listing (gone.ts):
+  // not judged again until it is listed again.
+  parent_archived?: boolean;
 }
 
 // putSettings was given a rev other than the stored one: another device saved first.

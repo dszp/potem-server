@@ -157,8 +157,6 @@ class InboundRun {
   readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, missing: 0, deleted: 0, errors: [], blocked_lists: [] };
   private readonly feed: Feed;
   private snaps = new Map<string, Snapshot>();
-  // Snapshots whose task moved this run (planStep).
-  private moved = new Set<string>();
   private byTask = new Map<string, string>();
   // To-dos settled with an error or left to retry: nothing more this run.
   private done = new Set<string>();
@@ -204,7 +202,7 @@ class InboundRun {
 
     const rockSeen = rocks ? rockCoverage(rocks) : null;
     const gone = await deleteGone(
-      { ...this.d, selfUserId: self, companyMilestones: rockSeen?.companyMilestones ?? false },
+      { ...this.d, selfUserId: self },
       {
         present: new Set([...todos.map((t) => `todo-${t.id}`), ...(rockSeen?.present ?? [])]),
         covers: (s) => s.kind === "todo" || (rockSeen?.covers(s) ?? false),
@@ -217,6 +215,9 @@ class InboundRun {
       this.report.stopped = "deletions_held";
       return;
     }
+    // Afresh: deleteGone may have dropped snapshots (steps of a deleted task).
+    this.snaps.clear();
+    this.byTask.clear();
     for (const s of await store.snapshots()) this.remember(s);
 
     const info = await potem.info();
@@ -583,21 +584,18 @@ class InboundRun {
 
   // A milestone kept as a step, on its rock's task as the rock's snapshot
   // has it now. A step gone from that task, once the server has read the
-  // task's steps, was deleted by the owner: never made again. Unless the
-  // rock's task changed under it (another task sid, or moved this run): then
-  // the step may only not have come along, so the milestone is released.
+  // task's steps, was deleted by the owner: never made again. When the
+  // rock's snapshot names another task than the step's, the step may only
+  // not have come along: it is left as it is (nothing written, so nothing
+  // flips back and forth) and reported.
   private async planStep(p: Prepared, snap: Snapshot): Promise<Item | null> {
     const rock = this.snaps.get(p.step!.rockSnapId);
     const taskSid = rock?.task_sid ?? snap.task_sid;
     const task = await this.task(taskSid);
     if (!task) return null;
     if (task.subresources_complete && !task.steps.some((x) => x.id.toLowerCase() === snap.step)) {
-      if (taskSid !== snap.task_sid || this.moved.has(p.step!.rockSnapId)) {
-        await this.save({ ...snap, state: "released" });
-        this.report.released++;
-      } else {
-        await this.ownerDeleted(snap);
-      }
+      if (taskSid !== snap.task_sid) return this.leave(p.snapId, "step_task_changed");
+      await this.ownerDeleted(snap);
       return null;
     }
     const fields = changed(snap.ninety, p.hashes);
@@ -707,7 +705,10 @@ class InboundRun {
   // sids) are never touched.
   private stepCreateItem(p: Prepared, rock: Snapshot, suffix: string): Item {
     const sid = p.step!.sid;
-    const m = this.mutation(`${ADAPTER}-create-${p.snapId}${suffix}`, "step.create", sid, { task_id: rock.task_sid, title: stepTitle(titleOf(p), p.due), checked: p.completed });
+    // Its own id form: the same milestone may later be created as a task
+    // (its rock reassigned), and an id the server has seen is answered from
+    // the stored result.
+    const m = this.mutation(`${ADAPTER}-create-${p.snapId}-step${suffix}`, "step.create", sid, { task_id: rock.task_sid, title: stepTitle(titleOf(p), p.due), checked: p.completed });
     return {
       snapId: p.snapId,
       mutations: [m],
@@ -842,7 +843,6 @@ class InboundRun {
             this.report.updated++;
           } else if (pending.kind === "move") {
             next.list_sid = pending.list!;
-            this.moved.add(p.snapId);
             this.report.moved++;
           } else if (pending.kind === "repair") {
             this.report.repaired++;

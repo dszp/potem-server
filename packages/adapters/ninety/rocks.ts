@@ -128,8 +128,9 @@ export async function readRocks(ninety: NinetyClient, self: string): Promise<Roc
 // rock when the rock query worked; a milestone when its rock's milestones
 // were read (the company listing reads every rock but archived ones), or
 // its rock is missing from the user's rocks (then the milestone is asked
-// about by id). A milestone of an own archived rock is never judged.
-export function rockCoverage(read: RockRead): { present: string[]; covers: (s: Snapshot) => boolean; companyMilestones: boolean } {
+// about by id). A milestone of an own archived rock is never judged, nor one
+// parked because its rock read archived (gone.ts).
+export function rockCoverage(read: RockRead): { present: string[]; covers: (s: Snapshot) => boolean } {
   const rocks = new Map(read.rocks.map((r) => [r.id, r]));
   const all = read.scope === "all_rocks";
   return {
@@ -137,12 +138,11 @@ export function rockCoverage(read: RockRead): { present: string[]; covers: (s: S
     covers: (s) => {
       if (!read.ok) return false;
       if (s.kind === "rock") return true;
-      if (s.parent === undefined) return false;
+      if (s.parent === undefined || s.parent_archived) return false;
       const rock = rocks.get(s.parent);
       if (!rock) return true;
       return all ? !rock.archived : read.milestonesRead.has(s.parent);
     },
-    companyMilestones: read.ok && all,
   };
 }
 
