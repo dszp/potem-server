@@ -77,9 +77,18 @@ function syncedFields(w: Writes): string[] {
   return out;
 }
 
+// The last report the server took, so an unchanged one isn't sent each tick.
+// Forgotten whenever the server's view may have moved without a report from
+// here: an enable (the server's leaves it enabling until the adapter reports)
+// and a revoked credential (the server dropped the adapter's state).
+async function forgetReport(store: AdapterStore): Promise<void> {
+  await store.putMeta(REPORTED_META, "");
+}
+
 // Tells the server the state and synced fields when they changed since the
-// last report. A refusal (409 while the owner's enable runs, or any other)
-// is tried again at the next report; a revoked credential is the caller's.
+// last report. A refusal (409 invalid_state while the owner's enable runs, or
+// any other) is not an error: reconcileReport sends it again at the next
+// tick. A revoked credential is the caller's.
 async function report(d: AdapterDeps, potem: PotemApi, state: AdapterStateName): Promise<void> {
   if (state === "enabling") return;
   const { settings } = await d.store.getSettings();
@@ -91,7 +100,31 @@ async function report(d: AdapterDeps, potem: PotemApi, state: AdapterStateName):
     await d.store.putMeta(REPORTED_META, key);
   } catch (e) {
     if (!(e instanceof PotemError)) throw e;
-    d.log("report_self_refused", { state, status: e.status, code: e.code });
+    d.log(e.status === 409 ? "report_self_deferred" : "report_self_refused", { state, status: e.status, code: e.code });
+  }
+}
+
+// What the tick runs in every state but off and removing (Task 18): sends a
+// report the server refused or never got, and, in error, a token warning not
+// yet sent.
+export async function reconcileReport(d: AdapterDeps): Promise<void> {
+  const state = await localState(d.store);
+  if (state === "off" || state === "removing") return;
+  const credential = await d.store.getSecret("credential");
+  if (!credential) return;
+  const potem = d.potem(credential);
+  try {
+    if (state === "error") await retryWarnings(d, potem);
+    await report(d, potem, state);
+  } catch (e) {
+    if (e instanceof CredentialRevoked) {
+      await forgetReport(d.store);
+      d.log("credential_revoked", { during: "reconcile" });
+    } else if (e instanceof PotemError) {
+      d.log("reconcile_failed", { status: e.status, code: e.code });
+    } else {
+      throw e;
+    }
   }
 }
 
@@ -103,6 +136,7 @@ async function reportQuietly(d: AdapterDeps, state: AdapterStateName): Promise<v
     await report(d, d.potem(credential), state);
   } catch (e) {
     if (!(e instanceof CredentialRevoked)) throw e;
+    await forgetReport(d.store);
     d.log("credential_revoked", { during: "report" });
   }
 }
@@ -168,16 +202,25 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
     d.log("inbound_overwrote_owner_edit", { snapshot, field });
   }
   if (inbound.stopped) return stop(d, potem, token, inbound.stopped, { inbound });
+  // Inbound runs first, so a field both sides changed takes Ninety's value
+  // there (reported as overwritten); outbound sees a conflict only when
+  // Ninety changed between the two reads.
   const outbound = await syncOutbound({ store, potem, ninety: d.ninety, token, now, log: d.log });
   if (outbound.stopped) return stop(d, potem, token, outbound.stopped, { inbound, outbound });
+  // The first pass after an enable that finishes makes the adapter active:
+  // the server's enable leaves it enabling until this report.
+  const next: AdapterStateName = state === "enabling" ? "active" : state;
+  if (next !== state) await setState(store, next);
   try {
     await warnExpiry(d, potem, now);
-    await report(d, potem, state);
+    await report(d, potem, next);
   } catch (e) {
-    if (!(e instanceof CredentialRevoked)) throw e;
-    return stop(d, potem, token, "credential_revoked", { inbound, outbound });
+    if (e instanceof CredentialRevoked) return stop(d, potem, token, "credential_revoked", { inbound, outbound });
+    if (!(e instanceof PotemError)) throw e;
+    // The warning is sent again at the next pass; the report by reconcileReport.
+    d.log("pass_report_failed", { status: e.status, code: e.code });
   }
-  return { ran: true, state, inbound, outbound };
+  return { ran: true, state: next, inbound, outbound };
 }
 
 async function stop(
@@ -190,13 +233,22 @@ async function stop(
   await setState(d.store, "error");
   d.log("sync_stopped", { reason: why });
   // The server no longer takes this credential: nothing more is sent to it.
-  if (why !== "credential_revoked") {
+  if (why === "credential_revoked") {
+    await forgetReport(d.store);
+  } else {
     try {
       if (why === "token_refused") await warnRefused(d, potem, token);
       await report(d, potem, "error");
     } catch (e) {
-      if (!(e instanceof CredentialRevoked)) throw e;
-      d.log("credential_revoked", { during: "stop" });
+      if (e instanceof CredentialRevoked) {
+        await forgetReport(d.store);
+        d.log("credential_revoked", { during: "stop" });
+      } else if (e instanceof PotemError) {
+        // reconcileReport sends the warning and the report later.
+        d.log("stop_report_failed", { status: e.status, code: e.code });
+      } else {
+        throw e;
+      }
     }
   }
   return { ran: true, state: "error", ...parts, stopped: why };
@@ -205,7 +257,9 @@ async function stop(
 // --- token warnings -------------------------------------------------------------
 
 // The first list the settings map that the adapter's feed carries: personal,
-// then each team by id (to-dos, then rocks), then other teams.
+// then each team by id (to-dos, then rocks), then other teams. With none in
+// the mirror (a token refused before the first feed read), the first list the
+// settings name by sid; the server's scope check refuses one out of scope.
 async function firstMappedList(store: AdapterStore, s: NinetySettings): Promise<string | null> {
   const raw = await store.getMeta(FEED_META);
   const lists = raw ? (JSON.parse(raw) as Mirror).lists : {};
@@ -216,7 +270,8 @@ async function firstMappedList(store: AdapterStore, s: NinetySettings): Promise<
     const sid = await resolveRef(store, r);
     if (sid && lists[sid]) return sid;
   }
-  return null;
+  const named = refs.find((r): r is string => typeof r === "string");
+  return named ? named.toLowerCase() : null;
 }
 
 async function resolveRef(store: AdapterStore, r: ListRef | null): Promise<string | null> {
@@ -262,10 +317,27 @@ async function warn(d: AdapterDeps, potem: PotemApi, kind: "refused" | "expiry",
   await d.store.putMeta(metaKey, JSON.stringify({ key, sid, done: true }));
 }
 
+const WARNING_TEXT = {
+  refused: (_key: string) => ["Ninety sync stopped: the token was refused", "Paste a new Ninety API token in the Ninety settings."],
+  expiry: (date: string) => [`Ninety token expires on ${date}`, "Create a new Ninety API token and paste it in the Ninety settings."],
+} as const;
+
 async function warnRefused(d: AdapterDeps, potem: PotemApi, token: string): Promise<void> {
   // Keyed by the token, so a new token that is refused warns again.
   const key = sha256Hex(token).slice(0, 16);
-  await warn(d, potem, "refused", key, "Ninety sync stopped: the token was refused", "Paste a new Ninety API token in the Ninety settings.");
+  const [title, note] = WARNING_TEXT.refused(key);
+  await warn(d, potem, "refused", key, title, note);
+}
+
+// A warning recorded but not yet answered by the server, sent again.
+async function retryWarnings(d: AdapterDeps, potem: PotemApi): Promise<void> {
+  for (const kind of ["refused", "expiry"] as const) {
+    const raw = await d.store.getMeta(`token_warning:${kind}`);
+    const stored = raw ? (JSON.parse(raw) as { key: string; done: boolean }) : null;
+    if (!stored || stored.done) continue;
+    const [title, note] = WARNING_TEXT[kind](stored.key);
+    await warn(d, potem, kind, stored.key, title, note);
+  }
 }
 
 async function warnExpiry(d: AdapterDeps, potem: PotemApi, now: Date): Promise<void> {
@@ -274,7 +346,8 @@ async function warnExpiry(d: AdapterDeps, potem: PotemApi, now: Date): Promise<v
   if (!expires) return;
   const at = Date.parse(`${expires}T00:00:00.000Z`);
   if (Number.isNaN(at) || now.getTime() < at - WARN_DAYS * DAY_MS) return;
-  await warn(d, potem, "expiry", expires, `Ninety token expires on ${expires}`, "Create a new Ninety API token and paste it in the Ninety settings.");
+  const [title, note] = WARNING_TEXT.expiry(expires);
+  await warn(d, potem, "expiry", expires, title, note);
 }
 
 // --- removal --------------------------------------------------------------------
@@ -383,6 +456,7 @@ export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
     // tasks are no longer the adapter's to delete. The owner asked for this
     // removal, so the adapter's own state goes.
     d.log("removed", { credential_revoked: true });
+    await forgetReport(store);
     await store.wipe();
     return "done";
   }
@@ -401,6 +475,8 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
     case "enable": {
       if (state !== "off" && state !== "error") return invalidState(state);
       if (extra.credential) await store.putSecret("credential", extra.credential);
+      // The server's enable leaves it enabling: the next report must go out.
+      await forgetReport(store);
       await setState(store, "enabling");
       return ok({ state: "enabling" });
     }
@@ -458,17 +534,23 @@ async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName): P
   const b = isObject(body) ? body : {};
   const credential = await store.getSecret("credential");
   let plan: RemovePlan | null = null;
+  // The server refused the credential: it may have forgotten the adapter
+  // (nothing left to delete) or still hold it under a newer credential; the
+  // owner is told, since then only the server's own remove clears it there.
+  let revoked = false;
   if (credential) {
     try {
       plan = await removePlan(store, d.potem(credential));
     } catch (e) {
-      if (!(e instanceof CredentialRevoked) && !(e instanceof PotemError)) throw e;
-      // The server forgot the adapter, or can't answer: nothing to count now.
+      if (e instanceof CredentialRevoked) revoked = true;
+      else if (!(e instanceof PotemError)) throw e;
+      // Can't answer: nothing to count now.
     }
   }
   const preview = { tasks: plan?.tasks.length ?? 0, lists: plan?.lists.length ?? 0 };
-  if (!Object.hasOwn(b, "confirm")) return ok({ preview });
-  if (b.confirm !== (d.name ?? DEFAULT_NAME)) return { status: 422, body: { error: "confirmation_mismatch", preview } };
+  const flag = revoked ? { credential_revoked: true } : {};
+  if (!Object.hasOwn(b, "confirm")) return ok({ preview, ...flag });
+  if (b.confirm !== (d.name ?? DEFAULT_NAME)) return { status: 422, body: { error: "confirmation_mismatch", preview, ...flag } };
   await setState(store, "removing");
   await flagAll(store);
   // Without a plan (the server didn't answer), removeStep reads one.
@@ -476,5 +558,5 @@ async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName): P
   await store.putMeta(REMOVE_CURSOR_META, "0");
   await reportQuietly(d, "removing");
   d.log("remove_started", preview);
-  return ok({ state: "removing", preview });
+  return ok({ state: "removing", preview, ...flag });
 }

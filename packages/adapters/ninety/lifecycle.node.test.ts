@@ -4,9 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NinetyError } from "@potem/ninety/client";
 import type { NinetyTodo } from "@potem/ninety/types";
 import { createdSid } from "./ids";
-import { localState, removeStep, runAction, syncPass } from "./lifecycle";
+import { localState, reconcileReport, removeStep, runAction, syncPass } from "./lifecycle";
+import { createPotemApi } from "./potem-api";
 import { ninetyWorld } from "./lifecycle-harness.test-support";
-import { LIST_A, LIST_B, NOW, TEAM_A, createdFor, settingsWith, setup, sid, todo, todoId } from "./node-harness.test-support";
+import { LIST_A, LIST_B, NOW, ORIGIN, TEAM_A, createdFor, settingsWith, setup, sid, todo, todoId } from "./node-harness.test-support";
+import { FEED_META } from "./feed";
+import { PotemError } from "./potem-api";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -226,9 +229,85 @@ describe("the Potem credential", () => {
     expect(h.task(createdFor(1))).not.toBeNull();
     await h.handler.drain();
   });
+
+  it("remove says when the server no longer takes the credential", async () => {
+    const { h, n } = await active();
+    await h.core.deleteAdapter("ninety");
+    expect(await runAction("remove", {}, n.deps())).toEqual({ status: 200, body: { preview: { tasks: 0, lists: 0 }, credential_revoked: true } });
+    expect(await runAction("remove", { confirm: "Ninety.io" }, n.deps())).toEqual({
+      status: 200,
+      body: { state: "removing", preview: { tasks: 0, lists: 0 }, credential_revoked: true },
+    });
+    await h.handler.drain();
+  });
+});
+
+describe("the state report", () => {
+  it("a re-enable after a server-only removal reports active again", async () => {
+    const { h, n } = await active();
+    await h.core.deleteAdapter("ninety");
+    expect((await syncPass(n.deps())).stopped).toBe("credential_revoked");
+    // The owner enables again on the server: it leaves the state enabling.
+    const begun = await h.core.beginAdapterEnable("ninety");
+    if (!begun.ok) throw new Error("enable refused");
+    const minted = await h.core.mintAdapterCredential("ninety");
+    expect(await h.core.commitAdapterEnable("ninety", minted.pendingHash, begun.startedMs)).toBe(true);
+    await h.core.addAdapterScope("ninety", [LIST_A, LIST_B]);
+    // The adapter's own API for whichever credential it holds.
+    const deps = { ...n.deps(), potem: (credential: string) => createPotemApi({ origin: ORIGIN, credential, send: (req: Request) => h.handler.adapterApi(req) }) };
+    expect((await runAction("enable", {}, deps, { credential: minted.token })).status).toBe(200);
+    await syncPass(deps);
+    expect(await localState(h.store)).toBe("active");
+    expect((await h.core.adapterStates()).map((a) => a.state)).toEqual(["active"]);
+    await h.handler.drain();
+  });
+
+  it("a refused report is sent again by reconcileReport", async () => {
+    const { h, n } = await active();
+    const report = h.potem.reportSelf;
+    h.potem.reportSelf = async () => {
+      throw new PotemError(409, "invalid_state");
+    };
+    expect(await runAction("pause", {}, n.deps())).toEqual({ status: 200, body: { state: "paused" } });
+    expect((await h.core.adapterStates()).map((a) => a.state)).toEqual(["active"]);
+    h.potem.reportSelf = report;
+    await reconcileReport(n.deps());
+    expect((await h.core.adapterStates()).map((a) => a.state)).toEqual(["paused"]);
+    await h.handler.drain();
+  });
+
+  it("a warning not yet sent is sent by reconcileReport while in error", async () => {
+    const { h, n } = await active();
+    n.over.queryTodos = async () => {
+      throw new NinetyError("unauthorized", "refused", 401);
+    };
+    const mutate = h.potem.mutate;
+    h.potem.mutate = async () => {
+      throw new PotemError(503, "unavailable");
+    };
+    await expect(syncPass(n.deps())).resolves.toMatchObject({ stopped: "token_refused" });
+    expect(await localState(h.store)).toBe("error");
+    expect(await warningTasks(h)).toHaveLength(0);
+    h.potem.mutate = mutate;
+    await reconcileReport(n.deps());
+    expect(await warningTasks(h)).toHaveLength(1);
+    await h.handler.drain();
+  });
 });
 
 describe("token warnings", () => {
+  it("a warning with no lists in the mirror goes to the first mapped list", async () => {
+    const { h, n } = await active();
+    await h.store.putMeta(FEED_META, JSON.stringify({ cursor: null, tasks: {}, lists: {} }));
+    n.over.queryTodos = async () => {
+      throw new NinetyError("unauthorized", "refused", 401);
+    };
+    // Refused in the identity check, before inbound reads the feed: the mirror stays empty.
+    await syncPass(n.deps());
+    expect(await warningTasks(h)).toHaveLength(1);
+    await h.handler.drain();
+  });
+
   it("401 creates one warning task and stops", async () => {
     const { h, n } = await active();
     n.over.queryTodos = async () => {

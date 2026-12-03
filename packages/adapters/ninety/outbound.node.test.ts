@@ -7,6 +7,7 @@ import { syncInbound } from "./inbound";
 import { dryRunCompleted, saveSettings, settingsContext } from "./lifecycle";
 import { ninetyWorld } from "./lifecycle-harness.test-support";
 import { LIST_A, NOW, OWNER, createdFor, setup, sid, todo, todoId } from "./node-harness.test-support";
+import { IDENTITY_META } from "./identity";
 import { PLANNED_META, syncOutbound } from "./outbound";
 import { validateSettings } from "./settings";
 
@@ -321,6 +322,42 @@ describe("syncOutbound", () => {
     await h.handler.drain();
   });
 
+  it("plans nothing for a released snapshot", async () => {
+    const { h, n } = await synced("dry_run");
+    await ownerEdit(h, 1, { title: "Owner title" });
+    const s = (await h.store.snapshot(`todo-${todoId(1)}`))!;
+    await h.store.putSnapshot({ ...s, state: "released" });
+    expect((await n.outbound()).planned).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("plans nothing for a missing snapshot", async () => {
+    const { h, n } = await synced("dry_run");
+    await ownerEdit(h, 1, { title: "Owner title" });
+    const s = (await h.store.snapshot(`todo-${todoId(1)}`))!;
+    await h.store.putSnapshot({ ...s, missing: true });
+    expect((await n.outbound()).planned).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("sends nothing once the adapter leaves active during the pass", async () => {
+    const { h, n } = await synced(["title"]);
+    await ownerEdit(h, 1, { title: "After" });
+    const read = n.over.queryTodos;
+    n.over.queryTodos = async (q) => {
+      // The owner pauses after the pass read Ninety.
+      await h.store.putMeta("state", "paused");
+      n.over.queryTodos = read;
+      return (await n.factory("tok")).queryTodos(q);
+    };
+    await h.store.putMeta("state", "active");
+    const r = await n.outbound();
+    expect(r.planned).toHaveLength(1);
+    expect(r.sent).toBe(0);
+    expect(n.updates).toEqual([]);
+    await h.handler.drain();
+  });
+
   it("does nothing while the adapter is removing", async () => {
     const { h, n } = await synced("dry_run");
     await ownerEdit(h, 1, { title: "Owner title" });
@@ -362,6 +399,25 @@ describe("dry-run completion and writes changes", () => {
     expect(await dryRunCompleted(h.store)).toBe(false);
     h.potem.changes = changes;
     await n.outbound();
+    expect(await dryRunCompleted(h.store)).toBe(true);
+    await h.handler.drain();
+  });
+
+  it("a dry run with an error doesn't complete", async () => {
+    const { h, n } = await synced("dry_run");
+    await ownerEdit(h, 1, { title: "Owner title" });
+    // As if the dry run hadn't completed yet: a full pull, with an edit to plan.
+    const fullPass = async () => {
+      await h.store.putMeta("dry_run_done", "");
+      await h.store.putMeta("outbound:feed", "");
+      return n.outbound();
+    };
+    const identity = await h.store.getMeta(IDENTITY_META);
+    await h.store.putMeta(IDENTITY_META, "");
+    expect((await fullPass()).errors).toEqual(["identity_unknown"]);
+    expect(await dryRunCompleted(h.store)).toBe(false);
+    await h.store.putMeta(IDENTITY_META, identity!);
+    expect((await fullPass()).errors).toEqual([]);
     expect(await dryRunCompleted(h.store)).toBe(true);
     await h.handler.drain();
   });

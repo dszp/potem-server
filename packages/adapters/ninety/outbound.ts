@@ -214,8 +214,9 @@ class OutboundRun {
 
     await store.putMeta(OUTBOUND_FEED_META, JSON.stringify({ cursor: pulled.cursor, recheck }));
     if (writesChanged) await markSeen();
-    // A finished dry run that saw every task, with writes unchanged since it began.
-    if (writes === "dry_run" && pulled.full && (await writesGen(store)) === gen && (await store.getSettings()).settings.writes === "dry_run") {
+    // A finished dry run that saw every task without an error, with writes
+    // unchanged since it began.
+    if (writes === "dry_run" && pulled.full && this.result.errors.length === 0 && (await writesGen(store)) === gen && (await store.getSettings()).settings.writes === "dry_run") {
       await store.putMeta(DRY_RUN_DONE_META, String(gen));
     }
   }
@@ -351,7 +352,13 @@ class OutboundRun {
       if (p.reason === "owner_deleted") await store.putSnapshot({ ...e.snap, archived_planned: true });
       return;
     }
-    // Only fields still listed now: the owner may have changed writes since the pass began.
+    // The owner may have paused, removed or changed writes since the pass
+    // began: only fields still listed now, and only while still syncing.
+    const state = await store.getMeta(STATE_META);
+    if (state !== null && state !== "active" && state !== "enabling") {
+      log("outbound_skipped", { todo: p.todoId, reason: `state_${state}` });
+      return;
+    }
     const current = (await store.getSettings()).settings.writes;
     const keys = WRITE_FIELDS.filter((f) => enabledAs(current, f) === "send" && p.fields.includes(NINETY_KEY[f]));
     if (keys.length === 0) return;

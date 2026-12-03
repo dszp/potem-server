@@ -18,6 +18,29 @@ function sources(d: string): string[] {
   });
 }
 
+const SETTINGS_WRITE = /\bputSettings\(/g;
+// Settings are saved through lifecycle.ts saveSettings, which starts a new
+// writes generation; only the stores implement putSettings.
+const SETTINGS_WRITERS = ["packages/adapters/ninety/lifecycle.ts", "packages/adapters/ninety/memory-store.ts", "packages/adapters/ninety/ports.ts", "packages/adapters/ninety/store-contract.ts"];
+
+function filesMatching(re: RegExp): string[] {
+  const hits: string[] = [];
+  for (const dir of ["packages", "workers", "scripts"]) {
+    for (const f of sources(join(root, dir))) {
+      const n = readFileSync(f, "utf8").match(re)?.length ?? 0;
+      for (let i = 0; i < n; i++) hits.push(relative(root, f));
+    }
+  }
+  return hits;
+}
+
+describe("settings", () => {
+  it("are written only by saveSettings and the stores", () => {
+    const outside = [...new Set(filesMatching(SETTINGS_WRITE))].filter((f) => !SETTINGS_WRITERS.includes(f) && !/\/hosts\/.*store/.test(f));
+    expect(outside).toEqual([]);
+  });
+});
+
 describe("the writing Ninety client", () => {
   it("is asked for in exactly one place: outbound.ts", () => {
     const hits: string[] = [];
