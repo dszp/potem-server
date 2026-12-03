@@ -385,3 +385,44 @@ describe("one thing at a time", () => {
     await h.handler.drain();
   });
 });
+
+describe("enable again after the server removed the adapter alone", () => {
+  it("adopts the tasks again by their marked links and syncs them", async () => {
+    const { h, n } = await active([todo(1), todo(2)]);
+    const a = createNinetyAdapter(withCredentials(h, n.deps()));
+    await h.core.deleteAdapter("ninety");
+    await a.tick(NOW);
+    expect(await localState(h.store)).toBe("error");
+
+    // The owner deletes task 2's link meanwhile: nothing marks it as the to-do's.
+    await h.core.applyStandalone({ op: "link.delete", link: h.task(createdFor(2))!.links[0].id });
+
+    // The owner enables it again on the server.
+    const begun = await h.core.beginAdapterEnable("ninety");
+    if (!begun.ok) throw new Error("enable refused");
+    const minted = await h.core.mintAdapterCredential("ninety");
+    expect((await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": minted.token })).status).toBe(200);
+    expect(await h.core.commitAdapterEnable("ninety", minted.pendingHash, begun.startedMs)).toBe(true);
+
+    // Its scope is empty until the owner saves the settings again: every
+    // task is out of reach and nothing is sent for any of them.
+    await a.tick(at(MIN));
+    expect((await h.store.snapshot(snapId(1)))?.missing).toBe(true);
+
+    await h.core.addAdapterScope("ninety", [LIST_A, LIST_B]);
+    n.todos[0].title = "Edited in Ninety";
+    n.todos[1].title = "Also edited in Ninety";
+    await a.tick(at(20 * MIN));
+    expect(await localState(h.store)).toBe("active");
+    expect((await h.core.adapterStates()).map((s) => s.state)).toEqual(["active"]);
+    // Task 1 is the adapter's again, and syncs.
+    expect(await h.core.taskSource(createdFor(1))).toMatchObject({ adapter_id: "ninety", external_id: todoId(1) });
+    expect((await h.store.snapshot(snapId(1)))?.missing).toBe(false);
+    expect(h.task(createdFor(1))?.title).toBe("Edited in Ninety");
+    // Task 2 has no link to adopt it by: it stays the owner's, untouched.
+    expect(await h.core.taskSource(createdFor(2))).toBeNull();
+    expect((await h.store.snapshot(snapId(2)))?.missing).toBe(true);
+    expect(h.task(createdFor(2))?.title).toBe("To-do 2");
+    await h.handler.drain();
+  });
+});

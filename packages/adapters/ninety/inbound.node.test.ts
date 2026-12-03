@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NinetyError } from "@potem/ninety/client";
 import type { NinetyComment, NinetyUser } from "@potem/ninety/types";
-import { syncInbound } from "./inbound";
+import { MISSING_RELEASE_PASSES, syncInbound } from "./inbound";
 import { confirmDeletions } from "./gone";
 import type { Mutation } from "./ports";
 import { COMPANY, LIST_A, LIST_B, ME, NOW, TEAM_A, TEAM_B, createdFor, setup, settingsWith, sid, stubNinety, todo, todoId, urlOf, type Gone } from "./node-harness.test-support";
@@ -374,6 +374,67 @@ describe("syncInbound against the Node handler", () => {
     expect(back).toMatchObject({ owner_deleted: 0, missing: 0, updated: 1 });
     expect(h.task(createdFor(1))?.title).toBe("Back");
     expect((await h.store.snapshot(`todo-${todoId(1)}`))?.missing).toBeFalsy();
+    await h.handler.drain();
+  });
+
+  // The server forgot the task was the adapter's (its ownership row gone, as
+  // a server-only removal leaves every task), and the adapter's next pull is
+  // a full one.
+  async function disowned(h: Awaited<ReturnType<typeof setup>>, sidOf: string) {
+    h.db.prepare("DELETE FROM task_source WHERE task_sid = ?").run(sidOf);
+    const mirror = JSON.parse((await h.store.getMeta("inbound_feed"))!);
+    await h.store.putMeta("inbound_feed", JSON.stringify({ ...mirror, cursor: null }));
+  }
+
+  it("a task the adapter no longer owns is out of reach: nothing is sent for it", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    await h.core.applyStandalone({ op: "link.delete", link: h.task(createdFor(1))!.links[0].id });
+    await disowned(h, createdFor(1));
+    h.sent.length = 0;
+    const r = await h.run([todo(1, { title: "Edited in Ninety" })]);
+    expect(r).toMatchObject({ updated: 0, adopted: 0, missing: 1, errors: [] });
+    expect(h.sent).toEqual([]);
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ state: "live", missing: true });
+    expect(h.task(createdFor(1))?.title).toBe("To-do 1");
+    await h.handler.drain();
+  });
+
+  it("a task the adapter no longer owns that keeps the to-do's link is adopted again, snapshot kept", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    const before = await h.store.snapshot(`todo-${todoId(1)}`);
+    await disowned(h, createdFor(1));
+    const r = await h.run([todo(1, { title: "Edited in Ninety" })]);
+    expect(r).toMatchObject({ adopted: 1, updated: 1, missing: 0, errors: [] });
+    expect(await h.core.taskSource(createdFor(1))).toMatchObject({ adapter_id: "ninety", external_id: todoId(1) });
+    expect(h.task(createdFor(1))?.title).toBe("Edited in Ninety");
+    // The same snapshot, not a new adoption's: its sid and baselines carry on.
+    const after = await h.store.snapshot(`todo-${todoId(1)}`);
+    expect(after).toMatchObject({ task_sid: before!.task_sid, state: "live", missing: false });
+    expect(after!.counter).toBeGreaterThan(before!.counter);
+    await h.handler.drain();
+  });
+
+  it(`a snapshot missing through ${MISSING_RELEASE_PASSES} passes is released, never deleted, and syncs again once back`, async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    await h.core.updateListsConfig({ overrides: { [LIST_A]: "excluded" } });
+    for (let i = 1; i < MISSING_RELEASE_PASSES; i++) await h.run([todo(1)]);
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ state: "live", missing: true });
+    h.sent.length = 0;
+    const last = await h.run([todo(1)]);
+    expect(last).toMatchObject({ released: 1, missing: 0, deleted: 0 });
+    expect(h.sent).toEqual([]);
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ state: "released" });
+    // Released stays quiet while the task is still out of reach.
+    expect(await h.run([todo(1, { title: "Still hidden" })])).toMatchObject({ released: 0, updated: 0, missing: 0 });
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ state: "released" });
+    await h.core.updateListsConfig({ overrides: { [LIST_A]: "todo" } });
+    const back = await h.run([todo(1, { title: "Back" })]);
+    expect(back).toMatchObject({ updated: 1, missing: 0 });
+    expect(h.task(createdFor(1))?.title).toBe("Back");
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ state: "live", missing: false });
     await h.handler.drain();
   });
 

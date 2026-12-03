@@ -22,7 +22,13 @@
 // scope change or lost ownership drop it too (feed.ts). The snapshot stays
 // live and is flagged missing, and nothing is planned for it until it is
 // back; owner_deleted, which is final, needs a deletion record, a 404 and a
-// last list still in the feed.
+// last list still in the feed. A task the feed still carries (it is in a
+// scope list) but that is no longer the adapter's counts as missing too: the
+// server refuses every write to it. When the server forgot the adapter's
+// tasks (it removed the adapter alone and the owner enabled it again), such
+// a task that keeps the to-do's link is adopted again under its snapshot
+// (adoptAgain). A snapshot missing through MISSING_RELEASE_PASSES runs is
+// released: no task is deleted, and it syncs again once its task is back.
 //
 // Rocks and milestones (rocks.ts) are records like to-dos and go through the
 // same planning; a milestone kept as a step plans step ops instead.
@@ -96,6 +102,10 @@ const MAX_BATCH = 25;
 // A create or adoption is followed by the update that brings the rest of the
 // fields across; a third round picks up anything a skipped result left.
 const MAX_ROUNDS = 3;
+// Runs a live snapshot may stay missing before it is released. Releasing
+// deletes nothing and is undone when the task is back (planExisting), so it
+// only stops counting the snapshot as missing.
+export const MISSING_RELEASE_PASSES = 48;
 const DAY_MS = 86_400_000;
 const AUTHOR_MAX = 200;
 const HEX24 = /^[0-9a-f]{24}$/;
@@ -256,13 +266,24 @@ class InboundRun {
       await this.send(items);
     }
     await this.feed.forgetDeletions(this.known());
-    for (const s of this.snaps.values()) if (s.state === "live" && s.missing) this.report.missing++;
+    for (const s of [...this.snaps.values()]) {
+      if (s.state !== "live" || !s.missing) continue;
+      const missing_passes = (s.missing_passes ?? 0) + 1;
+      if (missing_passes >= MISSING_RELEASE_PASSES) {
+        await this.save({ ...s, state: "released", missing_passes });
+        this.report.released++;
+      } else {
+        await this.save({ ...s, missing_passes });
+        this.report.missing++;
+      }
+    }
   }
 
   // --- feed ---
 
   // Pulls, judges the deletion records of tasks with a live snapshot, then
-  // flags each live snapshot missing or back.
+  // flags each live or released snapshot missing or back: missing when its
+  // task isn't in the feed, or is there but no longer the adapter's.
   private async pull(): Promise<void> {
     if (await this.feed.pull()) await this.feed.prune(this.known());
     await this.feed.settleDeletions(async (sid) => {
@@ -272,9 +293,12 @@ class InboundRun {
       return true;
     });
     for (const s of [...this.snaps.values()]) {
-      if (s.state !== "live") continue;
-      const missing = !this.mirror.tasks[s.task_sid];
-      if (missing !== !!s.missing) await this.save({ ...s, missing });
+      if (s.state !== "live" && s.state !== "released") continue;
+      const m = this.mirror.tasks[s.task_sid];
+      const missing = !m || m.owner !== ADAPTER;
+      if (missing === !!s.missing) continue;
+      const { missing_passes: _, ...rest } = s;
+      await this.save(missing ? { ...s, missing } : { ...rest, missing });
     }
   }
 
@@ -544,14 +568,15 @@ class InboundRun {
       return null;
     }
     if (p.target === undefined) return null;
+    // Ninety archives completed to-dos in its weekly meeting; that isn't an edit.
+    if (snap.missing) return p.archived ? null : this.adoptAgain(p, snap);
     if (snap.state === "released") {
-      // Mapped to a list again: still the adapter's task, so it syncs again.
+      // Mapped to a list again, or its task back: still the adapter's task,
+      // so it syncs again.
       snap = { ...snap, state: "live" };
       await this.save(snap);
     }
-    // Ninety archives completed to-dos in its weekly meeting; that isn't an edit.
     if (p.archived) return null;
-    if (snap.missing) return null;
     if (p.step) return this.planStep(p, snap);
     const m = this.mirror.tasks[snap.task_sid];
     // The owner moved it out of every mapped list (spec, Ninety to Potem):
@@ -584,6 +609,51 @@ class InboundRun {
     if (fields.length === 0) return null;
     await this.noteOverwrites(p, snap, fields);
     return this.updateItem(p, snap, fields);
+  }
+
+  // A missing snapshot whose task the feed carries in a scope list, owned by
+  // no adapter, with the to-do's link: the server forgot it was the
+  // adapter's (a server-only removal, then a new enable). The adoption
+  // link.update makes it the adapter's again under the same snapshot, so the
+  // baselines carry on and the next round plans as for any live task. Its id
+  // is numbered from the snapshot's counter (stored first): the first
+  // adoption's fixed id would be answered from the server's old record.
+  // Anything else out of reach (no link, a milestone, another adapter's)
+  // waits and is never written to.
+  private async adoptAgain(p: Prepared, snap: Snapshot): Promise<Item | null> {
+    if (snap.step || !p.url || typeof p.target !== "string") return null;
+    const m = this.mirror.tasks[snap.task_sid];
+    if (!m || m.owner !== null || !m.list || !this.mirror.lists[m.list]) return null;
+    const link = m.links.find((l) => l.url === p.url);
+    if (!link) return null;
+    const list = p.target;
+    return this.afterRejection(p.snapId, list, async () => {
+      const counter = snap.counter + 1;
+      await this.save({ ...snap, counter });
+      const mut = this.mutation(snapMutationId(snap, counter), "link.update", link.id, { external_id: p.mark, url: p.url });
+      return {
+        snapId: p.snapId,
+        mutations: [mut],
+        settle: async (results) => {
+          const o = outcome(results.get(mut.id));
+          if (o.ok) {
+            await this.d.store.putMeta(rejectionsKey(p.snapId), "");
+            // The feed doesn't carry this adoption (Feed.refresh says why).
+            const now = await this.feed.refresh(snap.task_sid);
+            const s = this.snaps.get(p.snapId);
+            if (s && now?.owner === ADAPTER) {
+              const { missing_passes: _, ...rest } = s;
+              await this.save({ ...rest, state: "live", missing: false });
+            }
+            this.report.adopted++;
+          } else if (o.rejected) {
+            await this.reject(p.snapId, list, o.rejected);
+          } else {
+            this.done.add(p.snapId);
+          }
+        },
+      };
+    });
   }
 
   // Fields the owner changed since the snapshot, to another value than the

@@ -181,4 +181,19 @@ export class Feed {
   async task(sid: string): Promise<FeedTask | null> {
     return this.fresh.get(sid) ?? (await this.potem.task(sid));
   }
+
+  // Reads one task again and puts it in the mirror, for a change the feed
+  // may not carry: adopting a task again whose link already holds the mark
+  // writes only the ownership row, so the server logs nothing new for it
+  // (core index-core.ts claimTaskSource retags the task's old log rows).
+  async refresh(sid: string): Promise<MirrorTask | null> {
+    const t = await this.potem.task(sid);
+    if (!t) return null;
+    const m = summarize(t);
+    this.mirror.tasks[sid] = m;
+    if (m.list) this.mirror.last_list[sid] = m.list;
+    this.fresh.set(sid, t);
+    await this.save();
+    return m;
+  }
 }

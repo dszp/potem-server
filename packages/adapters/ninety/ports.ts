@@ -44,6 +44,8 @@ export interface Snapshot {
   // without it, ownership lost), but nothing shows the owner deleted it:
   // nothing is planned for it until it is back.
   missing?: boolean;
+  // Runs in a row that ended with it missing (inbound.ts MISSING_RELEASE_PASSES).
+  missing_passes?: number;
   // A milestone: its rock's id.
   parent?: string;
   // A milestone kept as a step of its rock's task (milestones: "steps"): the
