@@ -83,7 +83,9 @@ const toRock = (o: unknown, p: string): NinetyRock => {
 const toMilestone = (o: unknown, p: string): NinetyMilestone => {
   const m = withId(o, p, "milestone");
   const { ownedByUserId, ...rest } = m;
-  return { ...rest, userId: str(ownedByUserId) ?? str(m.userId) } as unknown as NinetyMilestone;
+  const userId = str(ownedByUserId) ?? str(m.userId);
+  if (!userId) throw badResponse(p, "milestone has no owner id");
+  return { ...rest, userId } as unknown as NinetyMilestone;
 };
 
 function list<T>(body: unknown, path: string, map: (o: unknown, p: string) => T): T[] {
@@ -91,16 +93,38 @@ function list<T>(body: unknown, path: string, map: (o: unknown, p: string) => T)
   return body.map((o) => map(o, path));
 }
 
+const PINNED_ORIGIN = "https://api.public.ninety.io";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+// Host-pin: the Bearer token only ever goes to Ninety's API host, or to loopback for tests.
+function pinnedOrigin(baseUrl: string): string {
+  let u: URL;
+  try {
+    u = new URL(baseUrl);
+  } catch {
+    throw new NinetyError("bad_request", "Ninety baseUrl is not a URL");
+  }
+  const loopback = (u.protocol === "http:" || u.protocol === "https:") && LOOPBACK_HOSTS.has(u.hostname);
+  if (u.origin !== PINNED_ORIGIN && !loopback) throw new NinetyError("bad_request", "Ninety baseUrl must be the Ninety API origin or loopback");
+  return u.origin;
+}
+
+const ID_RE = /^[0-9a-f]{24}$/;
+function checkId(id: string, what: string): string {
+  if (!ID_RE.test(id)) throw new NinetyError("bad_request", `Ninety ${what} id is not a 24-character hex id`);
+  return id;
+}
+
 export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
   const base = (o.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const origin = pinnedOrigin(base);
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const allowWrites = o.allowWrites === true;
 
   async function send(method: string, path: string, query?: Record<string, string>, body?: unknown, retried = false): Promise<Response> {
-    const bare = path;
     const isWrite = method !== "GET" && !(method === "POST" && READ_POSTS.has(path));
     // Refused before fetch is ever called.
-    if (isWrite && !allowWrites) throw new NinetyError("write_refused", `Ninety ${method} ${bare} refused: writes are off`);
+    if (isWrite && !allowWrites) throw new NinetyError("write_refused", `Ninety ${method} ${path} refused: writes are off`);
     const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query).toString()}` : "";
     const headers: Record<string, string> = { Authorization: `Bearer ${o.token}`, Accept: "application/json" };
     const init: RequestInit = { method, headers };
@@ -108,14 +132,17 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
+    const url = `${base}${path}${qs}`;
+    if (new URL(url).origin !== origin) throw new NinetyError("bad_request", `Ninety ${method} ${path} resolves outside the pinned origin`);
     let res: Response;
     try {
-      res = await o.fetch(`${base}${path}${qs}`, init);
+      res = await o.fetch(url, init);
     } catch {
       // The underlying message is dropped: it could echo the request.
-      throw new NinetyError("network", `Ninety ${method} ${bare} could not be reached`);
+      throw new NinetyError("network", `Ninety ${method} ${path} could not be reached`);
     }
     if (res.status === 429 && !retried) {
+      await res.body?.cancel();
       await sleep(RETRY_429_MS);
       return send(method, path, query, body, true);
     }
@@ -125,7 +152,10 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
   async function call(method: string, path: string, opts: { query?: Record<string, string>; body?: unknown; notFoundNull?: boolean } = {}): Promise<unknown> {
     const res = await send(method, path, opts.query, opts.body);
     if (res.status === 404 && opts.notFoundNull) return null;
-    if (!res.ok) throw errorForStatus(res.status, `Ninety ${method} ${path}`);
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw errorForStatus(res.status, `Ninety ${method} ${path}`);
+    }
     try {
       return await res.json();
     } catch {
@@ -156,19 +186,21 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
       return list(await call("GET", "/users", { query: { email } }), "/users", toUser);
     },
     async users() {
-      return list(await call("GET", "/users"), "/users", toUser);
+      // Comment authors may be deactivated; without this they would drop out.
+      return list(await call("GET", "/users", { query: { includeInactive: "true" } }), "/users", toUser);
     },
     queryTodos(q) {
       return walkPaged("/todos/query/paged", TODO_PAGE_SIZE, 1, (page) => ({ ...q, sort: "dueDate", order: "asc", page, pageSize: TODO_PAGE_SIZE }), toTodo);
     },
     async getTodo(id) {
-      const path = `/todos/${encodeURIComponent(id)}`;
+      const path = `/todos/${checkId(id, "to-do")}`;
       const body = await call("GET", path, { notFoundNull: true });
       return body === null ? null : toTodo(body, "/todos/{id}");
     },
     async companyTodos({ deleted }) {
       const out: NinetyTodoSummary[] = [];
       let token: string | undefined;
+      const seen = new Set<string>();
       for (let n = 0; n < MAX_PAGES; n++) {
         const query: Record<string, string> = { limit: String(COMPANY_PAGE_LIMIT), deleted: String(deleted) };
         if (token !== undefined) query.nextToken = token;
@@ -180,6 +212,8 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
         if (next === null || next === undefined) return out;
         // The spec types the cursor as an opaque object; send a string as is, anything else as JSON.
         token = typeof next === "string" ? next : JSON.stringify(next);
+        if (seen.has(token)) throw badResponse("/todos/company", "nextToken repeated");
+        seen.add(token);
       }
       throw badResponse("/todos/company", "too many pages");
     },
@@ -194,11 +228,11 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
       );
     },
     async rockMilestones(rockId) {
-      const path = `/rocks/${encodeURIComponent(rockId)}/milestones`;
+      const path = `/rocks/${checkId(rockId, "rock")}/milestones`;
       return list(await call("GET", path), "/rocks/{id}/milestones", toMilestone);
     },
     async updateTodo(id, patch) {
-      const body = await call("PATCH", `/todos/${encodeURIComponent(id)}`, { body: patch });
+      const body = await call("PATCH", `/todos/${checkId(id, "to-do")}`, { body: patch });
       return toTodo(body, "/todos/{id}");
     },
   };

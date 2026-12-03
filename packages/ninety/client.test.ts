@@ -23,7 +23,9 @@ function stub(replies: Reply[] | ((c: Call) => Reply)) {
     };
     calls.push(c);
     const r = typeof replies === "function" ? replies(c) : replies[Math.min(i++, replies.length - 1)];
-    return typeof r === "function" ? r(c) : r.clone();
+    if (typeof r === "function") return r(c);
+    // A fresh Response each time: cancelling a clone's body waits on its tee sibling.
+    return new Response(await r.clone().text(), { status: r.status, headers: r.headers });
   };
   return { f, calls };
 }
@@ -167,22 +169,75 @@ describe("NinetyClient", () => {
 
   it("never puts the token in an error message", async () => {
     const leaky: Fetch = async () => { throw new Error(`connect failed with Authorization: Bearer ${TOKEN}`); };
-    const cases: Array<[string, () => Promise<unknown>]> = [
-      ["401", () => mk([json({ echo: TOKEN }, 401)]).client.teams()],
-      ["403", () => mk([json({ echo: TOKEN }, 403)]).client.companyTodos({ deleted: false })],
-      ["404", () => mk([json({ echo: TOKEN }, 404)]).client.teams()],
-      ["429", () => mk([json({ echo: TOKEN }, 429)]).client.teams()],
-      ["500", () => mk([json({ echo: TOKEN }, 500)]).client.teams()],
-      ["bad_response", () => mk([json({ echo: TOKEN })]).client.teams()],
-      ["network", () => createNinetyClient({ token: TOKEN, fetch: leaky, sleep: async () => {} }).teams()],
-      ["write_refused", () => mk([json({})]).client.updateTodo(ID(1), { completed: true })],
+    const cases: Array<[string, string, () => Promise<unknown>]> = [
+      ["400", "bad_request", () => mk([json({ echo: TOKEN }, 400)]).client.teams()],
+      ["401", "unauthorized", () => mk([json({ echo: TOKEN }, 401)]).client.teams()],
+      ["403", "forbidden", () => mk([json({ echo: TOKEN }, 403)]).client.companyTodos({ deleted: false })],
+      ["404", "not_found", () => mk([json({ echo: TOKEN }, 404)]).client.teams()],
+      ["429", "rate_limited", () => mk([json({ echo: TOKEN }, 429)]).client.teams()],
+      ["500", "server", () => mk([json({ echo: TOKEN }, 500)]).client.teams()],
+      ["bad_response", "bad_response", () => mk([json({ echo: TOKEN })]).client.teams()],
+      ["network", "network", () => createNinetyClient({ token: TOKEN, fetch: leaky, sleep: async () => {} }).teams()],
+      ["write_refused", "write_refused", () => mk([json({})]).client.updateTodo(ID(1), { completed: true })],
+      ["bad id", "bad_request", () => mk([json({})]).client.getTodo(`x${TOKEN}`)],
     ];
-    for (const [label, run] of cases) {
+    for (const [label, code, run] of cases) {
       const e = await caught(run());
       expect(e, label).toBeInstanceOf(NinetyError);
+      expect(e.code, `${label} code`).toBe(code);
       expect(e.message, `${label} message`).not.toContain(TOKEN);
       expect(String(e.stack), `${label} stack`).not.toContain(TOKEN);
     }
+    const bad = await caught(Promise.resolve().then(() => createNinetyClient({ token: TOKEN, fetch: leaky, baseUrl: `https://evil.example.com/${TOKEN}` })));
+    expect(bad.message, "baseUrl message").not.toContain(TOKEN);
+  });
+
+  it("refuses a baseUrl outside the Ninety origin, allowing loopback", async () => {
+    const f: Fetch = async () => json([]);
+    for (const url of ["https://evil.example.com/v1", "http://api.public.ninety.io/v1", "https://api.public.ninety.io.evil.example.com/v1", "https://api.public.ninety.io@evil.example.com/v1", "not a url", "ftp://localhost/v1"]) {
+      expect(() => createNinetyClient({ token: TOKEN, fetch: f, baseUrl: url }), url).toThrow(NinetyError);
+    }
+    for (const url of ["http://127.0.0.1:8787/v1", "http://localhost:8787/v1", "https://localhost/v1", "http://[::1]:8787/v1", "https://api.public.ninety.io/v1"]) {
+      expect(() => createNinetyClient({ token: TOKEN, fetch: f, baseUrl: url }), url).not.toThrow();
+    }
+  });
+
+  it("every request URL stays on the pinned origin (an id cannot redirect it)", async () => {
+    const { client, calls } = mk([json([])]);
+    // `//host` in a path would change the origin if concatenated carelessly.
+    expect((await caught(client.usersByEmail("a@example.com").then(() => client.getTodo("@evil.example.com")))).code).toBe("bad_request");
+    expect(calls.every((c) => new URL(c.url).origin === "https://api.public.ninety.io")).toBe(true);
+  });
+
+  it("users() asks for inactive users and usersByEmail does not", async () => {
+    const { client, calls } = mk([json([{ id: ID(1), teamIds: [] }])]);
+    await client.users();
+    await client.usersByEmail("pat@example.com");
+    expect(new URL(calls[0].url).searchParams.get("includeInactive"), "users").toBe("true");
+    expect(new URL(calls[1].url).searchParams.has("includeInactive"), "usersByEmail").toBe(false);
+    expect(new URL(calls[1].url).searchParams.get("email")).toBe("pat@example.com");
+  });
+
+  it("ids that are not 24 hex characters are bad_request before fetch", async () => {
+    const { client, calls } = mk([json({})], { allowWrites: true });
+    for (const [label, run] of [
+      ["getTodo", () => client.getTodo("../teams")],
+      ["rockMilestones", () => client.rockMilestones("abc")],
+      ["updateTodo", () => client.updateTodo("ZZZZZZZZZZZZZZZZZZZZZZZZ", {})],
+    ] as const) {
+      expect((await caught(run())).code, label).toBe("bad_request");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("a milestone with no owner id is bad_response", async () => {
+    const { client } = mk([json([{ _id: ID(7), rockId: ID(3), title: "M" }])]);
+    expect((await caught(client.rockMilestones(ID(3)))).code).toBe("bad_response");
+  });
+
+  it("companyTodos stops on a repeated nextToken", async () => {
+    const { client } = mk([json({ data: [], pagination: { nextToken: "same" } })]);
+    expect((await caught(client.companyTodos({ deleted: false }))).code).toBe("bad_response");
   });
 
   it("maps 500 to server and a thrown fetch to network", async () => {
