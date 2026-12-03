@@ -13,7 +13,7 @@ function taskData(over: Partial<FeedTask> = {}): FeedTask {
     list_id: "D", title: "T", status: "notStarted", body: null, importance: "normal", categories: [], due: null, start: null,
     reminder: { on: false, at: null }, completed_at: null, recurrence: null, created_at: "2026-11-01T10:00:00Z",
     modified_at: null, order: null, my_day: { committed_day: null, committed_order: null, postponed_day: null },
-    subresources_complete: true, steps: [], links: [], attachments: [], ...over,
+    subresources_complete: true, steps: [], links: [], attachments: [], source: null, ...over,
   };
 }
 const task = (id: string, over: Partial<FeedTask> = {}): FeedChange => ({ kind: "task", id, seq: 1, deleted: false, data: taskData(over), field_clock: {} });

@@ -8,6 +8,7 @@ import { loadIdentity } from "../auth/microsoft";
 import { ownerIndex } from "../owner-index";
 import type { AppEnv } from "../ports";
 import type { Caller } from "../adapters/auth";
+import { adapterNames } from "../adapters/registry";
 import type { Props } from "../types";
 import { VERSION } from "../version";
 import { attachmentBySid } from "./attachments";
@@ -124,11 +125,9 @@ export async function dispatchApi(req: Request, env: AppEnv, caller: Caller, bg:
 }
 
 // GET /api/v1/sync/changes?cursor=&limit=&scope= — one page of the change feed.
+// An adapter's page holds only its scope lists, the tasks in them and the
+// tasks it owns (change-feed.ts changesSince).
 async function syncChanges(url: URL, env: AppEnv, caller: Caller): Promise<Response> {
-  // An adapter sees only its scope lists and the tasks it owns. That filter
-  // comes with the adapter feed (task_source, plan Task 7); until then an
-  // adapter gets no feed rather than the owner's whole account.
-  if (caller.kind === "adapter") return error("adapter_scope", 403);
   const q = url.searchParams;
   const rawLimit = q.get("limit");
   if (rawLimit !== null && !/^\d{1,6}$/.test(rawLimit)) return error("bad_limit", 400);
@@ -136,6 +135,8 @@ async function syncChanges(url: URL, env: AppEnv, caller: Caller): Promise<Respo
     cursor: q.get("cursor"),
     limit: rawLimit === null ? undefined : Number(rawLimit),
     scope: q.get("scope") ?? undefined,
+    names: adapterNames(env.ADAPTERS),
+    ...(caller.kind === "adapter" ? { adapter: caller.adapterId } : {}),
   });
   if (result.ok) return json(result.page);
   // 410: the client discards its cursor and runs a full sync (section 4.3).
@@ -151,8 +152,9 @@ async function excludedLists(env: AppEnv): Promise<Response> {
 }
 
 // GET /api/v1/tasks/{sid} — one task, for a search hit or an out-of-scope link.
-// An adapter gets only a task in one of its scope lists (plan Task 7 adds the
-// tasks it owns); any other is not_found, so it learns nothing of the rest.
+// An adapter gets only a task in one of its scope lists or one it owns, the
+// same rule as its feed; any other is not_found, so it learns nothing of the
+// rest.
 async function taskBySid(rawSid: string, env: AppEnv, caller: Caller): Promise<Response> {
   let sid: string;
   try {
@@ -162,8 +164,8 @@ async function taskBySid(rawSid: string, env: AppEnv, caller: Caller): Promise<R
   }
   if (!SID_RE.test(sid)) return error("not_found", 404);
   const index = ownerIndex(env);
-  const task = await index.syncTask(sid);
-  if (task && caller.kind === "adapter") {
+  const task = await index.syncTask(sid, adapterNames(env.ADAPTERS));
+  if (task && caller.kind === "adapter" && task.data.source?.adapter !== caller.adapterId) {
     const scope = await index.adapterScope(caller.adapterId);
     const list = task.data.list_id?.toLowerCase();
     if (!scope.some((s) => s.list_sid.toLowerCase() === list)) return error("not_found", 404);
@@ -178,7 +180,7 @@ async function search(url: URL, env: AppEnv): Promise<Response> {
   const raw = url.searchParams.get("q") ?? "";
   const query = raw.length <= MAX_QUERY_CHARS ? ftsTerms(raw) : "";
   if (!query) return error("bad_query", 400);
-  const tasks = await ownerIndex(env).syncSearch(query, SEARCH_LIMIT);
+  const tasks = await ownerIndex(env).syncSearch(query, SEARCH_LIMIT, adapterNames(env.ADAPTERS));
   return json({ results: tasks.map((t) => ({ kind: "task", ...t })) });
 }
 

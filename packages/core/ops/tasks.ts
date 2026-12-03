@@ -3,9 +3,14 @@ import { myDayEnabled } from "../auth/microsoft";
 import { GraphError, type GraphClient } from "../graph/client";
 import { SubstrateError, type SubstrateTask } from "../graph/substrate-client";
 import { LinkedResourceSchema, TodoTaskSchema, type Attachment, type TodoTask } from "../graph/types";
-import { createChecklistItem, createLinkedResource, getFileAttachment, listAttachments } from "../graph/todo-resources";
+import { createChecklistItem, createLinkedResource, getFileAttachment, getTaskWithSubresources, listAttachments } from "../graph/todo-resources";
 import { loadAttachmentConfig, loadLinkRules } from "../config/loader";
 import { runLinkRules, type LinkRuleMatch } from "../config/link-rules-engine";
+import { refusesExternalId } from "../adapters/mark";
+import { adapterNames, parseAdapters } from "../adapters/registry";
+import { composeGraphBody, cutGraphBody } from "../adapters/comments-body";
+import type { SourceComment } from "../adapters/comments";
+import type { AppEnv } from "../ports";
 import { attachFile, bytesFromBase64, PER_FILE_MAX_BYTES } from "../upload/graph-upload";
 import { toGraphDate, toGraphDateTime } from "../util/dates";
 import { bestEffort, getGraphInnerErrorCode, isGraphNotFound, reserveSid, type OpsContext } from "./context";
@@ -96,11 +101,13 @@ async function linkRulesAfterWrite(ctx: OpsContext, listId: string, load: () => 
 async function applyLinkRules(ctx: OpsContext, listId: string, task: TodoTask): Promise<LinkRulesOutcome> {
   const config = await loadLinkRules(ctx.env);
   if (config.rules.filter((r) => r.enabled).length === 0) return { created: [], skipped: [], failed: [] };
-  const matches = runLinkRules(config, task);
-  if (matches.length === 0) return { created: [], skipped: [], failed: [] };
+  // A task an adapter owns keeps the adapter's link; rules never touch it.
+  if ((await ctx.index.taskOwner(task.id)) !== null) return { created: [], skipped: [], failed: [] };
+  const out: LinkRulesOutcome = { created: [], skipped: [], failed: [] };
+  const matches = runLinkRules(config, task, linkRuleGuard(ctx.env, out.skipped));
+  if (matches.length === 0) return out;
 
   let hasLink = (task.linkedResources ?? []).length > 0;
-  const out: LinkRulesOutcome = { created: [], skipped: [], failed: [] };
   const baseUrl = `${taskUrl(listId, task.id)}/linkedResources`;
   for (const match of matches) {
     if (hasLink) {
@@ -130,6 +137,19 @@ async function applyLinkRules(ctx: OpsContext, listId: string, task: TodoTask): 
   return out;
 }
 
+// The link rules' guard: a rule's link whose externalId carries a configured
+// adapter's prefix is skipped and logged, so no rule writes a look-alike mark.
+export function linkRuleGuard(env: AppEnv, skipped: LinkRulesOutcome["skipped"]) {
+  const adapters = parseAdapters(env.ADAPTERS);
+  return {
+    reserved: (v: string) => refusesExternalId(v, adapters),
+    onReserved: (match: LinkRuleMatch) => {
+      skipped.push({ match, reason: "adapter_reserved_prefix" });
+      log.warn("link_rule_reserved_prefix", { rule_id: match.rule_id });
+    },
+  };
+}
+
 // ---- create / update / delete ----------------------------------------------
 
 type Importance = "low" | "normal" | "high";
@@ -152,6 +172,16 @@ export type CreateTaskInput = {
   recurrence?: TodoTask["recurrence"];
   // The sync API's sid for the new task (see reserveSid).
   sid?: string;
+  // An adapter's create (sync/executor.ts): the task is the adapter's
+  // (task_source) and carries its marked link; requires `sid`.
+  source?: TaskSourceInput;
+};
+
+export type TaskSourceInput = {
+  adapter_id: string;
+  // The upstream id, without the adapter's prefix.
+  external_id: string;
+  link: { url: string; title?: string; application_name: string; external_id: string } | null;
 };
 
 // Only supplied fields are sent. The body is text unless body_type says html.
@@ -165,7 +195,12 @@ export function createTask(
     const dates = graphDateFields(ctx.env.TIMEZONE, input);
     if (!dates.ok) return dates;
     const graphBody: Record<string, unknown> = { title: input.title, ...dates.value };
-    if (input.body !== undefined) graphBody.body = { content: input.body, contentType: input.body_type ?? "text" };
+    if (input.body !== undefined) {
+      // An adapter's task has no comments yet; composing escapes any line
+      // that would read as the separator when the body comes back.
+      const content = input.source && input.body_type !== "html" ? composeGraphBody(input.body, "", []) : input.body;
+      graphBody.body = { content, contentType: input.body_type ?? "text" };
+    }
     if (input.importance !== undefined) graphBody.importance = input.importance;
     if (input.status !== undefined) graphBody.status = input.status;
     if (input.isReminderOn !== undefined) graphBody.isReminderOn = input.isReminderOn;
@@ -180,6 +215,7 @@ export function createTask(
     }
     // Committed: nothing below may fail the op.
     await reserveSid(ctx, "task", input.sid, task.id);
+    if (input.source) return finishSourceCreate(ctx, list_id, task, input.sid ?? "", input.source);
     await upsertTask(ctx, task, list_id);
     const link_rules = await linkRulesAfterWrite(ctx, list_id, async () => task);
     // A task this create just made has no steps, links or attachments, so its
@@ -192,6 +228,92 @@ export function createTask(
       );
     }
     return ok({ list_id, task, link_rules });
+  });
+}
+
+// The rest of an adapter's create, after Graph made the task: the
+// task_source row, then the marked link. When either can't be written the task
+// is deleted again and its sid released, so no unowned or unmarked copy stays
+// and the adapter's retry with the same sid starts over. Link rules never run:
+// the task is the adapter's from the start.
+async function finishSourceCreate(
+  ctx: OpsContext,
+  list_id: string,
+  task: TodoTask,
+  sid: string,
+  source: TaskSourceInput,
+): Promise<ToolResult<{ list_id: string; task: TodoTask; link_rules: LinkRulesOutcome }>> {
+  // True when the task is gone again. The row and the sid are let go only then.
+  const undo = async (claimed: boolean): Promise<boolean> => {
+    try {
+      await ctx.graph.deleteResource(taskUrl(list_id, task.id));
+    } catch (e) {
+      if (!isGraphNotFound(e)) {
+        // It stays the adapter's (when claimed), so its removal can find it.
+        log.error("adapter_create_undo_failed", { task_id: task.id, error: String(e) });
+        return false;
+      }
+    }
+    await deleteTaskRow(ctx, task.id);
+    await bestEffort("index_forget_created_task_failed", { task_id: task.id }, () =>
+      ctx.index.forgetCreatedTask(sid, task.id, claimed ? { adapter_id: source.adapter_id, external_id: source.external_id } : undefined),
+    );
+    return true;
+  };
+  let claim: Awaited<ReturnType<OpsContext["index"]["claimTaskSource"]>>;
+  try {
+    claim = await ctx.index.claimTaskSource(sid, source.adapter_id, source.external_id, task.id);
+  } catch (e) {
+    await undo(false);
+    throw e;
+  }
+  if (claim !== "ok") {
+    await undo(false);
+    if (claim === "unmapped") throw new Error("adapter_sid_not_reserved");
+    return err(claim === "duplicate" ? "duplicate_link" : "sid_in_use", { list_id });
+  }
+  await upsertTask(ctx, task, list_id);
+  if (source.link) {
+    try {
+      const link = await createLinkedResource(ctx.graph, list_id, task.id, {
+        applicationName: source.link.application_name,
+        displayName: source.link.title,
+        externalId: source.link.external_id,
+        webUrl: source.link.url,
+      });
+      await bestEffort("index_upsert_linked_resource_failed", { task_id: task.id }, () =>
+        ctx.index.upsertLinkedResource(task.id, list_id, link),
+      );
+    } catch (e) {
+      await undo(true);
+      throw e;
+    }
+  }
+  return ok({ list_id, task, link_rules: { created: [], skipped: [], failed: [] } });
+}
+
+// An earlier attempt of an adapter's create may have made `task_id` and lost
+// its response. The task is taken only with proof that this create made it:
+// it already carries the create's marked link. A task with the same title
+// and no mark may be one the owner typed by hand, and claiming it would let
+// the adapter's removal delete it, so that answers ambiguous_create and
+// nothing changes. A create without a link has no proof to find.
+export function finishFoundSourceTask(
+  ctx: OpsContext,
+  input: { list_id: string; task_id: string; sid: string; source: TaskSourceInput },
+): Promise<ToolResult<{ task_id: string }>> {
+  const { list_id, task_id, sid, source } = input;
+  return ctx.writes.run(async () => {
+    if (!source.link) return err("ambiguous_create", { list_id });
+    const found = await getTaskWithSubresources(ctx.graph, list_id, task_id);
+    const marked = (found.linkedResources ?? []).some((l) => l.externalId === source.link?.external_id);
+    if (!marked) return err("ambiguous_create", { list_id });
+    await reserveSid(ctx, "task", sid, task_id);
+    await upsertTask(ctx, found, list_id);
+    const claim = await ctx.index.claimTaskSource(sid, source.adapter_id, source.external_id, task_id);
+    if (claim === "unmapped") return err("ambiguous_create", { list_id });
+    if (claim !== "ok") return err(claim === "duplicate" ? "duplicate_link" : "sid_in_use", { list_id });
+    return ok({ task_id });
   });
 }
 
@@ -214,7 +336,47 @@ export type UpdateTaskInput = {
   recurrence?: TodoTask["recurrence"] | null;
   // ETag from a prior read; sent as If-Match.
   if_match?: string;
+  // An adapter's new comments for its task (capped, as they will be stored),
+  // to write into the Graph body. Graph mode only (sync/executor.ts).
+  source_comments?: SourceComment[];
 };
+
+// The Graph body an update writes. A task an adapter owns keeps its comments
+// in the body below a separator (adapters/comments-body.ts), so a new
+// description goes in with the stored comments, and new comments go in with
+// the description Graph holds now: read under the lease and cut, so an edit
+// the owner made in To Do that delta hasn't brought yet is kept. When that
+// body can't be cut, or is HTML, comments alone write nothing (`unchanged`
+// is the task as read). An HTML body is written as sent, without the comments. Every
+// other task gets the body as sent.
+type GraphBody = { content: string; contentType: string };
+async function graphBodyFor(
+  ctx: OpsContext,
+  input: UpdateTaskInput,
+  url: string,
+): Promise<ToolResult<{ body?: GraphBody; unchanged?: TodoTask }>> {
+  const plain = input.body === undefined ? {} : { body: { content: input.body, contentType: input.body_type ?? "text" } };
+  if (input.body === undefined && input.source_comments === undefined) return ok({});
+  if (input.body_type === "html") return ok(plain);
+  const owned = await ctx.index.ownedTaskSource(input.task_id);
+  if (!owned) return ok(plain);
+  const name = adapterNames(ctx.env.ADAPTERS)[owned.adapter_id] ?? owned.adapter_id;
+  const comments = input.source_comments ?? owned.comments;
+  if (input.body !== undefined) return ok({ body: { content: composeGraphBody(input.body, name, comments), contentType: "text" } });
+  let current: TodoTask;
+  try {
+    current = await ctx.graph.getJson(url, TodoTaskSchema);
+  } catch (e) {
+    if (isGraphNotFound(e)) return err("task_not_found", { list_id: input.list_id, task_id: input.task_id });
+    throw e;
+  }
+  // An HTML note can't be cut as text, and writing it back as a text note
+  // would turn its markup into the note's words.
+  if (current.body?.contentType?.toLowerCase() === "html") return ok({ unchanged: current });
+  const cut = cutGraphBody(current.body?.content ?? "");
+  if ("unreadable" in cut) return ok({ unchanged: current });
+  return ok({ body: { content: composeGraphBody(cut.description, name, comments), contentType: "text" } });
+}
 
 // The day a task's completion is stamped on, as Graph returns it.
 const completedDay = (t: TodoTask): string | null => t.completedDateTime?.dateTime?.slice(0, 10) ?? null;
@@ -234,7 +396,9 @@ export function updateTask(
     if (!dates.ok) return dates;
     const graphBody: Record<string, unknown> = { ...dates.value };
     if (input.title !== undefined) graphBody.title = input.title;
-    if (input.body !== undefined) graphBody.body = { content: input.body, contentType: input.body_type ?? "text" };
+    const body = await graphBodyFor(ctx, input, url);
+    if (!body.ok) return body;
+    if (body.value.body) graphBody.body = body.value.body;
     // completed_date stays a UTC date: converting local midnight to UTC would
     // move the date back a day for any zone east of UTC.
     if (completed_date !== undefined) {
@@ -292,6 +456,13 @@ export function updateTask(
       }
     }
 
+    // Only comments were to be written, into a body the server can't cut:
+    // the body is left as it is.
+    const unchanged = body.value.unchanged;
+    if (Object.keys(graphBody).length === 0 && unchanged) {
+      await upsertTask(ctx, unchanged, list_id);
+      return ok({ list_id, task: unchanged });
+    }
     let task: TodoTask;
     try {
       task = await ctx.graph.patchJson(url, graphBody, TodoTaskSchema, { ifMatch: mainIfMatch });
@@ -357,7 +528,9 @@ const after = (iso: string | undefined, sinceMs: number) => !!iso && Date.parse(
 // caller can adopt it.
 export async function findCreatedTasks(
   ctx: OpsContext,
-  input: { list_id: string; title: string; since_ms: number; sid?: string },
+  // `claim: false` leaves a single match unreserved: the caller decides
+  // whether it is this create's (an adapter's create, finishFoundSourceTask).
+  input: { list_id: string; title: string; since_ms: number; sid?: string; claim?: boolean },
 ): Promise<TodoTask[]> {
   // A standalone create is atomic: there is never an earlier attempt to find.
   if (ctx.source === "standalone") return [];
@@ -377,7 +550,7 @@ export async function findCreatedTasks(
   // A task another mutation made (its sid was the app's) is not this one's.
   const owned = titled.length ? await ctx.index.createCandidates("task", titled.map((t) => t.id)) : {};
   const found = titled.filter((t) => !owned[t.id]?.app_owned);
-  if (found.length === 1) {
+  if (found.length === 1 && input.claim !== false) {
     await reserveSid(ctx, "task", input.sid, found[0].id);
     await upsertTask(ctx, found[0], input.list_id);
   }

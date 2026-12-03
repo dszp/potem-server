@@ -152,6 +152,7 @@ export function generateFeed(opts: FixtureOpts): FeedChange[] {
       }),
       links: [],
       attachments: [],
+      source: null,
     };
     out.push({ kind: "task", id: uuid(), seq: ++seq, deleted: false, data, field_clock: {} });
   }

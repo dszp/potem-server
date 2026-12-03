@@ -778,6 +778,63 @@ const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 16,
+    apply: (sql) => {
+      // Which adapter owns a task: the only authority (a link whose external_id
+      // looks like a mark owns nothing). Keyed by the task's sid, so the row
+      // follows the task through a move that changes its Graph ID. external_id
+      // is the upstream id without the adapter's prefix. comments is the
+      // adapter's comment list as JSON, already capped; comments_dropped counts
+      // what the cap left out. prior_status is the task's status before the
+      // adapter completed it, restored on reopen. A row stays when its task is
+      // deleted: the sid is spent, and the deletion still belongs to the adapter.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS task_source (
+          task_sid         TEXT PRIMARY KEY,
+          adapter_id       TEXT NOT NULL,
+          external_id      TEXT NOT NULL,
+          comments         TEXT NOT NULL DEFAULT '[]',
+          comments_dropped INTEGER NOT NULL DEFAULT 0,
+          prior_status     TEXT,
+          UNIQUE (adapter_id, external_id)
+        )
+      `);
+      // The adapter a logged change belongs to, for the adapter's feed.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(sync_log)").toArray().map((c) => c.name);
+      if (!cols.includes("adapter_id")) sql.exec("ALTER TABLE sync_log ADD COLUMN adapter_id TEXT");
+    },
+  },
+  {
+    version: 17,
+    apply: (sql) => {
+      // Every task's log row names the adapter that owns the task when it is
+      // logged, so a deletion still reaches the adapter's feed. One trigger
+      // on the log covers every writer of it (the task triggers and the
+      // explicit inserts alike).
+      sql.exec(`
+        CREATE TRIGGER IF NOT EXISTS sync_log_task_adapter AFTER INSERT ON sync_log
+        WHEN new.kind = 'task'
+        BEGIN
+          UPDATE sync_log SET adapter_id = (SELECT adapter_id FROM task_source WHERE task_sid = new.sid)
+           WHERE seq = new.seq;
+        END
+      `);
+      // The Graph body came back with the comments separator somewhere the
+      // server can't cut it (adapters/comments-body.ts); the description kept
+      // is the last one read.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(task_source)").toArray().map((c) => c.name);
+      if (!cols.includes("body_unreadable")) sql.exec("ALTER TABLE task_source ADD COLUMN body_unreadable INTEGER NOT NULL DEFAULT 0");
+      // Bumped whenever an adapter's scope changes. Its feed cursors carry the
+      // generation they were issued under; an older one answers 410.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS adapter_scope_gen (
+          adapter_id TEXT PRIMARY KEY,
+          gen        INTEGER NOT NULL
+        )
+      `);
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in

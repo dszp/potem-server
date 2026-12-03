@@ -27,7 +27,7 @@ const task = (id: string, listId: string): FeedChange => ({
     due: null, start: null, reminder: { on: false, at: null }, completed_at: null, recurrence: null,
     created_at: null, modified_at: null, order: null,
     my_day: { committed_day: null, committed_order: null, postponed_day: null },
-    subresources_complete: true, steps: [], links: [], attachments: [],
+    subresources_complete: true, steps: [], links: [], attachments: [], source: null,
   },
 });
 

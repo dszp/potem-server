@@ -403,7 +403,12 @@ Authorization: Bearer <access token>
         "links": [ { "id": "0190…", "url": "https://…", "title": "…", "app": "…",
                      "external_id": null } ],
         "attachments": [ { "id": "0190…", "name": "invoice.pdf", "size": 48213,
-                           "content_type": "application/pdf" } ]
+                           "content_type": "application/pdf" } ],
+        "source": { "adapter": "ninety", "external_id": "…", "url": "https://…",
+                    "name": "Ninety.io",
+                    "comments": [ { "author": "…", "at": "2026-11-23T20:00:00Z",
+                                    "edited_at": null, "text": "…" } ],
+                    "comments_dropped": 0, "body_unreadable": false }
       },
       "field_clock": { "title": 1795470000000, "status": 1795470100000 } },
     { "kind": "task", "id": "0190…", "seq": 18006, "deleted": true }
@@ -449,6 +454,20 @@ Rules:
   after them, so the app must not depend on the order (section 4.3).
 - A link's `external_id` is Graph's `externalId`: an ID its creator chose, or `null`.
   The server sets it to the link's `sid` on every link the app creates (section 5.4).
+- `source` is `null` unless an adapter owns the task (section 5.7). A task is an
+  adapter's only when the server holds its ownership row; a link whose `external_id`
+  looks like an adapter's mark gives `null`. `source.adapter` is the adapter's id and
+  `source.external_id` the upstream id without the adapter's prefix. `source.url` is
+  the URL of the task's link that carries the mark (`<adapter>:<external_id>`), or
+  `null` when the task has no such link or its URL isn't `http` or `https`.
+  `source.name` is the adapter's display name from `ADAPTERS`, or its id when it is no
+  longer configured. `source.comments` are the adapter's comments, oldest first:
+  `author`, `at` and `edited_at` (ISO 8601, `edited_at` may be `null`) and `text`,
+  plain text the app shows as text, never HTML. `source.comments_dropped` counts the
+  older comments the cap left out (section 5.7). `body` is the description only: the
+  comments are never in it. `source.body_unreadable` is `true` when Microsoft To Do
+  sent a note the server couldn't separate from its comments, or an HTML note (section
+  5.7); `body` is then the last description the server could read.
 - Attachment bytes aren't in the feed. The app fetches them with
   `GET /api/v1/attachments/{sid}`, which streams them through the server from Graph
   (section 4.6).
@@ -463,7 +482,8 @@ Rules:
 - A deletion record followed later by the same `id` without `deleted` is an undelete.
   This happens when a Microsoft To Do move is matched a cycle late (section 2).
 - On `410 cursor_reset` or `410 cursor_expired`, start a full sync. Keep local
-  unsent edits and send them after the full sync.
+  unsent edits and send them after the full sync. An adapter also gets
+  `410 cursor_reset` after the owner changes its scope (section 5.7).
 
 ### 4.4 Cost of a full sync
 
@@ -890,7 +910,7 @@ Content-Type: application/json
 | `list_group.reorder` | `position` | Substrate `OrderDateTime` on the group |
 | `list_group.delete` | — | Each list in the group is moved out (Substrate `PATCH taskfolders/{id}`), then Substrate `DELETE foldergroups/{id}`. The lists stay. |
 | `task.create` | `list_id`, any task field | Graph `POST`, then any Substrate fields |
-| `task.update` | any subset of: `title`, `body`, `status`, `completed_at`, `importance`, `due`, `start`, `reminder`, `categories`, `recurrence` | Graph `PATCH` with only those fields |
+| `task.update` | any subset of: `title`, `body`, `status`, `completed_at`, `importance`, `due`, `start`, `reminder`, `categories`, `recurrence` | Graph `PATCH` with only those fields. On a task an adapter owns, a text `body` goes to Graph with the adapter's comments below it (section 5.7) |
 | `task.delete` | — | Graph `DELETE` |
 | `task.move` | `list_id`, optional `position` | Substrate re-parent, with `move_task`'s fallback |
 | `task.reorder` | `position` | Substrate `OrderDateTime`, via `reorder.ts` |
@@ -1100,6 +1120,137 @@ A repeat of an upload that was refused with `sid_in_use` or `ambiguous_create` g
 same `409` again, not `duplicate`.
 
 `capabilities.attachment_upload: true` says the server has this route.
+
+### 5.7 Adapters
+
+An adapter is a server-side client that keeps tasks in step with another service,
+such as a ticket system. It sends the same mutations through its own entry point with
+a credential of its own, not the owner's token. It may write only into the lists the
+owner put in its scope, and only to tasks it owns. Any other mutation is `rejected` with
+`adapter_scope`. The same answer is given whether or not the target exists outside the
+adapter's scope.
+
+A task is the adapter's when the server holds an ownership row for it. Only two
+mutations write that row: an adapter's `task.create` and an adapter's adoption
+`link.update`. A link whose `external_id` merely starts with an adapter's prefix (its
+id followed by `:`) doesn't make the task the adapter's. Removing an adapter deletes
+every task it owns.
+
+**Fields only an adapter may send.** From the owner's apps each of these is
+`unknown_fields`, as it would be without adapters.
+
+| Op | Field | Meaning |
+| --- | --- | --- |
+| `task.create` | `source_external_id` | Required. The adapter's mark for the task: its prefix and the upstream id, such as `example:42`. Each mark names one task. |
+| `task.create` | `link` | `{ "url", "title", "external_id" }`, or `null` for a task without a link. `url` must match the adapter's link pattern and `external_id` must equal `source_external_id`. |
+| `task.update` | `source_comments` | The upstream comments, the full list each time: `[{ "author", "at", "edited_at", "text" }]`: `author` at most 200 characters, `at` and `edited_at` (or null) ISO 8601 times with at most millisecond precision, `text` plain text. Any other shape is `invalid_field:source_comments`. |
+| `link.update` | `external_id` | Adoption: the mark for a task the adapter didn't create. Sent with `url`, the task's current link. |
+
+`status` in an adapter's `task.update` is `completed` or `reopen` (any other value is
+`invalid_field:status`). `completed` remembers the status it replaces; `reopen` puts
+that status back, or `notStarted`, and changes nothing on a task that isn't completed.
+`reopen` from the owner's apps is `invalid_field:status`. An adapter can't send
+`completed_at` (`invalid_field:completed_at`): completion goes through `status`. The
+`url` of an adapter's `link.create` must match its link pattern (`invalid_field:url`).
+
+**`task.create`.** The server creates the task, writes the ownership row, then creates
+the link. If the link can't be created, the server deletes the task again and the
+mutation fails; a later attempt with the same `sid` starts over. When a retry of the
+same mutation finds a task with the same title (section 5.4), it takes that task only
+if the task already carries the create's marked link. Otherwise, or when the create has
+no link, the retry is `rejected` with `ambiguous_create` and the task stays the owner's:
+it may be one the owner made by hand. A mark another task
+already holds, or a link `url` already on a live task in the adapter's scope, is
+`rejected` with `duplicate_link`. A new `task.create` with the `sid` of a task the
+adapter owns answers `sid_in_use` while the task exists and `deleted` after; a resend of
+the create that made the task (the same mutation `id`, section 5.4) answers `applied`.
+
+**Adoption.** A `link.update` with `external_id` and `url` makes a task the adapter's.
+The task must be in a scope list, owned by no adapter, and its link's URL must match
+the adapter's link pattern and equal `url`; otherwise the result is `adapter_scope`. A
+mark another task holds is `duplicate_link`. The server writes the ownership row, then
+the link's `external_id`: by changing it in place when the server variable
+`ADOPT_PATCH_EXTERNAL_ID` is `true`, otherwise by deleting the link and creating it
+again from `url` with the same `sid`. A retry that finds the link gone creates it from
+`url`.
+
+**Comments.** The server keeps the newest 50 comments by `at`, then drops the oldest
+until the stored comments, serialized as JSON with every field, are at most 32 KiB,
+and counts what it dropped. A change to the
+stored comments puts the task in the change feed, where they are `source.comments`
+(section 4.2).
+
+**Comments in Microsoft To Do.** Graph keeps one note per task, so in Graph mode the
+server writes an owned task's note as the description, a blank line, a separator line
+and the comments:
+
+```
+<description>
+
+⸻ Comments (from <name>) · managed by Potem ⸻
+**<author>** · <YYYY-MM-DD HH:mm UTC>
+<text>
+
+**<author>** · <YYYY-MM-DD HH:mm UTC>
+<text>
+```
+
+`<name>` is the adapter's display name; without comments nothing follows the
+description. A description line that starts with `⸻ Comments (from ` is written with a
+backslash in front (and one backslash more when it already starts with backslashes).
+The server writes this text when an adapter's `task.update` changes the comments
+(only then: an unchanged list writes nothing to Graph) and whenever a text `body` is
+written to an owned task, by the adapter, the owner's apps or MCP. For comments alone
+it first reads the note from Graph and keeps the description Graph holds, so an edit
+made in To Do that hasn't reached the server yet is kept. Text below the separator is
+the server's: an edit made there in To Do is replaced on the next write. An HTML `body`
+is written as sent, without the comments, and while the note in Graph is HTML an
+adapter's comments-only update writes nothing to Graph.
+
+When a note comes back from Graph, the server cuts it before storing it: everything
+from the first separator line is dropped, with the white space at the end of what is
+left. A line counts as the separator line whatever its line ending and trailing white
+space. The rest of the note is kept as Graph sent it, line endings included, so a note
+with no separator line is stored byte for byte (less the backslash on an escaped line).
+The feed's `body` is what is left. A note with `⸻ Comments (from ` anywhere else
+(inside HTML, in the middle of a line), an HTML note, or a note over 1 MiB can't be
+cut: the server keeps the description it had and sets
+`source.body_unreadable` to `true` until a note it can cut arrives; while it is set, an
+adapter's comments-only update writes nothing to Graph. Standalone mode has no Graph
+note: the comments are only in `source.comments`.
+
+**The adapter's feed.** An adapter's `GET /sync/changes` carries the lists in its scope
+(no other list, list group, theme image or app settings), the tasks in those lists, and
+the tasks it owns wherever they are, including their deletions and a move to a list
+outside its scope. Ownership is the server's current record: a task the adapter no
+longer owns (its record forgotten, or the adapter removed and enabled again under the
+same id) is not in its feed, nor are the deletions of tasks it owned before it was
+removed. Its lists have `group_id` `null`, since it gets no list group records. Its cursors carry its scope's generation. When the owner adds a list
+to its scope or removes one, its next pull with an earlier cursor answers
+`410 cursor_reset`, and it starts over with a full sync of what the new scope holds. A
+list the adapter makes itself (`list.create`) joins its scope without a 410. An owner's
+cursor sent by an adapter is `410 cursor_reset`; an adapter's cursor sent with the
+owner's token is `400 bad_cursor`. `backfill.remaining` counts only the tasks its feed
+carries. `GET /tasks/{sid}` answers an adapter by the same rule and is `404 not_found`
+for any other task. A task that isn't the adapter's and leaves its scope gets no
+deletion record in its feed.
+
+**`list.delete`.** An adapter may delete only a list it created, and only while the
+list is synced and holds no task on the server. Otherwise the result is
+`adapter_scope`.
+
+**Protection from other writers.** While an adapter is configured, no other writer can
+give a link that adapter's mark or change an adapter's link:
+
+| Error | When |
+| --- | --- |
+| `adapter_reserved_prefix` | An MCP tool sends an `external_id` that starts with a configured adapter's prefix. A link rule whose output would carry one skips that link and reports it as skipped. |
+| `adapter_owned_link` | The owner's `link.update` or `link.delete`, or an MCP tool, changes the link of a task an adapter owns. Link rules never run on such a task. |
+| `duplicate_link` | See `task.create` and adoption above. |
+
+The owner's `link.create` and `link.update` never take an `external_id`: the server sets
+it to the link's `sid` (section 5.4). A link that arrives from Microsoft To Do is stored
+as it is and makes no task an adapter's.
 
 ---
 
@@ -1994,6 +2145,9 @@ These are cheap in migration v4 and expensive to retrofit, so they're built now:
 
 ## Revisions
 
+- 2026-12-03: sections 4.2, 4.3, 5.2 and 5.7: tasks carry `source` (an adapter's
+  ownership and comments); an adapter's own filtered feed and its scope 410; an owned
+  task's To Do note holds the comments below a separator that the server cuts on read.
 - 2026-11-28: section 4.10: every order value (`order`, `committed_order`, a step's `order`,
   `sort_key`) has one form, seven fractional digits and `Z`, so text order is time order.
   Section 10.4 no longer asks clients to parse `sort_key` as an instant.

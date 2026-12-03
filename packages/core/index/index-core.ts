@@ -48,11 +48,13 @@ import {
 import { applyMigrations, seedAppSettings } from "./migrations";
 import { isAdapterId, isAdapterState, type AdapterStateName } from "../adapters/registry";
 import { hashCredential, hashesEqual, isCredentialHash, looksLikeCredential, newCredential } from "../adapters/credentials";
+import { capComments, type SourceComment } from "../adapters/comments";
+import { cutGraphBody } from "../adapters/comments-body";
 import { parseSyncSource, type SyncSource } from "./sync-source";
 import {
   bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
-  type FeedResult, type FeedThemeImage, type ImageStyle, type SmartList, type SmartListTheme,
+  type AdapterNames, type FeedResult, type FeedThemeImage, type ImageStyle, type SmartList, type SmartListTheme,
 } from "./change-feed";
 import { loadListsConfig, storeListsConfig } from "../config/loader";
 import { ListsConfigSchema, type ListsConfig } from "../config/schemas";
@@ -207,6 +209,16 @@ const APPEARANCE_BACKOFF_MAX_MS = 6 * 3_600_000;
 interface AppearanceBackoff {
   failures: number;
   next_at: number;
+}
+
+// A task's task_source row (migration v16): the adapter that owns it.
+export interface TaskSourceRow {
+  adapter_id: string;
+  // The upstream id, without the adapter's prefix.
+  external_id: string;
+  comments: SourceComment[];
+  comments_dropped: number;
+  prior_status: string | null;
 }
 
 // Delivery-health view of the Graph change-notification (webhook) path. The
@@ -517,6 +529,7 @@ export class IndexCore implements TokenProvider {
   async addAdapterScope(id: string, listSids: string[]): Promise<void> {
     requireAdapterId(id);
     this.#transact(() => {
+      const before = this.#scopeSize(id);
       for (const sid of listSids) {
         this.#sql.exec(
           "INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 0)",
@@ -524,15 +537,38 @@ export class IndexCore implements TokenProvider {
           sid.toLowerCase(),
         );
       }
+      if (this.#scopeSize(id) !== before) this.#bumpScopeGeneration(id);
     });
   }
 
   async removeAdapterScope(id: string, listSids: string[]): Promise<void> {
     this.#transact(() => {
+      const before = this.#scopeSize(id);
       for (const sid of listSids) {
         this.#sql.exec("DELETE FROM adapter_scopes WHERE adapter_id = ? AND list_sid = ?", id, sid.toLowerCase());
       }
+      if (this.#scopeSize(id) !== before) this.#bumpScopeGeneration(id);
     });
+  }
+
+  #scopeSize(id: string): number {
+    return this.#sql.exec<{ n: number }>("SELECT count(*) AS n FROM adapter_scopes WHERE adapter_id = ?", id).one().n;
+  }
+
+  // The owner changed what the adapter may see, so its feed cursors are
+  // spent: its next pull answers 410 and it starts over (change-feed.ts). The
+  // adapter's own list.create (markListCreatedByAdapter) doesn't count: the
+  // new list is empty and its feed carries it from then on.
+  #bumpScopeGeneration(id: string): void {
+    this.#sql.exec(
+      `INSERT INTO adapter_scope_gen (adapter_id, gen) VALUES (?, 1)
+         ON CONFLICT (adapter_id) DO UPDATE SET gen = gen + 1`,
+      id,
+    );
+  }
+
+  #scopeGeneration(id: string): number {
+    return this.#sql.exec<{ gen: number }>("SELECT gen FROM adapter_scope_gen WHERE adapter_id = ?", id).toArray()[0]?.gen ?? 0;
   }
 
   // Only the adapter's own list.create calls this, once the list is made: it
@@ -571,13 +607,19 @@ export class IndexCore implements TokenProvider {
       .map((r) => ({ id: r.adapter_id, state: r.state as AdapterStateName, synced_fields: JSON.parse(r.synced_fields) as string[] }));
   }
 
-  // Everything the server holds for one adapter.
+  // Everything the server holds for one adapter. Its tasks stay; only the
+  // rows that made them its own go.
   async deleteAdapter(id: string): Promise<void> {
     this.#transact(() => {
-      // Migration v16 adds task_source, whose rows for this adapter go here too.
-      for (const table of ["adapter_credentials", "adapter_scopes", "adapter_state"]) {
+      for (const table of ["adapter_credentials", "adapter_scopes", "adapter_state", "task_source"]) {
         this.#sql.exec(`DELETE FROM ${table} WHERE adapter_id = ?`, id);
       }
+      // Its deletion records stop naming it, so an adapter enabled again
+      // under the same id isn't sent the deletions of tasks it never had.
+      this.#sql.exec("UPDATE sync_log SET adapter_id = NULL WHERE adapter_id = ?", id);
+      // Its scope is gone; the generation keeps counting, so a cursor from
+      // before can't match a later scope.
+      this.#bumpScopeGeneration(id);
     });
   }
 
@@ -587,10 +629,218 @@ export class IndexCore implements TokenProvider {
       .exec<{ adapter_id: string }>(
         `SELECT adapter_id FROM adapter_credentials
          UNION SELECT adapter_id FROM adapter_scopes
-         UNION SELECT adapter_id FROM adapter_state`,
+         UNION SELECT adapter_id FROM adapter_state
+         UNION SELECT adapter_id FROM task_source`,
       )
       .toArray()
       .map((r) => r.adapter_id);
+  }
+
+  // -- task_source (migration v16) ---------------------------------------------
+  // The only record of which adapter owns a task. Rows are written only by an
+  // adapter's own task.create and its adoption link.update, inside the write
+  // lease (sync/executor.ts); a link that merely looks like a mark owns nothing.
+
+  async taskSource(taskSid: string): Promise<TaskSourceRow | null> {
+    const r = this.#sql
+      .exec<{ adapter_id: string; external_id: string; comments: string; comments_dropped: number; prior_status: string | null }>(
+        "SELECT adapter_id, external_id, comments, comments_dropped, prior_status FROM task_source WHERE task_sid = ?",
+        taskSid.toLowerCase(),
+      )
+      .toArray()[0];
+    if (!r) return null;
+    return {
+      adapter_id: r.adapter_id,
+      external_id: r.external_id,
+      comments: JSON.parse(r.comments) as SourceComment[],
+      comments_dropped: r.comments_dropped,
+      prior_status: r.prior_status,
+    };
+  }
+
+  // The task_source row of the task with this Graph ID, and the task's sid.
+  async ownedTaskSource(taskGraphId: string): Promise<(TaskSourceRow & { task_sid: string }) | null> {
+    const r = this.#sql
+      .exec<{ task_sid: string }>(
+        "SELECT s.task_sid FROM task_source s JOIN entity_map m ON m.kind = 'task' AND m.sid = s.task_sid WHERE m.graph_id = ?",
+        taskGraphId,
+      )
+      .toArray()[0];
+    if (!r) return null;
+    const row = await this.taskSource(r.task_sid);
+    return row ? { ...row, task_sid: r.task_sid } : null;
+  }
+
+  // The adapter that owns the task with this Graph ID (the ops' addressing), or null.
+  async taskOwner(taskGraphId: string): Promise<string | null> {
+    return (
+      this.#sql
+        .exec<{ adapter_id: string }>(
+          `SELECT s.adapter_id FROM task_source s JOIN entity_map m ON m.kind = 'task' AND m.sid = s.task_sid
+            WHERE m.graph_id = ?`,
+          taskGraphId,
+        )
+        .toArray()[0]?.adapter_id ?? null
+    );
+  }
+
+  // Makes a task the adapter's. "ok" also when this exact row is already
+  // there (a retry); "owned" when the task has a row of another adapter or
+  // upstream id; "duplicate" when the upstream id already names another task;
+  // "unmapped" when the sid doesn't name `taskGraphId` (the sid's reservation
+  // is best-effort, so a row keyed by it could otherwise own nothing, or
+  // another task).
+  async claimTaskSource(
+    taskSid: string,
+    adapterId: string,
+    externalId: string,
+    taskGraphId: string,
+  ): Promise<"ok" | "owned" | "duplicate" | "unmapped"> {
+    requireAdapterId(adapterId);
+    const sid = taskSid.toLowerCase();
+    return this.#transact(() => {
+      const mapped = this.#sql
+        .exec("SELECT 1 FROM entity_map WHERE kind = 'task' AND sid = ? AND graph_id = ?", sid, taskGraphId)
+        .toArray().length > 0;
+      if (!mapped) return "unmapped";
+      const mine = this.#sql
+        .exec<{ adapter_id: string; external_id: string }>("SELECT adapter_id, external_id FROM task_source WHERE task_sid = ?", sid)
+        .toArray()[0];
+      if (mine) return mine.adapter_id === adapterId && mine.external_id === externalId ? "ok" : "owned";
+      if (this.#externalIdTaken(adapterId, externalId)) return "duplicate";
+      this.#sql.exec("INSERT INTO task_source (task_sid, adapter_id, external_id) VALUES (?, ?, ?)", sid, adapterId, externalId);
+      // A row logged before the claim (an adopted task) belongs to it now.
+      this.#sql.exec("UPDATE sync_log SET adapter_id = ? WHERE kind = 'task' AND sid = ?", adapterId, sid);
+      return "ok";
+    });
+  }
+
+  #externalIdTaken(adapterId: string, externalId: string): boolean {
+    return this.#sql.exec("SELECT 1 FROM task_source WHERE adapter_id = ? AND external_id = ?", adapterId, externalId).toArray().length > 0;
+  }
+
+  async taskSourceExternalIdTaken(adapterId: string, externalId: string): Promise<boolean> {
+    return this.#externalIdTaken(adapterId, externalId);
+  }
+
+  // The task sid an adapter's upstream id names, or null.
+  async taskSourceSid(adapterId: string, externalId: string): Promise<string | null> {
+    return (
+      this.#sql
+        .exec<{ task_sid: string }>("SELECT task_sid FROM task_source WHERE adapter_id = ? AND external_id = ?", adapterId, externalId)
+        .toArray()[0]?.task_sid ?? null
+    );
+  }
+
+  // Undoes an adapter task.create whose task was deleted again before it was
+  // whole (its link write failed): the sid lets go of that task, so the
+  // adapter's retry with the same sid creates afresh, and the ownership row
+  // goes when it is the one this create wrote (`source`). Touches nothing when
+  // the sid names another task.
+  async forgetCreatedTask(taskSid: string, taskGraphId: string, source?: { adapter_id: string; external_id: string }): Promise<void> {
+    const sid = taskSid.toLowerCase();
+    this.#transact(() => {
+      if (source) {
+        this.#sql.exec(
+          "DELETE FROM task_source WHERE task_sid = ? AND adapter_id = ? AND external_id = ?",
+          sid, source.adapter_id, source.external_id,
+        );
+        this.#sql.exec("UPDATE sync_log SET adapter_id = NULL WHERE kind = 'task' AND sid = ? AND adapter_id = ?", sid, source.adapter_id);
+      }
+      const mapped = this.#sql.exec("SELECT 1 FROM entity_map WHERE kind = 'task' AND sid = ? AND graph_id = ?", sid, taskGraphId).toArray().length > 0;
+      if (!mapped) return;
+      this.#sql.exec("DELETE FROM entity_map WHERE kind = 'task' AND sid = ?", sid);
+      this.#sql.exec("DELETE FROM field_clock WHERE kind = 'task' AND sid = ?", sid);
+    });
+  }
+
+  // Stores an owned task's comments (capped) and logs the task when they changed.
+  async setTaskSourceComments(taskSid: string, comments: SourceComment[]): Promise<{ changed: boolean; dropped: number }> {
+    const sid = taskSid.toLowerCase();
+    const { kept, dropped } = capComments(comments);
+    const json = JSON.stringify(kept);
+    return this.#transact(() => {
+      const row = this.#sql
+        .exec<{ comments: string; comments_dropped: number }>("SELECT comments, comments_dropped FROM task_source WHERE task_sid = ?", sid)
+        .toArray()[0];
+      if (!row) return { changed: false, dropped };
+      if (row.comments === json && row.comments_dropped === dropped) return { changed: false, dropped };
+      this.#sql.exec("UPDATE task_source SET comments = ?, comments_dropped = ? WHERE task_sid = ?", json, dropped, sid);
+      // The comments ride in the task's feed record, so a change is a change
+      // to the task.
+      this.#logLiveTask(sid);
+      return { changed: true, dropped };
+    });
+  }
+
+  // Logs a live task (by sid) as changed, for a change the task triggers
+  // don't see: a field of its task_source row. A deleted task stays as logged.
+  #logLiveTask(sid: string): void {
+    const live = this.#sql
+      .exec<{ list_sid: string | null }>(
+        `SELECT (SELECT sid FROM entity_map WHERE kind = 'list' AND graph_id = t.list_id) AS list_sid
+           FROM entity_map m JOIN tasks t ON t.task_id = m.graph_id WHERE m.kind = 'task' AND m.sid = ?`,
+        sid,
+      )
+      .toArray()[0];
+    if (!live) return;
+    this.#sql.exec("DELETE FROM sync_log WHERE kind = 'task' AND sid = ?", sid);
+    this.#sql.exec("INSERT INTO sync_log (kind, sid, deleted, list_sid, at_ms) VALUES ('task', ?, 0, ?, ?)", sid, live.list_sid, Date.now());
+  }
+
+  // The status an owned task had before its adapter completed it; null clears.
+  async setTaskSourcePriorStatus(taskSid: string, status: string | null): Promise<void> {
+    this.#sql.exec("UPDATE task_source SET prior_status = ? WHERE task_sid = ?", status, taskSid.toLowerCase());
+  }
+
+  // Whether a live task in one of the adapter's scope lists has a mirrored
+  // link with this URL.
+  async adapterLinkTaken(adapterId: string, url: string): Promise<boolean> {
+    return (
+      this.#sql
+        .exec(
+          `SELECT 1 FROM linked_resources k
+             JOIN tasks t ON t.task_id = k.task_id
+             JOIN entity_map lm ON lm.kind = 'list' AND lm.graph_id = t.list_id
+             JOIN adapter_scopes s ON s.adapter_id = ? AND s.list_sid = lm.sid
+            WHERE k.web_url = ? LIMIT 1`,
+          adapterId,
+          url,
+        )
+        .toArray().length > 0
+    );
+  }
+
+  // The sid of the task a step or link (named by its own sid) belongs to.
+  async parentTaskSid(kind: "step" | "link", sid: string): Promise<string | null> {
+    const [table, key] = kind === "step" ? ["checklist_items", "item_id"] : ["linked_resources", "link_id"];
+    return (
+      this.#sql
+        .exec<{ sid: string }>(
+          `SELECT tm.sid FROM entity_map m JOIN ${table} c ON c.${key} = m.graph_id
+             JOIN entity_map tm ON tm.kind = 'task' AND tm.graph_id = c.task_id
+            WHERE m.kind = ? AND m.sid = ?`,
+          kind,
+          sid.toLowerCase(),
+        )
+        .toArray()[0]?.sid ?? null
+    );
+  }
+
+  // Whether the mirror holds any task in the list.
+  async listHasTasks(listId: string): Promise<boolean> {
+    return this.#sql.exec("SELECT 1 FROM tasks WHERE list_id = ? LIMIT 1", listId).toArray().length > 0;
+  }
+
+  // Points a sid at the entity that replaced the one it named (an adoption
+  // that deletes a link and creates it again). False when the sid doesn't
+  // name `fromGraphId` or `toGraphId` already has a sid.
+  async moveSid(kind: string, sid: string, fromGraphId: string, toGraphId: string): Promise<boolean> {
+    return this.#transact(() => {
+      if (this.#sql.exec("SELECT 1 FROM entity_map WHERE kind = ? AND graph_id = ?", kind, toGraphId).toArray().length) return false;
+      this.#sql.exec("UPDATE entity_map SET graph_id = ? WHERE kind = ? AND sid = ? AND graph_id = ?", toGraphId, kind, sid, fromGraphId);
+      return this.#sql.exec("SELECT 1 FROM entity_map WHERE kind = ? AND sid = ? AND graph_id = ?", kind, sid, toGraphId).toArray().length > 0;
+    });
   }
 
   async markReauthRequired(reason: string, claims?: string): Promise<void> {
@@ -804,12 +1054,44 @@ export class IndexCore implements TokenProvider {
       this.deleteTask(task.id);
       return;
     }
-    const row = taskToRow(task, listId);
+    const row = taskToRow(this.#descriptionOnly(task), listId);
     const modified = task.lastModifiedDateTime ? Date.parse(task.lastModifiedDateTime) : NaN;
     this.#clocked("task", task.id, Number.isNaN(modified) ? Date.now() : modified, () =>
       this.#sql.exec(UPSERT_TASK_SQL, ...TASK_COLUMNS.map((c) => row[c])),
     );
     this.#stampTask(task.id);
+  }
+
+  // A task an adapter owns has its comments in the Graph body below a
+  // separator (adapters/comments-body.ts); the mirror keeps only the
+  // description, so the feed's body is the note and the comments ride in
+  // source. A body the server can't cut keeps the description the mirror
+  // has, and the task is marked body_unreadable until a readable one
+  // arrives. Every other task, and every task while no adapter owns any, is
+  // stored as Graph sent it. An HTML note on an owned task counts as a body
+  // the server can't cut.
+  #descriptionOnly(task: TodoTask): TodoTask {
+    if (task.body?.content == null) return task;
+    const owned = this.#sql
+      .exec<{ task_sid: string; body_unreadable: number }>(
+        "SELECT s.task_sid, s.body_unreadable FROM task_source s JOIN entity_map m ON m.kind = 'task' AND m.sid = s.task_sid WHERE m.graph_id = ?",
+        task.id,
+      )
+      .toArray()[0];
+    if (!owned) return task;
+    // An HTML note can't be cut as text.
+    const cut = task.body.contentType?.toLowerCase() === "html" ? { unreadable: true as const } : cutGraphBody(task.body.content);
+    const unreadable = "unreadable" in cut ? 1 : 0;
+    if (unreadable !== owned.body_unreadable) {
+      this.#sql.exec("UPDATE task_source SET body_unreadable = ? WHERE task_sid = ?", unreadable, owned.task_sid);
+      // The flag is in the feed record; the body itself may not change.
+      this.#logLiveTask(owned.task_sid);
+    }
+    if (!("unreadable" in cut)) return { ...task, body: { ...task.body, content: cut.description } };
+    const kept = this.#sql
+      .exec<{ body_content: string | null; body_type: string | null }>("SELECT body_content, body_type FROM tasks WHERE task_id = ?", task.id)
+      .toArray()[0];
+    return { ...task, body: kept?.body_content == null ? undefined : { content: kept.body_content, contentType: kept.body_type ?? "text" } };
   }
 
   // Runs a write to one entity's row and stamps the field clock of each
@@ -2240,13 +2522,20 @@ export class IndexCore implements TokenProvider {
   }
 
   // One page of the change feed. See change-feed.ts for the cursor rules.
-  syncChanges(opts: { cursor?: string | null; limit?: number; scope?: string }): FeedResult {
-    return changesSince(this.#sql, { ...opts, timeZone: this.#env.TIMEZONE });
+  // `adapter`: the page for that adapter (its scope and its tasks). `names`:
+  // the configured adapters' display names, for each task's source.
+  syncChanges(opts: { cursor?: string | null; limit?: number; scope?: string; adapter?: string; names?: AdapterNames }): FeedResult {
+    const { adapter, ...rest } = opts;
+    return changesSince(this.#sql, {
+      ...rest,
+      timeZone: this.#env.TIMEZONE,
+      ...(adapter === undefined ? {} : { adapter: { id: adapter, gen: this.#scopeGeneration(adapter) } }),
+    });
   }
 
   // One task by sid, with its steps, links and attachment details.
-  syncTask(sid: string): ReturnType<typeof taskBySid> {
-    return taskBySid(this.#sql, sid, this.#env.TIMEZONE);
+  syncTask(sid: string, names?: AdapterNames): ReturnType<typeof taskBySid> {
+    return taskBySid(this.#sql, sid, this.#env.TIMEZONE, names);
   }
 
   // One attachment by sid: the Graph IDs needed to fetch its bytes, plus the
@@ -2444,12 +2733,12 @@ export class IndexCore implements TokenProvider {
 
   // FTS search answered with feed-shaped tasks, in one call (one RPC on
   // Cloudflare instead of one per hit).
-  syncSearch(query: string, limit: number): NonNullable<ReturnType<typeof taskBySid>>[] {
+  syncSearch(query: string, limit: number, names?: AdapterNames): NonNullable<ReturnType<typeof taskBySid>>[] {
     const { rows } = this.search({ query, limit, include_checklist: true });
     const ids = rows.slice(0, limit).map((r) => r.task_id);
     const sids = taskSids(this.#sql, ids);
     return ids.flatMap((id) => {
-      const t = sids[id] ? taskBySid(this.#sql, sids[id], this.#env.TIMEZONE) : null;
+      const t = sids[id] ? taskBySid(this.#sql, sids[id], this.#env.TIMEZONE, names) : null;
       return t ? [t] : [];
     });
   }

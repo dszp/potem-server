@@ -96,6 +96,10 @@ export interface AppEnv {
   // Optional: the adapters this server knows, a JSON array (core/adapters/registry.ts).
   // Empty or unset turns every adapter path off.
   ADAPTERS?: string;
+  // Optional: "true" adopts a task's link by PATCHing its externalId; anything
+  // else replaces the link (delete and create). Default false until Graph is
+  // known to accept the PATCH (sync/executor.ts adoptLink).
+  ADOPT_PATCH_EXTERNAL_ID?: string;
   MS_TENANT_ID: string;
   MS_CLIENT_ID: string;
   MS_CLIENT_SECRET: string;

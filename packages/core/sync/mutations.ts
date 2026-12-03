@@ -101,6 +101,19 @@ export const ALLOWED_FIELDS: Record<MutationOp, readonly string[]> = {
   "theme_image.delete": [],
   "settings.update": UPDATABLE["settings.update"],
 };
+// Fields only an adapter may send (docs/SYNC-API.md section 5.7), on top of
+// ALLOWED_FIELDS. From any other caller they are unknown_fields, as before
+// adapters existed.
+export const ADAPTER_FIELDS: Partial<Record<MutationOp, readonly string[]>> = {
+  // `link`: the task's marked link, or null; `source_external_id`: the mark
+  // that makes the task the adapter's (task_source).
+  "task.create": ["link", "source_external_id"],
+  // The adapter's comments on its task, the full list each time.
+  "task.update": ["source_comments"],
+  // Adoption: the mark for a task the adapter didn't create.
+  "link.update": ["external_id"],
+};
+
 // A parent reference, not a field of the entity: it gets no field clock.
 const PARENT_REFS = new Set(["list_id", "task_id"]);
 
@@ -183,7 +196,9 @@ export type Executor = (input: ExecInput) => Promise<ExecOutcome>;
 // this mutation's create made the entity: after the executor created it, or on
 // a retry whose earlier attempt did. Never for a duplicate (the stored result
 // is only reported) or a create whose sid was already someone else's.
+// `fields`: what this caller may send beyond ALLOWED_FIELDS (ADAPTER_FIELDS).
 export interface CallerRules {
+  fields?: Partial<Record<MutationOp, readonly string[]>>;
   refuse(m: MutationIn, attempt: { retry: boolean }): Promise<string | null>;
   created(m: MutationIn): Promise<void>;
 }
@@ -217,7 +232,7 @@ function isPosition(p: unknown): p is Position {
   return (k === "top" || k === "bottom") && v === true;
 }
 
-function validate(raw: unknown): MutationIn | { id: string; error: string } {
+function validate(raw: unknown, extra: CallerRules["fields"] = {}): MutationIn | { id: string; error: string } {
   const m = (raw ?? {}) as Record<string, unknown>;
   const id = typeof m.id === "string" && ID_RE.test(m.id) ? m.id : "";
   if (!id) return { id: String(m.id ?? ""), error: "bad_id" };
@@ -229,7 +244,7 @@ function validate(raw: unknown): MutationIn | { id: string; error: string } {
   if (m.fields !== undefined && (typeof m.fields !== "object" || m.fields === null || Array.isArray(m.fields))) {
     return { id, error: "bad_fields" };
   }
-  const allowed = ALLOWED_FIELDS[m.op as MutationOp];
+  const allowed = [...ALLOWED_FIELDS[m.op as MutationOp], ...(extra[m.op as MutationOp] ?? [])];
   if (m.fields) {
     const extra = Object.keys(m.fields).filter((f) => !allowed.includes(f));
     if (extra.length) return { id, error: `unknown_fields:${extra.join(",")}` };
@@ -309,7 +324,7 @@ export async function applyBatch(
   const uncreated = new Set<string>();
 
   for (const raw of body.mutations) {
-    const v = validate(raw);
+    const v = validate(raw, opts.rules?.fields);
     if ("error" in v) {
       const r: MutationResult = { id: v.id, status: "rejected", error: v.error };
       results.push(r);
@@ -482,8 +497,11 @@ async function applyOne(
   // and completion together, so setting either sets both.
   // My Day fields aren't merged per field (myday.* aren't updates), so
   // myday.remove's postponed_day gets no clock.
+  // An adapter-only field is the adapter's alone to write, so it needs no clock.
   const stamped = new Set(
-    Object.keys(fields).filter((field) => !(isCreate(m.op) && PARENT_REFS.has(field)) && !m.op.startsWith("myday.")),
+    Object.keys(fields).filter(
+      (field) => !(isCreate(m.op) && PARENT_REFS.has(field)) && !m.op.startsWith("myday.") && !ADAPTER_FIELDS[m.op]?.includes(field),
+    ),
   );
   if (kind === "task" && (stamped.has("status") || stamped.has("completed_at"))) {
     stamped.add("status");

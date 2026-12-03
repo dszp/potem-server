@@ -3,6 +3,7 @@ import type { AppEnv, IndexBackend } from "../ports";
 import { GraphError, type GraphClient } from "../graph/client";
 import type { SubstrateClient } from "../graph/substrate-client";
 import type { SyncSource } from "../index/sync-source";
+import type { AdapterEntry } from "../adapters/registry";
 import { WriteLease, type WriteQueue } from "./write-lease";
 
 // What every write op needs, built once per caller (one MCP tool call, one sync
@@ -31,6 +32,9 @@ export interface OpsContext {
   // "standalone" to the index alone (ops/standalone/). The index's stored source, read
   // once per caller; each exported op dispatches on it in its first line.
   source: SyncSource;
+  // The adapter this op runs for (its mutations through the adapter entry);
+  // absent for the owner (the apps, MCP). Decides who may write a marked link.
+  adapter?: AdapterEntry;
 }
 
 export function opsContext(deps: Omit<OpsContext, "writes"> & { writes?: WriteQueue }): OpsContext {

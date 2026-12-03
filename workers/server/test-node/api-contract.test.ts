@@ -7,7 +7,7 @@ import { describe, it, expect } from "vitest";
 import { IndexCore } from "@potem/core/index/index-core";
 import { openDatabase, sqlDb, transactor } from "../src/hosts/node/sqlite-db";
 import { stateStore } from "../src/hosts/node/state-store";
-import { OPS, UPDATABLE } from "@potem/core/sync/mutations";
+import { ADAPTER_FIELDS, OPS, UPDATABLE } from "@potem/core/sync/mutations";
 import type { FeedChange } from "@potem/core/index/change-feed";
 import { handleApiRequest } from "@potem/core/api/router";
 import type { AppEnv } from "@potem/core/ports";
@@ -62,6 +62,10 @@ function populatedFeed(): FeedChange[] {
   c.replaceAttachments("T1", "L1", [
     { id: "A1", name: "a.pdf", size: 1, contentType: "application/pdf", "@odata.type": "#microsoft.graph.taskFileAttachment" },
   ] as never);
+  // T1 belongs to an adapter, so its source is filled in.
+  const t1 = sql.exec<{ sid: string }>("SELECT sid FROM entity_map WHERE kind = 'task' AND graph_id = 'T1'").one().sid;
+  c.claimTaskSource(t1, "example", "42", "T1");
+  c.setTaskSourceComments(t1, [{ author: "Pat Example", at: "2026-11-24T09:00:00Z", edited_at: null, text: "done?" }]);
   const r = c.syncChanges({ limit: 1000 });
   if (!r.ok) throw new Error(r.error);
   return r.page.changes;
@@ -80,6 +84,16 @@ describe("change feed matches section 4.2", () => {
       expect(keyPaths(sent).sort()).toEqual(keyPaths(documented).sort());
     });
   }
+
+  it("every source field is documented", () => {
+    type WithSource = { data: { source: unknown } };
+    const documented = example.changes.find((c) => c.kind === "task" && c.deleted === false) as unknown as WithSource;
+    const sent = feed.find((c) => c.kind === "task" && !c.deleted) as unknown as WithSource;
+    expect(typeof sent.data.source === "object" && sent.data.source !== null, "the populated task has a source").toBe(true);
+    expect(typeof documented.data.source === "object" && documented.data.source !== null, "the 4.2 example shows a source").toBe(true);
+    expect(keyPaths(sent.data.source).sort()).toEqual(keyPaths(documented.data.source).sort());
+    for (const path of keyPaths(sent.data.source)) expect(DOC, `source.${path}`).toContain(`source.${path.split(".")[0].replace("[]", "")}`);
+  });
 
   it("a deletion record carries only kind, id, seq and deleted", () => {
     const documented = example.changes.find((c) => c.deleted === true)!;
@@ -116,6 +130,22 @@ describe("mutations match section 5.2", () => {
       .map((l) => /^\| `([a-z_]+\.[a-z_]+)` \|/.exec(l)?.[1])
       .filter((x): x is string => !!x);
     expect(documented.filter((op) => !(OPS as readonly string[]).includes(op))).toEqual([]);
+  });
+});
+
+describe("adapter fields and errors match section 5.7", () => {
+  const section = DOC.slice(DOC.indexOf("### 5.7 Adapters"), DOC.indexOf("## 6. Conflicts"));
+  for (const [op, fields] of Object.entries(ADAPTER_FIELDS)) {
+    for (const field of fields ?? []) {
+      it(`${op} ${field} has a row`, () => {
+        expect(section.split("\n").some((l) => l.startsWith(`| \`${op}\` | \`${field}\` |`))).toBe(true);
+      });
+    }
+  }
+  it("names the adapter statuses and errors", () => {
+    for (const word of ["`reopen`", "`adapter_scope`", "`adapter_owned_link`", "`adapter_reserved_prefix`", "`duplicate_link`", "`ADOPT_PATCH_EXTERNAL_ID`"]) {
+      expect([word, section.includes(word)]).toEqual([word, true]);
+    }
   });
 });
 
