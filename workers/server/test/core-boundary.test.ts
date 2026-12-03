@@ -13,7 +13,9 @@ function specifiers(src: string): string[] {
   return out;
 }
 
-const FORBIDDEN = /^(cloudflare:|agents(\/|$)|@cloudflare\/)|(^|\/)hosts\//;
+// Core also never reaches into the Ninety client or the adapters, which sit
+// beside it and depend on core, not the other way round.
+const FORBIDDEN = /^(cloudflare:|agents(\/|$)|@cloudflare\/|@potem\/(ninety|adapters)(\/|$))|(^|\/)hosts\//;
 
 // The glob keys are paths relative to this test file, so every core source's
 // key starts with CORE. A relative specifier is resolved against its importer's
@@ -51,9 +53,11 @@ describe("core import boundary", () => {
       'import "agents";',
       'const m = await import("@cloudflare/workers-oauth-provider");',
       "const n = await import ( '../../hosts/cloudflare/env' );",
+      'import type { NinetyTodo } from "@potem/ninety/types";',
+      'import { DEFAULT_SETTINGS } from "@potem/adapters/ninety/settings";',
     ].join("\n");
     const found = specifiers(sample);
-    expect(found).toHaveLength(5);
+    expect(found).toHaveLength(7);
     for (const spec of found) expect(spec).toMatch(FORBIDDEN);
   });
 
