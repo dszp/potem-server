@@ -63,6 +63,7 @@ These variables are optional:
 | `TIMEZONE` | `UTC` | The IANA time zone for dates given without a zone, such as `America/New_York`. |
 | `MSTODO_DB` | `/data/mstodo.sqlite` | Path of the SQLite database file. |
 | `SYNC_SOURCE` | `graph` | Where tasks live: `graph` (Microsoft To Do, the database is a cache) or `standalone` (the database is the only copy). See [Standalone mode](#standalone-mode). |
+| `ADAPTERS` | empty | The adapters this server knows, as a JSON array of `id`, `name`, `icon` and `link_pattern`. Empty turns adapters off. |
 | `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In standalone mode these files are the only copy of an attachment, so back it up with the database. Graph mode now caches attachments here too. The directory is tightened to `0700` at startup. A daily sweep removes files no attachment or theme image refers to. |
 | `BACKUP_KEEP` | `7` in standalone mode, `0` in Graph mode | How many daily copies of the database to keep. `0` turns the daily backup off. A whole number from 0 to 365. See [Back up the database](#back-up-the-database). |
 | `BACKUP_DIR` | `backups` beside `MSTODO_DB` | Directory for the daily copies. When backups are on, the server creates it at startup, tightens an existing one to mode `0700` when it owns it (logging `backup_dir_mode_unchanged` when it can't), and refuses to start if it can't write there. |

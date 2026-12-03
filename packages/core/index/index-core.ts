@@ -457,9 +457,7 @@ export class IndexCore implements TokenProvider {
   // new epoch.
   async revokeAllGrants(): Promise<string> {
     const epoch = await this.#newEpoch();
-    for (const { adapter_id } of this.#sql.exec<{ adapter_id: string }>("SELECT adapter_id FROM adapter_credentials").toArray()) {
-      await this.deleteAdapterCredential(adapter_id);
-    }
+    this.#sql.exec("DELETE FROM adapter_credentials");
     log.warn("mcp_grants_revoked", {});
     this.#notifier?.closeAll("revoked");
     return epoch;
