@@ -299,7 +299,7 @@ function feedSource(row: SourceRow | undefined, links: FeedLink[], names: Adapte
   };
 }
 
-function buildLists(sql: SqlDb, listIds: string[]): Map<string, FeedList> {
+function buildLists(sql: SqlDb, listIds: string[], withGroups = true): Map<string, FeedList> {
   const out = new Map<string, FeedList>();
   for (let i = 0; i < listIds.length; i += IN_CHUNK) {
     const chunk = listIds.slice(i, i + IN_CHUNK);
@@ -326,7 +326,7 @@ function buildLists(sql: SqlDb, listIds: string[]): Map<string, FeedList> {
         wellknown: (l.wellknown as string | null) ?? null,
         is_owner: l.is_owner == null ? null : l.is_owner === 1,
         is_shared: l.is_shared == null ? null : l.is_shared === 1,
-        group_id: (l.group_sid as string | null) ?? null,
+        group_id: withGroups ? ((l.group_sid as string | null) ?? null) : null,
         sort_key: (l.order_datetime as string | null) ?? null,
         theme: {
           color: (l.theme_color as string | null) ?? null,
@@ -425,9 +425,11 @@ export interface FeedAdapter {
 }
 
 // An adapter's feed (opts.adapter) carries only the lists in its scope, the
-// tasks logged in those lists, and the tasks it owned when they were logged
-// (sync_log.adapter_id, so a deletion or a move out of scope reaches it too).
-// No list group, theme image or app settings. A change of its scope moves the
+// tasks logged in those lists, the tasks it owns now (task_source, so a move
+// out of scope reaches it too), and the deletion of a task it owned when the
+// deletion was logged (sync_log.adapter_id; deleteAdapter and
+// forgetCreatedTask clear it). No list group, theme image or app settings,
+// and its lists name no group (group_id null). A change of its scope moves the
 // generation, and a cursor of another generation is cursor_reset: the
 // adapter starts over and sees what the new scope holds.
 export function changesSince(
@@ -478,8 +480,11 @@ export function changesSince(
   const params: SqlValue[] = scope === "active" ? [cutoff, from] : [from];
   if (adapter) {
     where.push(`((l.kind = 'list' AND lower(l.sid) IN (SELECT list_sid FROM adapter_scopes WHERE adapter_id = ?))
-      OR (l.kind = 'task' AND (l.adapter_id = ? OR lower(l.list_sid) IN (SELECT list_sid FROM adapter_scopes WHERE adapter_id = ?))))`);
-    params.push(adapter.id, adapter.id, adapter.id);
+      OR (l.kind = 'task' AND (
+            (l.deleted = 0 AND EXISTS (SELECT 1 FROM task_source s WHERE s.task_sid = l.sid AND s.adapter_id = ?))
+         OR (l.deleted = 1 AND l.adapter_id = ?)
+         OR lower(l.list_sid) IN (SELECT list_sid FROM adapter_scopes WHERE adapter_id = ?))))`);
+    params.push(adapter.id, adapter.id, adapter.id, adapter.id);
   }
   if (walk) {
     if (scope === "active") {
@@ -521,7 +526,7 @@ export function changesSince(
   }
   const live = (r: (typeof rows)[number]) => r.deleted === 0 && !r.out && !!r.graph_id;
   const taskData = buildTasks(sql, pageRows.filter((r) => r.kind === "task" && live(r)).map((r) => r.graph_id!), timeZone, opts.names);
-  const listData = buildLists(sql, pageRows.filter((r) => r.kind === "list" && live(r)).map((r) => r.graph_id!));
+  const listData = buildLists(sql, pageRows.filter((r) => r.kind === "list" && live(r)).map((r) => r.graph_id!), !adapter);
   const groupData = buildGroups(sql, pageRows.filter((r) => r.kind === "list_group" && live(r)).map((r) => r.graph_id!));
   const imageData = buildThemeImages(sql, pageRows.filter((r) => r.kind === "theme_image" && live(r)).map((r) => r.graph_id!));
 

@@ -346,8 +346,8 @@ export type UpdateTaskInput = {
 // description goes in with the stored comments, and new comments go in with
 // the description Graph holds now: read under the lease and cut, so an edit
 // the owner made in To Do that delta hasn't brought yet is kept. When that
-// body can't be cut, comments alone write nothing (`unchanged` is the task
-// as read). An HTML body is written as sent, without the comments. Every
+// body can't be cut, or is HTML, comments alone write nothing (`unchanged`
+// is the task as read). An HTML body is written as sent, without the comments. Every
 // other task gets the body as sent.
 type GraphBody = { content: string; contentType: string };
 async function graphBodyFor(
@@ -370,6 +370,9 @@ async function graphBodyFor(
     if (isGraphNotFound(e)) return err("task_not_found", { list_id: input.list_id, task_id: input.task_id });
     throw e;
   }
+  // An HTML note can't be cut as text, and writing it back as a text note
+  // would turn its markup into the note's words.
+  if (current.body?.contentType?.toLowerCase() === "html") return ok({ unchanged: current });
   const cut = cutGraphBody(current.body?.content ?? "");
   if ("unreadable" in cut) return ok({ unchanged: current });
   return ok({ body: { content: composeGraphBody(cut.description, name, comments), contentType: "text" } });

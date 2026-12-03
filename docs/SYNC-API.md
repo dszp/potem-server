@@ -466,8 +466,8 @@ Rules:
   plain text the app shows as text, never HTML. `source.comments_dropped` counts the
   older comments the cap left out (section 5.7). `body` is the description only: the
   comments are never in it. `source.body_unreadable` is `true` when Microsoft To Do
-  sent a note the server couldn't separate from its comments (section 5.7); `body` is
-  then the last description the server could read.
+  sent a note the server couldn't separate from its comments, or an HTML note (section
+  5.7); `body` is then the last description the server could read.
 - Attachment bytes aren't in the feed. The app fetches them with
   `GET /api/v1/attachments/{sid}`, which streams them through the server from Graph
   (section 4.6).
@@ -1204,13 +1204,17 @@ written to an owned task, by the adapter, the owner's apps or MCP. For comments 
 it first reads the note from Graph and keeps the description Graph holds, so an edit
 made in To Do that hasn't reached the server yet is kept. Text below the separator is
 the server's: an edit made there in To Do is replaced on the next write. An HTML `body`
-is written as sent, without the comments.
+is written as sent, without the comments, and while the note in Graph is HTML an
+adapter's comments-only update writes nothing to Graph.
 
-When a note comes back from Graph, the server cuts it before storing it: line endings
-become LF, trailing white space goes from each line, and everything from the first line
-that is exactly a separator line is dropped, with the blank lines before it. The feed's
-`body` is what is left. A note with `⸻ Comments (from ` anywhere else (inside HTML,
-in the middle of a line) can't be cut: the server keeps the description it had and sets
+When a note comes back from Graph, the server cuts it before storing it: everything
+from the first separator line is dropped, with the white space at the end of what is
+left. A line counts as the separator line whatever its line ending and trailing white
+space. The rest of the note is kept as Graph sent it, line endings included, so a note
+with no separator line is stored byte for byte (less the backslash on an escaped line).
+The feed's `body` is what is left. A note with `⸻ Comments (from ` anywhere else
+(inside HTML, in the middle of a line), an HTML note, or a note over 1 MiB can't be
+cut: the server keeps the description it had and sets
 `source.body_unreadable` to `true` until a note it can cut arrives; while it is set, an
 adapter's comments-only update writes nothing to Graph. Standalone mode has no Graph
 note: the comments are only in `source.comments`.
@@ -1218,7 +1222,10 @@ note: the comments are only in `source.comments`.
 **The adapter's feed.** An adapter's `GET /sync/changes` carries the lists in its scope
 (no other list, list group, theme image or app settings), the tasks in those lists, and
 the tasks it owns wherever they are, including their deletions and a move to a list
-outside its scope. Its cursors carry its scope's generation. When the owner adds a list
+outside its scope. Ownership is the server's current record: a task the adapter no
+longer owns (its record forgotten, or the adapter removed and enabled again under the
+same id) is not in its feed, nor are the deletions of tasks it owned before it was
+removed. Its lists have `group_id` `null`, since it gets no list group records. Its cursors carry its scope's generation. When the owner adds a list
 to its scope or removes one, its next pull with an earlier cursor answers
 `410 cursor_reset`, and it starts over with a full sync of what the new scope holds. A
 list the adapter makes itself (`list.create`) joins its scope without a 410. An owner's

@@ -614,6 +614,9 @@ export class IndexCore implements TokenProvider {
       for (const table of ["adapter_credentials", "adapter_scopes", "adapter_state", "task_source"]) {
         this.#sql.exec(`DELETE FROM ${table} WHERE adapter_id = ?`, id);
       }
+      // Its deletion records stop naming it, so an adapter enabled again
+      // under the same id isn't sent the deletions of tasks it never had.
+      this.#sql.exec("UPDATE sync_log SET adapter_id = NULL WHERE adapter_id = ?", id);
       // Its scope is gone; the generation keeps counting, so a cursor from
       // before can't match a later scope.
       this.#bumpScopeGeneration(id);
@@ -742,6 +745,7 @@ export class IndexCore implements TokenProvider {
           "DELETE FROM task_source WHERE task_sid = ? AND adapter_id = ? AND external_id = ?",
           sid, source.adapter_id, source.external_id,
         );
+        this.#sql.exec("UPDATE sync_log SET adapter_id = NULL WHERE kind = 'task' AND sid = ? AND adapter_id = ?", sid, source.adapter_id);
       }
       const mapped = this.#sql.exec("SELECT 1 FROM entity_map WHERE kind = 'task' AND sid = ? AND graph_id = ?", sid, taskGraphId).toArray().length > 0;
       if (!mapped) return;
@@ -1064,7 +1068,8 @@ export class IndexCore implements TokenProvider {
   // source. A body the server can't cut keeps the description the mirror
   // has, and the task is marked body_unreadable until a readable one
   // arrives. Every other task, and every task while no adapter owns any, is
-  // stored as Graph sent it.
+  // stored as Graph sent it. An HTML note on an owned task counts as a body
+  // the server can't cut.
   #descriptionOnly(task: TodoTask): TodoTask {
     if (task.body?.content == null) return task;
     const owned = this.#sql
@@ -1074,7 +1079,8 @@ export class IndexCore implements TokenProvider {
       )
       .toArray()[0];
     if (!owned) return task;
-    const cut = cutGraphBody(task.body.content);
+    // An HTML note can't be cut as text.
+    const cut = task.body.contentType?.toLowerCase() === "html" ? { unreadable: true as const } : cutGraphBody(task.body.content);
     const unreadable = "unreadable" in cut ? 1 : 0;
     if (unreadable !== owned.body_unreadable) {
       this.#sql.exec("UPDATE task_source SET body_unreadable = ? WHERE task_sid = ?", unreadable, owned.task_sid);

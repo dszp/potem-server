@@ -1346,5 +1346,81 @@ export async function runAdapterFeedChecks(h: AdapterApiHarness): Promise<Record
     out["an owner's cursor is refused to an adapter, and an adapter's to the owner"] =
       (await adapterPull(ownerCursor)).status === 410 && (await ownerPull(h.env, restart.cursor)).status === 400;
   }
+
+  // -- An HTML note on an owned task ---------------------------------------------
+  {
+    const S5 = "0190a1b2-c3d4-7e5f-8a9b-00000000e005";
+    const made = await adapter("task.create", S5, { list_id: LIN, title: "Html note", body: "Plain first", source_external_id: "example:s5", link: null });
+    const g = graphTask("Html note");
+    const html = "<p>Written <b>in</b> To Do</p>";
+    g.body = { content: html, contentType: "html" };
+    await index.upsertTask({ ...g, links: undefined, lastModifiedDateTime: new Date().toISOString() } as never, "L-in");
+    out["an owned task with an HTML note is reported body_unreadable"] =
+      made?.status === "applied" && (await feedTask(S5))?.source?.body_unreadable === true;
+    const r = await adapter("task.update", S5, { source_comments: [c(1)] });
+    const after = graphTask("Html note").body as { content: string; contentType: string };
+    out["a comments update on an owned task with an HTML note leaves the note untouched"] =
+      r?.status === "applied" && after.content === html && after.contentType === "html" && (await index.taskSource(S5))?.comments.length === 1;
+  }
+
+  // -- Groups aren't in an adapter's feed, so its lists name none -------------------
+  {
+    await index.applyListAppearance(
+      [{ Id: "L-in", ParentFolderGroupId: "G-1", OrderDateTime: null } as never],
+      [{ Id: "G-1", Name: "Group", OrderDateTime: null } as never],
+      ["L-in"],
+    );
+    const ownerList = live((await ownerPull(h.env)).changes).get(LIN)?.data as unknown as { group_id: string | null } | undefined;
+    const adapterList = live((await adapterPull()).changes).get(LIN)?.data as unknown as { group_id: string | null } | undefined;
+    out["a list served to an adapter has group_id null"] =
+      typeof ownerList?.group_id === "string" && adapterList !== undefined && adapterList.group_id === null;
+  }
+
+  // -- Ownership is the live task_source row --------------------------------------
+  {
+    // S1 is owned and sits in L-out, outside scope.
+    const before = await adapterPull();
+    await index.forgetCreatedTask(S1, "not-this-task", { adapter_id: "example", external_id: "s1" });
+    const fresh = await adapterPull();
+    await index.upsertTask({ ...graphTask("Owned"), links: undefined, title: "Owned, renamed", lastModifiedDateTime: new Date().toISOString() } as never, "L-out");
+    const next = await adapterPull(before.cursor);
+    out["a forgotten task_source row stops the task appearing in the adapter feed"] =
+      before.changes.some((x) => x.id === S1) && fresh.status === 200 && !fresh.changes.some((x) => x.id === S1) &&
+      next.status === 200 && !next.changes.some((x) => x.id === S1 && !x.deleted);
+  }
+  {
+    const S6 = "0190a1b2-c3d4-7e5f-8a9b-00000000e006";
+    await adapter("task.create", S6, { list_id: LIN, title: "Leaves scope", source_external_id: "example:s6", link: null });
+    await index.upsertTask({ ...graphTask("Leaves scope"), links: undefined, lastModifiedDateTime: new Date().toISOString() } as never, "L-out");
+    const at = await adapterPull();
+    await index.deleteTask(graphTask("Leaves scope").id);
+    const next = await adapterPull(at.cursor);
+    out["a deletion record of a task the adapter owned is still delivered"] =
+      at.changes.some((x) => x.id === S6) && next.status === 200 && next.changes.some((x) => x.id === S6 && x.deleted);
+  }
+  {
+    const S3 = "0190a1b2-c3d4-7e5f-8a9b-00000000e003";
+    // An owned task already outside scope when the adapter is removed.
+    const S7 = "0190a1b2-c3d4-7e5f-8a9b-00000000e007";
+    await adapter("task.create", S7, { list_id: LIN, title: "Out before removal", source_external_id: "example:s7", link: null });
+    await index.upsertTask({ ...graphTask("Out before removal"), links: undefined, lastModifiedDateTime: new Date().toISOString() } as never, "L-out");
+    const at = await adapterPull();
+    await index.deleteAdapter("example");
+    const again = await index.mintAdapterCredential("example");
+    await index.commitAdapterCredential("example", again.pendingHash);
+    const pullAgain = (cursor: string | null = null) => pull((r) => h.adapterFetch(on, r), again.token, cursor);
+    const stale = await pullAgain(at.cursor);
+    out["deleteAdapter moves the scope generation: the next pull is 410"] = stale.status === 410 && stale.error === "cursor_reset";
+
+    await index.addAdapterScope("example", [LIN]);
+    // A task the old adapter created, moved out of scope after the adapter was removed.
+    await index.upsertTask({ ...graphTask("Escaped"), links: undefined, lastModifiedDateTime: new Date().toISOString() } as never, "L-out");
+    const fresh = await pullAgain();
+    const tasks = fresh.changes.filter((x) => x.kind === "task");
+    out["after deleteAdapter a re-enabled adapter with the same id sees none of the old tasks"] =
+      at.changes.some((x) => x.id === S7) &&
+      fresh.status === 200 && tasks.length > 0 && !tasks.some((x) => x.id === S3 || x.id === S1 || x.id === S7) &&
+      tasks.every((x) => x.data?.list_id === LIN && x.data?.source === null);
+  }
   return out;
 }

@@ -44,24 +44,32 @@ export function composeGraphBody(description: string, adapterName: string, comme
   return `${desc}\n\n${separatorLine(adapterName)}\n${rendered}`;
 }
 
-// The description from a body Graph returned. Line endings become LF and each
-// line loses its trailing white space (Graph doesn't keep a body byte for
-// byte), then the body is cut at the first line that is exactly a separator
-// line, and the blank lines before it go. The token anywhere else (inside
-// HTML, mid-line) is `unreadable`: the caller keeps the description it has.
+// The longest body cutGraphBody reads, far above what Graph keeps in a task
+// body. A longer one is `unreadable`, so the cut's work stays bounded.
+export const MAX_CUT_BODY_LENGTH = 1024 * 1024;
+
+// The description from a body Graph returned. To Do may hand the body back
+// with CRLF or CR line endings and trailing white space on each line, so a
+// line is compared with its trailing white space removed, but the
+// description is the original text before the first separator line, with
+// only the white space at its end dropped (the blank line composeGraphBody
+// puts before the separator). Without a separator the body is the
+// description byte for byte, less the escape on an escaped line. The token
+// anywhere else (inside HTML, mid-line) is `unreadable`: the caller keeps
+// the description it has.
 export function cutGraphBody(body: string): { description: string } | { unreadable: true } {
-  const lines = body.replace(/\r\n?/g, "\n").split("\n").map((l) => l.replace(/\s+$/u, ""));
+  if (body.length > MAX_CUT_BODY_LENGTH) return { unreadable: true };
+  // Lines at even indexes, each followed by its line ending.
+  const parts = body.split(/(\r\n|\r|\n)/);
   const head: string[] = [];
-  let cut = false;
-  for (const line of lines) {
-    if (SEPARATOR_LINE.test(line)) {
-      cut = true;
-      break;
-    }
-    if (line.startsWith("\\") && escapedToken(line)) head.push(line.slice(1));
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i]!;
+    const ending = parts[i + 1] ?? "";
+    const bare = line.trimEnd();
+    if (SEPARATOR_LINE.test(bare)) return { description: head.join("").trimEnd() };
+    if (line.startsWith("\\") && escapedToken(bare)) head.push(line.slice(1), ending);
     else if (line.includes(SEPARATOR_TOKEN)) return { unreadable: true };
-    else head.push(line);
+    else head.push(line, ending);
   }
-  if (cut) while (head.length > 0 && head[head.length - 1] === "") head.pop();
-  return { description: head.join("\n") };
+  return { description: head.join("") };
 }
