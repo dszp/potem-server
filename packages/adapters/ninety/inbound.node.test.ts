@@ -1,0 +1,484 @@
+// Inbound sync against the real Node host handler, in process: the adapter
+// reaches the server only through the adapter door (createHandler().adapterApi)
+// with a minted credential, in standalone mode. Ninety is a stub NinetyClient;
+// nothing here makes a request to Ninety.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { NinetyClient } from "@potem/ninety/client";
+import type { NinetyComment, NinetyTodo, NinetyUser } from "@potem/ninety/types";
+import { openDatabase } from "../../../workers/server/src/hosts/node/sqlite-db";
+import { prepareNodeEnv, type NodeEnv } from "../../../workers/server/src/hosts/node/env";
+import { createHandler } from "../../../workers/server/src/hosts/node/http";
+import { createdSid, syncInbound, type InboundReport } from "./inbound";
+import { createMemoryStore } from "./memory-store";
+import { createPotemApi } from "./potem-api";
+import type { FeedTask, Mutation, NinetySettings, PotemApi } from "./ports";
+import { DEFAULT_SETTINGS } from "./settings";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const LINK_PATTERN = "^https://app\\.ninety\\.io/company/[0-9a-f]{24}/(todos|rocks)/[0-9a-f]{24}$";
+const ADAPTERS = JSON.stringify([{ id: "ninety", name: "Ninety.io", icon: "ninety", link_pattern: LINK_PATTERN }]);
+const ORIGIN = "https://srv.test";
+const COMPANY = "aaaaaaaaaaaaaaaaaaaaaaa0";
+const ME = "aaaaaaaaaaaaaaaaaaaaaaa9";
+const TEAM_A = "bbbbbbbbbbbbbbbbbbbbbbb1";
+const TEAM_B = "bbbbbbbbbbbbbbbbbbbbbbb2";
+const sid = (k: number) => `0190a1b2-c3d4-7e5f-8a9b-00000000e${String(k).padStart(3, "0")}`;
+const LIST_A = sid(901);
+const LIST_B = sid(902);
+const NOW = new Date(Date.UTC(2026, 11, 3, 12));
+const todoId = (n: number) => `cccccccccccccccccccc${n.toString(16).padStart(4, "0")}`;
+const urlOf = (n: number) => `https://app.ninety.io/company/${COMPANY}/todos/${todoId(n)}`;
+
+function todo(n: number, over: Partial<NinetyTodo> = {}): NinetyTodo {
+  return {
+    id: todoId(n),
+    title: `To-do ${n}`,
+    description: "",
+    dueDate: null,
+    isPersonal: false,
+    completed: false,
+    archived: false,
+    teamId: TEAM_A,
+    userId: ME,
+    companyId: COMPANY,
+    createdDate: "2026-11-01T09:00:00.000Z",
+    updatedDate: "2026-11-01T09:00:00.000Z",
+    comments: [],
+    ...over,
+  };
+}
+
+function stubNinety(todos: NinetyTodo[], users: NinetyUser[] = []) {
+  const calls = { users: 0 };
+  const unused = () => {
+    throw new Error("not used by inbound");
+  };
+  const client: NinetyClient = {
+    teams: unused,
+    usersByEmail: unused,
+    async users() {
+      calls.users++;
+      return users;
+    },
+    async queryTodos() {
+      return structuredClone(todos);
+    },
+    getTodo: unused,
+    companyTodos: unused,
+    queryRocks: unused,
+    rockMilestones: unused,
+    updateTodo: unused,
+  };
+  return { client, calls };
+}
+
+const settingsWith = (over: Partial<NinetySettings> = {}): NinetySettings => ({
+  ...structuredClone(DEFAULT_SETTINGS),
+  teams: { [TEAM_A]: { todos: LIST_A, rocks: null, milestones: "off" }, [TEAM_B]: { todos: LIST_B, rocks: null, milestones: "off" } },
+  ...over,
+});
+
+async function setup(o: { settings?: NinetySettings; scope?: string[] } = {}) {
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const db = openDatabase(":memory:");
+  const { env, core } = await prepareNodeEnv(db, {
+    TIMEZONE: "UTC",
+    OWNER_EMAIL: "owner@example.com",
+    MS_TENANT_ID: "test-tenant",
+    MS_CLIENT_ID: "test-client",
+    MS_CLIENT_SECRET: "test-secret",
+    SYNC_SOURCE: "standalone",
+    ADAPTERS,
+  });
+  const handler = createHandler(env as NodeEnv, { publicOrigin: ORIGIN });
+  await core.applyStandalone({ op: "list.create", sid: LIST_A, name: "Team A" });
+  await core.applyStandalone({ op: "list.create", sid: LIST_B, name: "Team B" });
+  const minted = await core.mintAdapterCredential("ninety");
+  await core.commitAdapterCredential("ninety", minted.pendingHash);
+  await core.addAdapterScope("ninety", o.scope ?? [LIST_A, LIST_B]);
+  const { store } = createMemoryStore({ sealKey: "test-seal-key-0123456789abcdef-0123456789" });
+  await store.putSettings(o.settings ?? settingsWith(), 0);
+
+  const requests: string[] = [];
+  const sent: Mutation[][] = [];
+  const cursors: (string | null)[] = [];
+  const real = createPotemApi({
+    origin: ORIGIN,
+    credential: minted.token,
+    send: (req) => {
+      requests.push(`${req.method} ${new URL(req.url).pathname}`);
+      return handler.adapterApi(req);
+    },
+  });
+  // Recorded, and replaceable per test to inject a crash.
+  const potem: PotemApi & { mutateHook?: (batch: Mutation[], n: number) => Promise<void> | void } = {
+    changes: (c) => {
+      cursors.push(c);
+      return real.changes(c);
+    },
+    mutate: async (batch) => {
+      sent.push(batch);
+      const results = await real.mutate(batch);
+      await potem.mutateHook?.(batch, sent.length);
+      return results;
+    },
+    task: (s) => real.task(s),
+    info: () => real.info(),
+    reportSelf: (s) => real.reportSelf(s),
+  };
+  const run = (todos: NinetyTodo[], users: NinetyUser[] = [], now = NOW): Promise<InboundReport> =>
+    syncInbound({ potem, ninety: stubNinety(todos, users).client, store, now });
+  const task = (s: string): FeedTask | null => core.syncTask(s)?.data ?? null;
+  const tasksIn = async (list: string) => {
+    const page = await real.changes(null);
+    if ("reset" in page) throw new Error("reset");
+    const tasks = page.changes.flatMap((c) => (c.kind === "task" && !c.deleted ? [{ sid: c.id, ...(c.data as FeedTask) }] : []));
+    return tasks.filter((t) => t.list_id === list);
+  };
+  const ops = () => sent.flat();
+  return { db, core, handler, store, potem, run, task, tasksIn, ops, sent, cursors, requests, token: minted.token };
+}
+
+const createdFor = (n: number) => createdSid(`todo-${todoId(n)}`);
+
+describe("syncInbound against the Node handler", () => {
+  it("creates a task with the marked link in the mapped list", async () => {
+    const h = await setup();
+    const r = await h.run([todo(1, { description: "<p>Call <b>Pat</b></p>", dueDate: "2026-12-10T00:00:00.000Z" })]);
+    expect(r).toMatchObject({ created: 1, errors: [], blocked_lists: [] });
+    const t = h.task(createdFor(1));
+    expect(t).toMatchObject({ list_id: LIST_A, title: "To-do 1", due: "2026-12-10", body: { content: "Call **Pat**" } });
+    expect(t?.links).toMatchObject([{ url: urlOf(1), external_id: `ninety:${todoId(1)}` }]);
+    expect(t?.source).toMatchObject({ adapter: "ninety", external_id: todoId(1), url: urlOf(1) });
+    const create = h.ops().find((m) => m.op === "task.create")!;
+    expect(create.id).toBe(`ninety-create-todo-${todoId(1)}`);
+    expect(create.sid).toBe(createdFor(1));
+    expect((await h.store.snapshot(`todo-${todoId(1)}`))?.state).toBe("live");
+    // A second run with nothing changed sends nothing.
+    const before = h.ops().length;
+    expect(await h.run([todo(1, { description: "<p>Call <b>Pat</b></p>", dueDate: "2026-12-10T00:00:00.000Z" })])).toMatchObject({ created: 0, updated: 0 });
+    expect(h.ops().length).toBe(before);
+    await h.handler.drain();
+  });
+
+  it("skips completed to-dos older than import_completed_days", async () => {
+    const h = await setup({ settings: settingsWith({ import_completed_days: 7 }) });
+    const r = await h.run([
+      todo(1, { completed: true, completedDate: "2026-11-20T00:00:00.000Z" }),
+      todo(2, { completed: true, completedDate: "2026-12-01T00:00:00.000Z" }),
+      todo(3),
+    ]);
+    expect(r.created).toBe(2);
+    expect(h.task(createdFor(1))).toBeNull();
+    expect(h.task(createdFor(2))?.status).toBe("completed");
+    expect(h.task(createdFor(3))?.status).toBe("notStarted");
+    await h.handler.drain();
+  });
+
+  it("adopts an unmarked task whose link points at the to-do instead of creating", async () => {
+    const h = await setup();
+    const own = sid(10);
+    const link = sid(11);
+    await h.core.applyStandalone({ op: "task.create", sid: own, list: LIST_A, fields: { title: "Made by the old integration" }, order: "2026-12-01T00:00:00Z", now_ms: NOW.getTime() });
+    await h.core.applyStandalone({ op: "link.create", sid: link, task: own, url: urlOf(1), title: "Ninety", application_name: "Ninety.io", external_id: "legacy-42" });
+    const r = await h.run([todo(1, { title: "Renamed in Ninety", description: "Plain note" })]);
+    expect(r).toMatchObject({ created: 0, adopted: 1, errors: [] });
+    expect(h.ops().some((m) => m.op === "task.create")).toBe(false);
+    const t = h.task(own)!;
+    expect(t.source).toMatchObject({ adapter: "ninety", external_id: todoId(1) });
+    expect(t.links).toMatchObject([{ id: link, url: urlOf(1), external_id: `ninety:${todoId(1)}` }]);
+    expect(t.title).toBe("Renamed in Ninety");
+    expect(t.body?.content).toBe("Plain note");
+    expect((await h.tasksIn(LIST_A)).length).toBe(1);
+    await h.handler.drain();
+  });
+
+  it("adoption leaves status alone", async () => {
+    const h = await setup();
+    const own = sid(10);
+    await h.core.applyStandalone({ op: "task.create", sid: own, list: LIST_A, fields: { title: "Mine", status: "inProgress" }, order: "2026-12-01T00:00:00Z", now_ms: NOW.getTime() });
+    await h.core.applyStandalone({ op: "link.create", sid: sid(11), task: own, url: urlOf(1), title: "Ninety" });
+    expect((await h.run([todo(1, { completed: true })])).adopted).toBe(1);
+    expect(h.task(own)?.status).toBe("inProgress");
+    // A later run with Ninety unchanged still leaves it.
+    await h.run([todo(1, { completed: true })]);
+    expect(h.task(own)?.status).toBe("inProgress");
+    expect(h.ops().some((m) => m.op === "task.update" && "status" in (m.fields ?? {}))).toBe(false);
+    await h.handler.drain();
+  });
+
+  it("refuses to sync a list whose links aren't complete", async () => {
+    const h = await setup();
+    const stray = sid(10);
+    await h.core.applyStandalone({ op: "task.create", sid: stray, list: LIST_A, fields: { title: "Links not read yet" }, order: "2026-12-01T00:00:00Z", now_ms: NOW.getTime() });
+    h.db.prepare("UPDATE tasks SET checklist_synced_at = NULL WHERE task_id = ?").run(stray);
+    expect(h.task(stray)?.subresources_complete).toBe(false);
+    const r = await h.run([todo(1), todo(2, { teamId: TEAM_B })]);
+    expect(r.blocked_lists).toEqual([LIST_A]);
+    expect(r.created).toBe(0);
+    expect(h.ops().filter((m) => m.op === "task.create" || m.op === "link.update")).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("creates and adopts nothing while the server reads no sub-resources", async () => {
+    const h = await setup();
+    h.potem.info = async () => ({ sub_resources: false, backfill_remaining: 0 });
+    const r = await h.run([todo(1), todo(2, { teamId: TEAM_B })]);
+    expect(r).toMatchObject({ created: 0, blocked_lists: [LIST_A, LIST_B] });
+    expect(r.errors).toContain("sub_resources_unavailable");
+    expect(h.ops()).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("a scope change restarts the feed from a null cursor", async () => {
+    const h = await setup({ scope: [LIST_A] });
+    await h.run([todo(1)]);
+    const saved = h.cursors.at(-1);
+    expect(saved).not.toBeNull();
+    await h.core.addAdapterScope("ninety", [LIST_B]);
+    h.cursors.length = 0;
+    await h.run([todo(1)]);
+    expect(h.cursors[0]).not.toBeNull();
+    expect(h.cursors[1]).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("updates only changed fields", async () => {
+    const h = await setup();
+    await h.run([todo(1, { description: "Same", dueDate: "2026-12-10T00:00:00.000Z" })]);
+    const before = h.ops().length;
+    const r = await h.run([todo(1, { title: "New title", description: "Same", dueDate: "2026-12-10T00:00:00.000Z" })]);
+    expect(r.updated).toBe(1);
+    const update = h.ops().slice(before);
+    expect(update).toHaveLength(1);
+    expect(update[0]).toMatchObject({ op: "task.update", sid: createdFor(1), id: `ninety-todo-${todoId(1)}-1` });
+    expect(Object.keys(update[0].fields ?? {})).toEqual(["title"]);
+    expect(h.task(createdFor(1))).toMatchObject({ title: "New title", due: "2026-12-10", body: { content: "Same" } });
+    await h.handler.drain();
+  });
+
+  it("complete, reopen, complete applies three times", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    const statuses: string[] = [];
+    for (const completed of [true, false, true]) {
+      expect((await h.run([todo(1, { completed })])).updated).toBe(1);
+      statuses.push(h.task(createdFor(1))!.status);
+    }
+    expect(statuses).toEqual(["completed", "notStarted", "completed"]);
+    const updates = h.ops().filter((m) => m.op === "task.update");
+    expect(updates.map((m) => [m.id, m.fields?.status])).toEqual([
+      [`ninety-todo-${todoId(1)}-1`, "completed"],
+      [`ninety-todo-${todoId(1)}-2`, "reopen"],
+      [`ninety-todo-${todoId(1)}-3`, "completed"],
+    ]);
+    await h.handler.drain();
+  });
+
+  it("a create retried after the to-do changed makes one task", async () => {
+    const h = await setup();
+    // The create reaches the server, then the adapter dies before it stores anything.
+    h.potem.mutateHook = () => {
+      throw new Error("crash after the server answered");
+    };
+    await expect(h.run([todo(1)])).rejects.toThrow("crash");
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toBeNull();
+    h.potem.mutateHook = undefined;
+    const r = await h.run([todo(1, { title: "Changed meanwhile" })]);
+    expect(r.errors).toEqual([]);
+    const tasks = await h.tasksIn(LIST_A);
+    expect(tasks.map((t) => [t.sid, t.title])).toEqual([[createdFor(1), "Changed meanwhile"]]);
+    await h.handler.drain();
+  });
+
+  it("a retry after a crash reuses the stored mutation id", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    h.potem.mutateHook = () => {
+      throw new Error("crash after the server answered");
+    };
+    await expect(h.run([todo(1, { completed: true })])).rejects.toThrow("crash");
+    h.potem.mutateHook = undefined;
+    // Reopened in Ninety meanwhile: the stored completion goes first, under its id.
+    const r = await h.run([todo(1, { completed: false })]);
+    expect(r.errors).toEqual([]);
+    const updates = h.ops().filter((m) => m.op === "task.update");
+    expect(updates.map((m) => [m.id, m.fields?.status])).toEqual([
+      [`ninety-todo-${todoId(1)}-1`, "completed"],
+      [`ninety-todo-${todoId(1)}-1`, "completed"],
+      [`ninety-todo-${todoId(1)}-2`, "reopen"],
+    ]);
+    expect(h.task(createdFor(1))?.status).toBe("notStarted");
+    await h.handler.drain();
+  });
+
+  it("reads a resent mutation's stored rejection as a rejection", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    // The owner deletes the task just before the update arrives; the adapter
+    // dies before it reads the answer.
+    const mutate = h.potem.mutate;
+    h.potem.mutate = async (batch) => {
+      await h.core.applyStandalone({ op: "task.delete", task: createdFor(1) });
+      const results = await mutate(batch);
+      expect(results[0].status).toBe("rejected");
+      throw new Error("crash after the server answered");
+    };
+    await expect(h.run([todo(1, { title: "Changed" })])).rejects.toThrow("crash");
+    h.potem.mutate = mutate;
+    const r = await h.run([todo(1, { title: "Changed" })]);
+    const resent = h.ops().filter((m) => m.op === "task.update");
+    expect(resent.map((m) => m.id)).toEqual([`ninety-todo-${todoId(1)}-1`, `ninety-todo-${todoId(1)}-1`]);
+    expect(r.updated).toBe(0);
+    expect(r.errors).toHaveLength(1);
+    expect(r.errors[0]).toMatch(new RegExp(`^todo-${todoId(1)}: `));
+    expect(await h.store.getMeta(`pending:todo-${todoId(1)}`)).toBe("");
+    await h.handler.drain();
+  });
+
+  it("a create the server rejected is tried under a new id once the cause is gone", async () => {
+    const outside = sid(950);
+    const h = await setup({ settings: settingsWith({ teams: { [TEAM_A]: { todos: outside, rocks: null, milestones: "off" } } }) });
+    const r1 = await h.run([todo(1)]);
+    expect(r1.errors).toEqual([`todo-${todoId(1)}: adapter_scope`]);
+    // A resend of the same id would be answered from the stored rejection.
+    await h.store.putSettings(settingsWith(), 1);
+    const r2 = await h.run([todo(1)]);
+    expect(r2).toMatchObject({ created: 1, errors: [] });
+    expect(h.ops().filter((m) => m.op === "task.create").map((m) => m.id)).toEqual([
+      `ninety-create-todo-${todoId(1)}`,
+      `ninety-create-todo-${todoId(1)}-r1`,
+    ]);
+    expect(h.task(createdFor(1))?.list_id).toBe(LIST_A);
+    await h.handler.drain();
+  });
+
+  it("team change moves the task", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    const r = await h.run([todo(1, { teamId: TEAM_B })]);
+    expect(r.moved).toBe(1);
+    expect(h.task(createdFor(1))?.list_id).toBe(LIST_B);
+    expect((await h.store.snapshot(`todo-${todoId(1)}`))?.list_sid).toBe(LIST_B);
+    await h.handler.drain();
+  });
+
+  it("team mapped to null keeps the task and stops updating it", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    await h.store.putSettings(settingsWith({ teams: { [TEAM_A]: { todos: null, rocks: null, milestones: "off" } } }), 1);
+    const r = await h.run([todo(1, { title: "Not synced any more" })]);
+    expect(r.released).toBe(1);
+    expect(h.task(createdFor(1))?.title).toBe("To-do 1");
+    expect((await h.store.snapshot(`todo-${todoId(1)}`))?.state).toBe("released");
+    expect((await h.run([todo(1, { title: "Still not" })])).updated).toBe(0);
+    expect(h.task(createdFor(1))?.title).toBe("To-do 1");
+    await h.handler.drain();
+  });
+
+  it("an owner-deleted task is not recreated", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    await h.core.applyStandalone({ op: "task.delete", task: createdFor(1) });
+    const r = await h.run([todo(1, { title: "Edited in Ninety" })]);
+    expect(r).toMatchObject({ created: 0, owner_deleted: 1 });
+    expect((await h.store.snapshot(`todo-${todoId(1)}`))?.state).toBe("owner_deleted");
+    expect((await h.run([todo(1, { title: "Again" })])).created).toBe(0);
+    expect(h.ops().filter((m) => m.op === "task.create")).toHaveLength(1);
+    await h.handler.drain();
+  });
+
+  it("archived completed to-do changes nothing", async () => {
+    const h = await setup({ settings: settingsWith({ import_completed_days: 7 }) });
+    await h.run([todo(1, { completed: true, completedDate: "2026-12-02T00:00:00.000Z" })]);
+    const before = h.ops().length;
+    const r = await h.run([todo(1, { completed: true, archived: true, title: "Archived" })]);
+    expect(r).toMatchObject({ created: 0, updated: 0 });
+    expect(h.ops().length).toBe(before);
+    expect(h.task(createdFor(1))?.title).toBe("To-do 1");
+    // An archived to-do with no task isn't imported either.
+    expect((await h.run([todo(2, { completed: true, archived: true })])).created).toBe(0);
+    await h.handler.drain();
+  });
+
+  it("a crash mid-batch keeps the snapshots already applied", async () => {
+    const h = await setup();
+    const todos = Array.from({ length: 30 }, (_, i) => todo(i + 1));
+    h.potem.mutateHook = (_batch, n) => {
+      if (n === 2) throw new Error("crash in the second batch");
+    };
+    await expect(h.run(todos)).rejects.toThrow("crash");
+    expect((await h.store.snapshots()).length).toBe(25);
+    h.potem.mutateHook = undefined;
+    const before = h.ops().filter((m) => m.op === "task.create").length;
+    await h.run(todos);
+    expect((await h.store.snapshots()).length).toBe(30);
+    expect((await h.tasksIn(LIST_A)).length).toBe(30);
+    // The 25 stored creates weren't sent again.
+    expect(h.ops().filter((m) => m.op === "task.create").length - before).toBe(0);
+    await h.handler.drain();
+  });
+
+  it("creates a new list once and reuses its sid", async () => {
+    const h = await setup({ settings: settingsWith({ unmapped_teams: { new: "Ninety (other teams)" } }) });
+    const other = "bbbbbbbbbbbbbbbbbbbbbbb9";
+    await h.run([todo(1, { teamId: other })]);
+    await h.run([todo(1, { teamId: other }), todo(2, { teamId: other })]);
+    const creates = h.ops().filter((m) => m.op === "list.create");
+    expect(creates).toHaveLength(1);
+    expect(creates[0].fields).toEqual({ name: "Ninety (other teams)" });
+    expect(h.task(createdFor(1))?.list_id).toBe(creates[0].sid);
+    expect(h.task(createdFor(2))?.list_id).toBe(creates[0].sid);
+    await h.handler.drain();
+  });
+
+  it("gives an owned task back its mark link when the link is missing", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    const link = h.task(createdFor(1))!.links[0].id;
+    // A crash between the ownership row and the link left the task without it.
+    await h.core.applyStandalone({ op: "link.delete", link });
+    expect(h.task(createdFor(1))?.links).toEqual([]);
+    const r = await h.run([todo(1)]);
+    expect(r.repaired).toBe(1);
+    expect(h.task(createdFor(1))?.links).toMatchObject([{ url: urlOf(1), external_id: `ninety:${todoId(1)}` }]);
+    expect(h.task(createdFor(1))?.source?.url).toBe(urlOf(1));
+    // Repaired once: the next run sends nothing.
+    const before = h.ops().length;
+    await h.run([todo(1)]);
+    expect(h.ops().length).toBe(before);
+    await h.handler.drain();
+  });
+
+  it("sends comments as plain text with authors resolved once per run", async () => {
+    const h = await setup();
+    const users: NinetyUser[] = [{ id: ME, firstName: "Pat", lastName: "Example", teamIds: [] }];
+    const comment = (text: string, at: string): NinetyComment => ({ userId: ME, text, createdDate: at });
+    const t1 = todo(1, { comments: [comment("<p>First <b>note</b></p>", "2026-12-01T10:00:00.000Z")] });
+    const t2 = todo(2, { comments: [comment("Second", "2026-12-01T11:00:00Z"), { userId: "aaaaaaaaaaaaaaaaaaaaaaa8", text: "x", createdDate: "2026-12-01T12:00:00Z" }] });
+    const ninety = stubNinety([t1, t2], users);
+    await syncInbound({ potem: h.potem, ninety: ninety.client, store: h.store, now: NOW });
+    expect(ninety.calls.users).toBe(1);
+    expect(h.task(createdFor(1))?.source?.comments).toEqual([{ author: "Pat Example", at: "2026-12-01T10:00:00.000Z", edited_at: null, text: "First note" }]);
+    expect(h.task(createdFor(2))?.source?.comments.map((c) => c.author)).toEqual(["Pat Example", "Unknown user"]);
+    await h.handler.drain();
+  });
+
+  it("stops on a 401 for its credential and reports it, without retrying", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    await h.core.deleteAdapter("ninety");
+    h.requests.length = 0;
+    const r = await h.run([todo(1, { title: "Changed" }), todo(2)]);
+    expect(r.stopped).toBe("credential_revoked");
+    expect(r.errors).toContain("credential_revoked");
+    expect(h.requests).toHaveLength(1);
+    await h.handler.drain();
+  });
+});

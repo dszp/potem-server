@@ -171,6 +171,43 @@ export function descriptionToMarkdown(description: string): string {
     .join("\n");
 }
 
+// A Ninety comment as plain text, which is what the apps show (they never
+// render it as Markdown or HTML). HTML by the same test as descriptions: tags
+// dropped (script and style with their contents), <br>, list items and block
+// tags as line breaks, entities decoded, HTML whitespace collapsed. Text
+// without tags keeps its lines and its characters as typed.
+export function htmlToText(html: string): string {
+  if (!/<[a-zA-Z/!]/.test(html)) return html.replace(/\r\n?/g, "\n").trim();
+  const out = new Output();
+  let skip: string | null = null;
+  for (const m of html.matchAll(TOKEN)) {
+    const [whole, closing, rawName] = m;
+    if (whole.startsWith("<!--")) continue;
+    const name = rawName?.toLowerCase();
+    if (skip) {
+      if (closing && name === skip) skip = null;
+      continue;
+    }
+    if (!name) {
+      let text = decodeEntities(whole).replace(/[ \t\r\n\f]+/g, " ");
+      if (out.empty() || out.endsWith("\n") || out.endsWith(" ")) text = text.replace(/^ /, "");
+      out.add(text);
+    } else if (SKIP.has(name)) {
+      if (!closing) skip = name;
+    } else if (name === "br" || (name === "li" && !closing) || BLOCK.has(name) || name === "ul" || name === "ol") {
+      out.trimEnd();
+      if (!out.empty() && !out.endsWith("\n")) out.add("\n");
+    }
+  }
+  return out
+    .text()
+    .split("\n")
+    .map((l) => l.trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 // Escapes what would make a line a list item, heading or quote, after any indent.
 function escapeLineStart(line: string): string {
   return line.replace(/^(\s*)([-+#>])/, "$1\\$2").replace(/^(\s*)(\d+)\.(?= |$)/, "$1$2\\.");

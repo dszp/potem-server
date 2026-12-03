@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { MARKDOWN_HTML_MAX_BYTES, descriptionToMarkdown, htmlToMarkdown, markdownToHtml } from "./markdown";
+import { MARKDOWN_HTML_MAX_BYTES, descriptionToMarkdown, htmlToMarkdown, htmlToText, markdownToHtml } from "./markdown";
+
+describe("htmlToText", () => {
+  it("drops tags, keeps line breaks and decodes entities", () => {
+    expect(htmlToText("<p>First <b>note</b> &amp; more</p><p>line<br>two</p><ul><li>a</li><li>b</li></ul><script>x()</script>")).toBe(
+      "First note & more\nline\ntwo\na\nb",
+    );
+  });
+
+  it("keeps text without tags as typed", () => {
+    expect(htmlToText("a *b* &amp; c\r\nnext")).toBe("a *b* &amp; c\nnext");
+  });
+});
 
 describe("htmlToMarkdown", () => {
   it("htmlToMarkdown keeps lists, bold, links", () => {
