@@ -542,6 +542,37 @@ export async function runAdapterApiChecks(h: AdapterApiHarness): Promise<Record<
       refused(outsideList) && shape(besideOutside) === shape(outsideList) && shape(takenSid) === shape(outsideList);
   }
 
+  // A position names a neighbour; only ops whose neighbour is checked may carry one.
+  {
+    const shape = (r: MutationResultOut | undefined) => JSON.stringify({ ...r, id: undefined });
+    const outsideList = (await mutate([m("task.create", OTHER, { list_id: L2, title: "x" })])).results[0];
+    const adapterCreate = (await mutate([m("list.create", OTHER, { name: "Positioned" }, { after: L1 })])).results[0];
+    const ownerCreate = (
+      (await (
+        await h.publicFetch(
+          h.env,
+          req("/api/v1/sync/mutations", ownerToken, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              client_id: "owner-device",
+              mutations: [{ id: "owner-pos-1", at: new Date().toISOString(), op: "list.create", sid: OTHER, fields: { name: "P" }, position: { top: true } }],
+            }),
+          }),
+        )
+      ).json()) as { results: MutationResultOut[] }
+    ).results[0];
+    out["a position on list.create is refused"] =
+      adapterCreate?.status === "rejected" && adapterCreate.error === "bad_position" &&
+      ownerCreate?.status === "rejected" && ownerCreate.error === "bad_position";
+    const group = (await mutate([m("list_group.reorder", OTHER, undefined, { before: L2 })])).results[0];
+    const groupCreate = (await mutate([m("list_group.create", OTHER, { name: "g" }, { after: L1 })])).results[0];
+    out["a position on a list_group op is refused for an adapter"] =
+      group?.status === "rejected" && group.error === "adapter_scope" && groupCreate?.status === "rejected" && groupCreate.error === "adapter_scope";
+    out["the position refusals are indistinguishable from an out-of-scope refusal"] =
+      shape(group) === shape(outsideList) && shape(groupCreate) === shape(outsideList);
+  }
+
   // A pending Microsoft re-auth stops adapters as it stops owners. Last: nothing here clears it.
   {
     await index.markReauthRequired("test");
@@ -588,6 +619,15 @@ export async function runAdapterScopeRuleChecks(): Promise<Record<string, boolea
   out["rules: a task position next to a task outside scope, or unknown, is refused"] =
     (await refuses("task.create", "t-new", { list_id: "l-in" }, { before: "t-owned-out-x" })) &&
     (await refuses("task.reorder", "t-owned", undefined, { after: "t-unknown" }));
+  out["rules: a position on list.create is refused for an adapter"] =
+    (await refuses("list.create", "l-new", { name: "n" }, { top: true })) && (await refuses("list.create", "l-new", { name: "n" }, { after: "l-in" }));
+  out["rules: an unknown op kind with a position is refused for an adapter"] =
+    (await refuses("future.reorder", "l-in", undefined, { top: true })) && (await refuses("future.reorder", "l-in", undefined, { after: "l-in" }));
+  out["rules: a position on an op that takes none is refused for an adapter"] =
+    (await refuses("step.update", "s-owned", { checked: true }, { top: true })) && (await refuses("link.create", "k-new", { task_id: "t-owned", url: "https://app.example.com/1" }, { top: true }));
+  out["rules: a position refusal is the same answer as any other"] =
+    JSON.stringify(await checkAdapterMutation(mut("future.reorder", "x", {}, { top: true }), ctx)) ===
+    JSON.stringify(await checkAdapterMutation(mut("task.create", "t-new", { list_id: "l-out" }), ctx));
   out["rules: a step position next to another task's step is refused"] =
     (await refuses("step.reorder", "s-owned", undefined, { before: "s-other" })) &&
     (await allows("step.reorder", "s-owned", undefined, { top: true }));

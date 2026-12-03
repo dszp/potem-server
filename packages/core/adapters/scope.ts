@@ -28,6 +28,17 @@ export interface AdapterMutationContext {
 
 const SCOPE_ERROR = { error: "adapter_scope" } as const;
 
+// The ops an adapter may send with a position, by the neighbour's kind: a task
+// next to a task in a scope list or one it owns, a step next to a step of a
+// task it owns.
+const POSITIONED: Record<string, "task" | "step"> = {
+  "task.create": "task",
+  "task.move": "task",
+  "task.reorder": "task",
+  "step.create": "step",
+  "step.reorder": "step",
+};
+
 // Ops on a task's steps and links, named by the step's or link's own sid.
 const ITEM_OPS: Record<string, "step" | "link"> = {
   "step.update": "step",
@@ -51,19 +62,20 @@ export async function checkAdapterMutation(
   const visible = async (task: string) => inScope(await ctx.listOf(task)) || (await owns(task));
   const allowedIf = (ok: boolean) => (ok ? null : SCOPE_ERROR);
 
-  // A position names a neighbour of the same kind: it must be one the adapter
-  // may see, or its answer would tell whether the neighbour exists.
-  const p = m.position as { before?: unknown; after?: unknown } | undefined;
-  const neighbour = typeof p?.before === "string" ? p.before : typeof p?.after === "string" ? p.after : null;
-  if (neighbour !== null) {
-    const n = normalizeSid(neighbour);
-    const kind = m.op.slice(0, m.op.indexOf("."));
-    if (kind === "task" || kind === "myday") {
-      if (!(await visible(n))) return SCOPE_ERROR;
-    } else if (kind === "step") {
-      if (!(await owns(await ctx.taskOf("step", n)))) return SCOPE_ERROR;
+  // A position names a neighbour, and the answer could tell whether it exists,
+  // so an adapter may send one only on these ops, and only next to something
+  // it may see. Any other op with a position (lists, groups, My Day, an op
+  // added later) is refused: deny unless listed.
+  if (m.position !== undefined) {
+    const kind = POSITIONED[m.op];
+    if (!kind) return SCOPE_ERROR;
+    const p = m.position as { before?: unknown; after?: unknown };
+    const neighbour = typeof p.before === "string" ? p.before : typeof p.after === "string" ? p.after : null;
+    if (neighbour !== null) {
+      const n = normalizeSid(neighbour);
+      const seen = kind === "task" ? await visible(n) : await owns(await ctx.taskOf("step", n));
+      if (!seen) return SCOPE_ERROR;
     }
-    // Other kinds with a position (lists, groups) are refused below.
   }
 
   switch (m.op) {

@@ -911,8 +911,9 @@ Content-Type: application/json
 `position` is a property of the mutation itself, beside `fields`; every other name in the
 Fields column goes in `fields`. A field that isn't listed for the op, including a parent
 reference (`list_id`, `task_id`) on anything but a create or `task.move`, makes the whole
-mutation `rejected` with `unknown_fields:<names>`. The server finds the parent of an
-existing step or link from its `sid`.
+mutation `rejected` with `unknown_fields:<names>`. A `position` on `list.create` is
+`rejected` with `bad_position`. The server finds the parent of an existing step or link
+from its `sid`.
 
 A task's `body` is written in the feed's shape, `{ "type": "text" | "html", "content": … }`,
 or as a plain string, which is text. `null` clears it. The server sends the type to Graph

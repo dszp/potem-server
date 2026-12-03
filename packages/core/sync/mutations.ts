@@ -235,6 +235,8 @@ function validate(raw: unknown): MutationIn | { id: string; error: string } {
     if (extra.length) return { id, error: `unknown_fields:${extra.join(",")}` };
   }
   if (m.position !== undefined && !isPosition(m.position)) return { id, error: "bad_position" };
+  // The executor places a new list itself; a position there would be ignored.
+  if (m.position !== undefined && m.op === "list.create") return { id, error: "bad_position" };
   return {
     id,
     at: m.at,
