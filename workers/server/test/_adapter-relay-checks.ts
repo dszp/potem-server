@@ -2,8 +2,9 @@
 // run by both hosts with their own public front and adapter entry. The
 // adapter is a stub transport, so every check sees exactly what the server
 // sent it and decides exactly what it answers. Returns named facts.
+import { vi } from "vitest";
 import type { AdapterTransport, AppEnv, IndexBackend } from "@potem/core/ports";
-import { adapterAction, callAdapter } from "@potem/core/api/adapters";
+import { adapterAction, callAdapter, ENABLE_STALE_MS } from "@potem/core/api/adapters";
 import { ownerIndex } from "@potem/core/owner-index";
 import { oauthClient, stubMicrosoft } from "../test-node/_oauth-client";
 import type { AdapterApiHarness } from "./_adapter-checks";
@@ -236,6 +237,50 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
       [unknown, shape, named].every((r) => r.status === 422) && seen.length === 0;
     out["refused PUTs change no scope"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L3));
 
+    // Two saves at once naming different lists, neither in scope yet: the
+    // scope ends as one of them, never both.
+    answer = () => Response.json({ rev: 5 });
+    await put({ personal: { todos: null } });
+    let releasePuts: () => void = () => undefined;
+    const putGate = new Promise<void>((r) => (releasePuts = r));
+    answer = async () => {
+      await putGate;
+      return Response.json({ rev: 5 });
+    };
+    // A read of the scope waits (up to 200 ms) for the other save's read, so
+    // a scope update made of separate read and write calls interleaves.
+    const waiting: Array<() => void> = [];
+    const barrier: AppEnv = {
+      ...on,
+      ownerIndex: () =>
+        new Proxy(h.env.ownerIndex(), {
+          get(target, key) {
+            const member = Reflect.get(target, key) as unknown;
+            if (key !== "adapterScope" || typeof member !== "function") return member;
+            return async (...args: unknown[]) => {
+              const result = await (member as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+              await new Promise<void>((resolve) => {
+                waiting.push(resolve);
+                if (waiting.length >= 2) waiting.splice(0).forEach((f) => f());
+                else setTimeout(resolve, 200);
+              });
+              return result;
+            };
+          },
+        }) as IndexBackend,
+    };
+    seen.length = 0;
+    const putA = put({ personal: { todos: L1 } }, barrier);
+    const putB = put({ personal: { todos: L2 } }, barrier);
+    for (let i = 0; i < 200 && seen.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+    releasePuts();
+    const [resA, resB] = await Promise.all([putA, putB]);
+    const after = JSON.stringify(await scope());
+    out["two concurrent PUTs with disjoint list sets end with exactly one PUT's set"] =
+      resA.status === 200 &&
+      resB.status === 200 &&
+      (after === JSON.stringify(sorted(L1, L3)) || after === JSON.stringify(sorted(L2, L3)));
+
     // A PUT the server has no schema for (no GET yet since the paths were forgotten).
     await index.deleteAdapter("example");
     seen.length = 0;
@@ -374,6 +419,53 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
       (await index.adapterForCredential(kept)) === "example" &&
       afterTimeout?.state === "error" &&
       (await adapterAction(enableReq(), on, owner, "example", "enable")).status === 200;
+
+    // A failed enable restores the state only: synced_fields the adapter
+    // reported meanwhile stay.
+    await index.setAdapterState("example", { state: "error", synced_fields: ["due"] });
+    answer = async () => {
+      await index.setAdapterState("example", { state: "enabling", synced_fields: ["title"] });
+      return new Response(JSON.stringify({ error: "token_refused" }), { status: 422 });
+    };
+    await call("/adapters/example/actions/enable", { method: "POST" });
+    const reported = await stateOf();
+    out["a failed enable restores only the state"] = reported?.state === "error" && reported.synced_fields.join() === "title";
+
+    // An enable cut off after it began (a cancelled request, a restart): the
+    // row stays enabling. Once the relay's deadline has passed with no
+    // credential committed, the next enable starts from the state before it.
+    const later = async (fn: () => Promise<boolean>) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + ENABLE_STALE_MS + 1_000 });
+      try {
+        return await fn();
+      } finally {
+        vi.useRealTimers();
+      }
+    };
+    answer = () => Response.json({ ok: true });
+    await index.setAdapterState("example", { state: "error", synced_fields: [] });
+    const cut = await index.beginAdapterEnable("example");
+    const tooSoon = await call("/adapters/example/actions/enable", { method: "POST" });
+    out["an enable interrupted after begin is recoverable once the relay deadline has passed"] =
+      cut.ok &&
+      tooSoon.status === 409 &&
+      (await later(async () => {
+        const res = await call("/adapters/example/actions/enable", { method: "POST" });
+        return res.status === 200 && (await stateOf())?.state === "enabling";
+      }));
+
+    // An enable that did commit its credential is a real enabling, however old.
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+    const begun = await index.beginAdapterEnable("example");
+    const fresh = await index.mintAdapterCredential("example");
+    await index.commitAdapterCredential("example", fresh.pendingHash);
+    out["an enabling row whose credential was committed is not treated as stale"] =
+      begun.ok &&
+      (await later(async () => {
+        const res = await call("/adapters/example/actions/enable", { method: "POST" });
+        return res.status === 409 && (await errorOf(res)) === "invalid_state";
+      })) &&
+      (await index.adapterForCredential(fresh.token)) === "example";
   }
 
   // -- Transport failures and answers that aren't allowed -------------------------------------

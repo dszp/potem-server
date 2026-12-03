@@ -225,11 +225,12 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
       return { id: id as string, service: service as string };
     });
   }
-  // When the file sets ADAPTERS, the bindings must match it one for one: an
-  // adapter without a binding could never be reached, and a binding for one
-  // ADAPTERS doesn't list is a door to nothing. Both are refused.
-  if ("ADAPTERS" in vars) {
-    const configured = adapterIds(vars.ADAPTERS, refuse);
+  // The bindings must match ADAPTERS one for one: an adapter without a
+  // binding could never be reached, and a binding for one ADAPTERS doesn't
+  // list is a door to nothing. Both are refused. A file that doesn't set
+  // ADAPTERS deploys the example's empty value, so it lists none.
+  if (kind === "server") {
+    const configured = "ADAPTERS" in vars ? adapterIds(vars.ADAPTERS, refuse) : [];
     const bound = (out.adapters ?? []).map((a) => a.id);
     bound.forEach((id, i) => {
       if (!configured.includes(id)) refuse(`adapters[${i}].id`, `"${id}" is not listed in vars.ADAPTERS`);

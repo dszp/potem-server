@@ -29,6 +29,10 @@ export const RELAY_REQUEST_MAX_BYTES = 64 * 1024;
 // The adapter's answer body, at most this.
 export const RELAY_RESPONSE_MAX_BYTES = 256 * 1024;
 export const RELAY_TIMEOUT_MS = 10_000;
+// An enable still `enabling` this long after it began, with no credential
+// committed since, was cut off (a cancelled request, a restart) before it
+// could finish or undo itself: the relay deadline plus a margin.
+export const ENABLE_STALE_MS = RELAY_TIMEOUT_MS + 20_000;
 const RETRY_AFTER_S = "30";
 // The only statuses an adapter may answer with.
 const RELAYED_STATUSES = new Set([200, 204, 409, 422]);
@@ -97,7 +101,7 @@ export async function adapterAction(
   // adapter took it; otherwise the old one keeps working and the state goes
   // back, so the owner can try again.
   const index = ownerIndex(env);
-  const begun = await index.beginAdapterEnable(adapter.id);
+  const begun = await index.beginAdapterEnable(adapter.id, ENABLE_STALE_MS);
   if (!begun.ok) return json({ error: "invalid_state", state: begun.state }, 409);
   let result: AdapterAnswer;
   try {
@@ -105,10 +109,10 @@ export async function adapterAction(
     result = await forward({ [CREDENTIAL_HEADER]: token });
     if (saved(result)) await index.commitAdapterCredential(adapter.id, pendingHash);
   } catch (e) {
-    await index.abortAdapterEnable(adapter.id, begun.prior);
+    await index.abortAdapterEnable(adapter.id, begun.prior, begun.startedMs);
     throw e;
   }
-  if (!saved(result)) await index.abortAdapterEnable(adapter.id, begun.prior);
+  if (!saved(result)) await index.abortAdapterEnable(adapter.id, begun.prior, begun.startedMs);
   return answer(result);
 }
 
@@ -169,12 +173,7 @@ export async function putAdapterSettings(req: Request, env: AppEnv, caller: Call
     // The adapter saved the settings. Its answer carries no scope; the
     // owner's body is the only source. A list the adapter created itself
     // stays in scope until the adapter deletes it.
-    const scope = await index.adapterScope(id);
-    const inScope = new Set(scope.map((s) => s.list_sid.toLowerCase()));
-    const add = [...refs].filter((sid) => !inScope.has(sid));
-    const remove = scope.filter((s) => !s.created_by_adapter && !refs.has(s.list_sid.toLowerCase())).map((s) => s.list_sid);
-    if (add.length) await index.addAdapterScope(id, add);
-    if (remove.length) await index.removeAdapterScope(id, remove);
+    await index.replaceAdapterScope(id, [...refs]);
   }
   return answer(result);
 }

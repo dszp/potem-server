@@ -122,7 +122,8 @@ describe("parseDeploymentFile", () => {
     const adapters = [{ id: "ninety", service: "example-adapter-ninety" }];
 
     it("keeps a server's adapters, and leaves the key out when absent", () => {
-      expect(parse({ ...valid, adapters }).adapters).toEqual(adapters);
+      const vars = { ADAPTERS: JSON.stringify([{ id: "ninety", name: "Example", icon: "star", link_pattern: "^https://" }]) };
+      expect(parse({ ...valid, vars, adapters }).adapters).toEqual(adapters);
       expect(parse(valid).adapters).toBeUndefined();
     });
 
@@ -192,8 +193,10 @@ describe("parseDeploymentFile", () => {
         }
       });
 
-      it("leaves bindings unchecked when the file doesn't set ADAPTERS", () => {
-        expect(parse({ ...valid, adapters }).adapters).toEqual(adapters);
+      it("reads a file without vars.ADAPTERS as listing none, so a lone adapters entry is refused", () => {
+        expect(refusal(() => parse({ ...valid, adapters })).field).toBe("adapters[0].id");
+        expect(refusal(() => parse({ ...valid, vars: { TIMEZONE: "UTC" }, adapters })).field).toBe("adapters[0].id");
+        expect(parse({ ...valid, adapters: [] }).adapters).toEqual([]);
       });
     });
   });

@@ -517,6 +517,10 @@ export class IndexCore implements TokenProvider {
   }
 
   async adapterScope(id: string): Promise<{ list_sid: string; created_by_adapter: boolean }[]> {
+    return this.#adapterScopeRows(id);
+  }
+
+  #adapterScopeRows(id: string): { list_sid: string; created_by_adapter: boolean }[] {
     return this.#sql
       .exec<{ list_sid: string; created_by_adapter: number }>(
         "SELECT list_sid, created_by_adapter FROM adapter_scopes WHERE adapter_id = ? ORDER BY list_sid",
@@ -540,6 +544,32 @@ export class IndexCore implements TokenProvider {
         );
       }
       if (this.#scopeSize(id) !== before) this.#bumpScopeGeneration(id);
+    });
+  }
+
+  // The owner's settings name exactly these lists (lowercased): every one
+  // joins the scope, and every scope list the owner put there that isn't
+  // named leaves it. Lists the adapter created itself stay. One transaction,
+  // so two saves at once leave one save's set, never both.
+  async replaceAdapterScope(id: string, listSids: string[]): Promise<void> {
+    requireAdapterId(id);
+    const keep = [...new Set(listSids.map((s) => s.toLowerCase()))];
+    this.#transact(() => {
+      const before = JSON.stringify(this.#adapterScopeRows(id));
+      for (const sid of keep) {
+        this.#sql.exec(
+          "INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 0)",
+          id,
+          sid,
+        );
+      }
+      const named = new Set(keep);
+      for (const row of this.#adapterScopeRows(id)) {
+        if (!row.created_by_adapter && !named.has(row.list_sid)) {
+          this.#sql.exec("DELETE FROM adapter_scopes WHERE adapter_id = ? AND list_sid = ? AND created_by_adapter = 0", id, row.list_sid);
+        }
+      }
+      if (JSON.stringify(this.#adapterScopeRows(id)) !== before) this.#bumpScopeGeneration(id);
     });
   }
 
@@ -604,36 +634,61 @@ export class IndexCore implements TokenProvider {
   // becomes enabling, and the state it was is returned so a failed hand-over
   // can put it back. Any other state refuses, so of two enables at once only
   // one mints and reaches the adapter.
+  //
+  // An enabling row older than `staleAfterMs` (the relay's deadline plus a
+  // margin) with no credential committed since it began was cut off before
+  // it could finish or undo itself; it counts as the state it began from. An
+  // enabling with a committed credential is a real one, however old.
+  // `startedMs` names this enable to abortAdapterEnable.
   async beginAdapterEnable(
     id: string,
-  ): Promise<{ ok: true; prior: { state: AdapterStateName; synced_fields: string[] } } | { ok: false; state: AdapterStateName }> {
+    staleAfterMs = Number.POSITIVE_INFINITY,
+  ): Promise<{ ok: true; prior: AdapterStateName; startedMs: number } | { ok: false; state: AdapterStateName }> {
     requireAdapterId(id);
+    const now = Date.now();
     return this.#transact(() => {
       const row = this.#sql
-        .exec<{ state: string; synced_fields: string }>("SELECT state, synced_fields FROM adapter_state WHERE adapter_id = ?", id)
+        .exec<{ state: string; enable_started_ms: number | null; enable_prior_state: string | null }>(
+          "SELECT state, enable_started_ms, enable_prior_state FROM adapter_state WHERE adapter_id = ?",
+          id,
+        )
         .toArray()[0];
-      const prior = { state: (row?.state ?? "off") as AdapterStateName, synced_fields: row ? (JSON.parse(row.synced_fields) as string[]) : [] };
-      if (prior.state !== "off" && prior.state !== "error") return { ok: false as const, state: prior.state };
+      let prior = (row?.state ?? "off") as AdapterStateName;
+      if (prior === "enabling" && row?.enable_started_ms != null && now - row.enable_started_ms >= staleAfterMs) {
+        const committed = this.#sql
+          .exec("SELECT 1 FROM adapter_credentials WHERE adapter_id = ? AND created_ms >= ?", id, row.enable_started_ms)
+          .toArray().length > 0;
+        const from = row.enable_prior_state;
+        if (!committed && (from === "off" || from === "error")) {
+          log.warn("adapter_enable_stale", { adapter: id, started_ms: row.enable_started_ms });
+          prior = from;
+        }
+      }
+      if (prior !== "off" && prior !== "error") return { ok: false as const, state: prior };
       this.#sql.exec(
-        `INSERT INTO adapter_state (adapter_id, state, synced_fields) VALUES (?, 'enabling', ?)
-           ON CONFLICT (adapter_id) DO UPDATE SET state = 'enabling'`,
+        `INSERT INTO adapter_state (adapter_id, state, enable_started_ms, enable_prior_state) VALUES (?, 'enabling', ?, ?)
+           ON CONFLICT (adapter_id) DO UPDATE SET state = 'enabling', enable_started_ms = excluded.enable_started_ms,
+             enable_prior_state = excluded.enable_prior_state`,
         id,
-        JSON.stringify(prior.synced_fields),
+        now,
+        prior,
       );
-      return { ok: true as const, prior };
+      return { ok: true as const, prior, startedMs: now };
     });
   }
 
-  // A failed enable puts back the state beginAdapterEnable replaced, but only
-  // while it is still enabling: anything that moved it since wins.
-  async abortAdapterEnable(id: string, prior: { state: AdapterStateName; synced_fields: string[] }): Promise<void> {
+  // A failed enable puts back the state beginAdapterEnable replaced, and only
+  // the state (synced_fields the adapter reported meanwhile stay), and only
+  // while this same enable is still the one in progress.
+  async abortAdapterEnable(id: string, prior: AdapterStateName, startedMs: number): Promise<void> {
     requireAdapterId(id);
-    if (prior.state !== "off" && prior.state !== "error") throw new Error("adapter_state_invalid");
+    if (prior !== "off" && prior !== "error") throw new Error("adapter_state_invalid");
     this.#sql.exec(
-      "UPDATE adapter_state SET state = ?, synced_fields = ? WHERE adapter_id = ? AND state = 'enabling'",
-      prior.state,
-      JSON.stringify(prior.synced_fields),
+      `UPDATE adapter_state SET state = ?, enable_started_ms = NULL, enable_prior_state = NULL
+        WHERE adapter_id = ? AND state = 'enabling' AND enable_started_ms = ?`,
+      prior,
       id,
+      startedMs,
     );
   }
 
