@@ -15,6 +15,7 @@ import { syncExecutor } from "../sync/executor";
 import { applyBatch, BATCH_TIME_BUDGET_MS, parseBatch, type MutationResult } from "../sync/mutations";
 import type { Caller } from "../adapters/auth";
 import { adapterMutationRules } from "../adapters/scope";
+import { parseAdapters } from "../adapters/registry";
 import { json } from "./respond";
 
 // 25 mutations with room for long titles and bodies; a larger body is not a
@@ -68,7 +69,10 @@ export async function syncMutations(req: Request, env: AppEnv, caller: Caller, b
   const lease = new WriteLease(index, { waitMs: BATCH_TIME_BUDGET_MS });
   const work = lease
     .hold(async (writes) => {
-      const ctx = opsContext({ env, graph, index, substrate, accessToken: tokens.getAccessToken, writes, source });
+      // handleAdapterApi let this adapter in only while ADAPTERS lists it.
+      const adapter = caller.kind === "adapter" ? parseAdapters(env.ADAPTERS).find((a) => a.id === caller.adapterId) : undefined;
+      if (caller.kind === "adapter" && !adapter) throw new Error("adapter_not_configured");
+      const ctx = opsContext({ env, graph, index, substrate, accessToken: tokens.getAccessToken, writes, source, ...(adapter ? { adapter } : {}) });
       // An adapter's scope is read once the batch holds the lease; the rules
       // keep it current as the batch's own list.create ops apply.
       const rules = caller.kind === "adapter" ? await adapterMutationRules(index, caller.adapterId) : undefined;

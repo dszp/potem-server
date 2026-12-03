@@ -117,12 +117,14 @@ export function deleteListGroup(ctx: OpsContext, input: { group_id: string }): P
 
 // Attachment bytes behind the deleted rows stay in the blob store until the
 // daily sweep, which keeps only blobs the index still names.
-export function deleteList(ctx: OpsContext, input: { list_id: string }): Promise<ToolResult<{ list_id: string }>> {
+// `only_if_empty`: refuse (list_not_empty) while the index holds any task in it.
+export function deleteList(ctx: OpsContext, input: { list_id: string; only_if_empty?: boolean }): Promise<ToolResult<{ list_id: string }>> {
   const { list_id } = input;
   return ctx.writes.run(async () => {
     if (await isDefault(ctx, list_id)) {
       return err("method_not_allowed", { list_id, hint: "The default list (wellknownListName: 'defaultList') cannot be deleted." });
     }
+    if (input.only_if_empty && (await ctx.index.listHasTasks(list_id))) return err("list_not_empty", { list_id });
     const r = await applyStandalone(ctx, { op: "list.delete", list: list_id });
     return r.ok ? ok({ list_id }) : err("list_not_found", { list_id });
   });

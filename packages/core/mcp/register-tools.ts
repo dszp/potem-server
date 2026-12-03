@@ -67,7 +67,7 @@ import { err, ok, type ToolErr, type ToolResult } from "../ops/result";
 import { orderToMs } from "../ops/reorder";
 import type { ReorderPosition } from "../ops/position";
 import { WriteBusyError } from "../ops/write-lease";
-import { createTask, deleteTask, moveTask, reorderTask, updateTask } from "../ops/tasks";
+import { createTask, deleteTask, linkRuleGuard, moveTask, reorderTask, updateTask } from "../ops/tasks";
 import { createList, deleteList, updateList } from "../ops/lists";
 import { createStep, deleteStep, reorderStep, updateStep } from "../ops/steps";
 import { createLink, deleteLink, updateLink } from "../ops/links";
@@ -2163,6 +2163,8 @@ class ToDoTools implements TokenProvider {
       async ({ list, task_id, dry_run = false }): Promise<McpResponse> =>
         this.withGraph("extract_links", async (graph) => {
           const list_id = await this.resolveList(list);
+          // An adapter's task carries only the adapter's link.
+          if ((await this.#index().taskOwner(task_id)) !== null) return errResponse("adapter_owned_link", { list_id, task_id });
           const standalone = await this.#standaloneMode();
           // Expand linkedResources so we can dedup against existing URLs.
           const taskUrl = new URL(
@@ -2194,8 +2196,11 @@ class ToDoTools implements TokenProvider {
             throw e;
           }
 
+          // A task an adapter owns keeps the adapter's link; rules never touch it.
           const config = await loadLinkRules(this.ctx.env);
-          const matches = runLinkRules(config, task);
+          // A rule's link with an adapter's prefix is skipped (and logged).
+          const reserved: Array<{ match: LinkRuleMatch; reason: string }> = [];
+          const matches = runLinkRules(config, task, linkRuleGuard(this.ctx.env, reserved));
 
           if (dry_run) {
             return {
@@ -2209,6 +2214,7 @@ class ToDoTools implements TokenProvider {
                     task_id,
                     match_count: matches.length,
                     matches,
+                    ...(reserved.length ? { skipped: reserved } : {}),
                   }),
                 },
               ],
@@ -2223,7 +2229,7 @@ class ToDoTools implements TokenProvider {
 
           const lrBaseUrl = `https://graph.microsoft.com/v1.0/me/todo/lists/${encodeURIComponent(list_id)}/tasks/${encodeURIComponent(task_id)}/linkedResources`;
           const created: LinkRuleMatch[] = [];
-          const skipped: Array<{ match: LinkRuleMatch; reason: string }> = [];
+          const skipped: Array<{ match: LinkRuleMatch; reason: string }> = [...reserved];
           const failed: Array<{ match: LinkRuleMatch; error: string }> = [];
 
           for (const match of matches) {

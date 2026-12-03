@@ -3,9 +3,12 @@ import { myDayEnabled } from "../auth/microsoft";
 import { GraphError, type GraphClient } from "../graph/client";
 import { SubstrateError, type SubstrateTask } from "../graph/substrate-client";
 import { LinkedResourceSchema, TodoTaskSchema, type Attachment, type TodoTask } from "../graph/types";
-import { createChecklistItem, createLinkedResource, getFileAttachment, listAttachments } from "../graph/todo-resources";
+import { createChecklistItem, createLinkedResource, getFileAttachment, getTaskWithSubresources, listAttachments } from "../graph/todo-resources";
 import { loadAttachmentConfig, loadLinkRules } from "../config/loader";
 import { runLinkRules, type LinkRuleMatch } from "../config/link-rules-engine";
+import { refusesExternalId } from "../adapters/mark";
+import { parseAdapters } from "../adapters/registry";
+import type { AppEnv } from "../ports";
 import { attachFile, bytesFromBase64, PER_FILE_MAX_BYTES } from "../upload/graph-upload";
 import { toGraphDate, toGraphDateTime } from "../util/dates";
 import { bestEffort, getGraphInnerErrorCode, isGraphNotFound, reserveSid, type OpsContext } from "./context";
@@ -96,11 +99,13 @@ async function linkRulesAfterWrite(ctx: OpsContext, listId: string, load: () => 
 async function applyLinkRules(ctx: OpsContext, listId: string, task: TodoTask): Promise<LinkRulesOutcome> {
   const config = await loadLinkRules(ctx.env);
   if (config.rules.filter((r) => r.enabled).length === 0) return { created: [], skipped: [], failed: [] };
-  const matches = runLinkRules(config, task);
-  if (matches.length === 0) return { created: [], skipped: [], failed: [] };
+  // A task an adapter owns keeps the adapter's link; rules never touch it.
+  if ((await ctx.index.taskOwner(task.id)) !== null) return { created: [], skipped: [], failed: [] };
+  const out: LinkRulesOutcome = { created: [], skipped: [], failed: [] };
+  const matches = runLinkRules(config, task, linkRuleGuard(ctx.env, out.skipped));
+  if (matches.length === 0) return out;
 
   let hasLink = (task.linkedResources ?? []).length > 0;
-  const out: LinkRulesOutcome = { created: [], skipped: [], failed: [] };
   const baseUrl = `${taskUrl(listId, task.id)}/linkedResources`;
   for (const match of matches) {
     if (hasLink) {
@@ -130,6 +135,19 @@ async function applyLinkRules(ctx: OpsContext, listId: string, task: TodoTask): 
   return out;
 }
 
+// The link rules' guard: a rule's link whose externalId carries a configured
+// adapter's prefix is skipped and logged, so no rule writes a look-alike mark.
+export function linkRuleGuard(env: AppEnv, skipped: LinkRulesOutcome["skipped"]) {
+  const adapters = parseAdapters(env.ADAPTERS);
+  return {
+    reserved: (v: string) => refusesExternalId(v, adapters),
+    onReserved: (match: LinkRuleMatch) => {
+      skipped.push({ match, reason: "adapter_reserved_prefix" });
+      log.warn("link_rule_reserved_prefix", { rule_id: match.rule_id });
+    },
+  };
+}
+
 // ---- create / update / delete ----------------------------------------------
 
 type Importance = "low" | "normal" | "high";
@@ -152,6 +170,16 @@ export type CreateTaskInput = {
   recurrence?: TodoTask["recurrence"];
   // The sync API's sid for the new task (see reserveSid).
   sid?: string;
+  // An adapter's create (sync/executor.ts): the task is the adapter's
+  // (task_source) and carries its marked link; requires `sid`.
+  source?: TaskSourceInput;
+};
+
+export type TaskSourceInput = {
+  adapter_id: string;
+  // The upstream id, without the adapter's prefix.
+  external_id: string;
+  link: { url: string; title?: string; application_name: string; external_id: string } | null;
 };
 
 // Only supplied fields are sent. The body is text unless body_type says html.
@@ -180,6 +208,7 @@ export function createTask(
     }
     // Committed: nothing below may fail the op.
     await reserveSid(ctx, "task", input.sid, task.id);
+    if (input.source) return finishSourceCreate(ctx, list_id, task, input.sid ?? "", input.source);
     await upsertTask(ctx, task, list_id);
     const link_rules = await linkRulesAfterWrite(ctx, list_id, async () => task);
     // A task this create just made has no steps, links or attachments, so its
@@ -192,6 +221,91 @@ export function createTask(
       );
     }
     return ok({ list_id, task, link_rules });
+  });
+}
+
+// The rest of an adapter's create, after Graph made the task: the
+// task_source row, then the marked link. When either can't be written the task
+// is deleted again and its sid released, so no unowned or unmarked copy stays
+// and the adapter's retry with the same sid starts over. Link rules never run:
+// the task is the adapter's from the start.
+async function finishSourceCreate(
+  ctx: OpsContext,
+  list_id: string,
+  task: TodoTask,
+  sid: string,
+  source: TaskSourceInput,
+): Promise<ToolResult<{ list_id: string; task: TodoTask; link_rules: LinkRulesOutcome }>> {
+  // True when the task is gone again. The row and the sid are let go only then.
+  const undo = async (claimed: boolean): Promise<boolean> => {
+    try {
+      await ctx.graph.deleteResource(taskUrl(list_id, task.id));
+    } catch (e) {
+      if (!isGraphNotFound(e)) {
+        // It stays the adapter's (when claimed), so its removal can find it.
+        log.error("adapter_create_undo_failed", { task_id: task.id, error: String(e) });
+        return false;
+      }
+    }
+    await deleteTaskRow(ctx, task.id);
+    await bestEffort("index_forget_created_task_failed", { task_id: task.id }, () =>
+      ctx.index.forgetCreatedTask(sid, task.id, claimed ? { adapter_id: source.adapter_id, external_id: source.external_id } : undefined),
+    );
+    return true;
+  };
+  let claim: Awaited<ReturnType<OpsContext["index"]["claimTaskSource"]>>;
+  try {
+    claim = await ctx.index.claimTaskSource(sid, source.adapter_id, source.external_id);
+  } catch (e) {
+    await undo(false);
+    throw e;
+  }
+  if (claim !== "ok") {
+    await undo(false);
+    return err(claim === "duplicate" ? "duplicate_link" : "sid_in_use", { list_id });
+  }
+  await upsertTask(ctx, task, list_id);
+  if (source.link) {
+    try {
+      const link = await createLinkedResource(ctx.graph, list_id, task.id, {
+        applicationName: source.link.application_name,
+        displayName: source.link.title,
+        externalId: source.link.external_id,
+        webUrl: source.link.url,
+      });
+      await bestEffort("index_upsert_linked_resource_failed", { task_id: task.id }, () =>
+        ctx.index.upsertLinkedResource(task.id, list_id, link),
+      );
+    } catch (e) {
+      await undo(true);
+      throw e;
+    }
+  }
+  return ok({ list_id, task, link_rules: { created: [], skipped: [], failed: [] } });
+}
+
+// An earlier attempt of an adapter's create made `task_id` and lost its
+// response: make sure it is the adapter's and carries its link.
+export function finishFoundSourceTask(
+  ctx: OpsContext,
+  input: { list_id: string; task_id: string; sid: string; source: TaskSourceInput },
+): Promise<ToolResult<{ task_id: string }>> {
+  const { list_id, task_id, sid, source } = input;
+  return ctx.writes.run(async () => {
+    const claim = await ctx.index.claimTaskSource(sid, source.adapter_id, source.external_id);
+    if (claim !== "ok") return err(claim === "duplicate" ? "duplicate_link" : "sid_in_use", { list_id });
+    if (!source.link || ctx.source === "standalone") return ok({ task_id });
+    const found = await getTaskWithSubresources(ctx.graph, list_id, task_id);
+    if ((found.linkedResources ?? []).length === 0) {
+      const link = await createLinkedResource(ctx.graph, list_id, task_id, {
+        applicationName: source.link.application_name,
+        displayName: source.link.title,
+        externalId: source.link.external_id,
+        webUrl: source.link.url,
+      });
+      await bestEffort("index_upsert_linked_resource_failed", { task_id }, () => ctx.index.upsertLinkedResource(task_id, list_id, link));
+    }
+    return ok({ task_id });
   });
 }
 

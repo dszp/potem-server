@@ -27,11 +27,18 @@ function applyTemplate(template: string, match: RegExpMatchArray): string {
 // iterate uniformly.
 //
 // Pure function — no I/O. Caller is responsible for loading LinkRulesConfig
-// via loadLinkRules(), for skipping tasks that already carry a linked resource,
-// and for writing the returned match as a linked resource.
+// via loadLinkRules(), for skipping tasks that already carry a linked resource
+// or that an adapter owns, and for writing the returned match as a linked
+// resource.
+//
+// `reserved`: an externalId no rule may write (one with a configured adapter's
+// prefix, adapters/mark.ts refusesExternalId). The first match whose
+// externalId it refuses is skipped and handed to `onReserved`, and no link is
+// made: a rule can never write a link that looks like an adapter's mark.
 export function runLinkRules(
   config: LinkRulesConfig,
   task: { title?: string; body?: { content?: string | null } },
+  opts: { reserved?: (externalId: string) => boolean; onReserved?: (match: LinkRuleMatch) => void } = {},
 ): LinkRuleMatch[] {
   const deadline = Date.now() + BUDGET_MS;
 
@@ -77,16 +84,13 @@ export function runLinkRules(
         ? applyTemplate(rule.external_id_template, m)
         : m[0];
 
+      const match = { url, displayName, externalId, applicationName: rule.application_name, rule_id: rule.id };
+      if (opts.reserved?.(externalId)) {
+        opts.onReserved?.(match);
+        return [];
+      }
       // First match wins — return immediately (one linked resource per task).
-      return [
-        {
-          url,
-          displayName,
-          externalId,
-          applicationName: rule.application_name,
-          rule_id: rule.id,
-        },
-      ];
+      return [match];
     }
   }
 

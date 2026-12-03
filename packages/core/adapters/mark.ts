@@ -29,3 +29,13 @@ export function isReservedExternalId(v: string, adapters: readonly AdapterEntry[
   const prefix = s.slice(0, colon).toLowerCase();
   return adapters.some((a) => a.id === prefix);
 }
+
+// Whether `writer` may not store `v` as a link's external_id: v carries a
+// configured adapter's prefix, and the writer isn't that adapter writing its own
+// (writer is the adapter's id, or undefined for the owner: the apps, MCP, link
+// rules). With no adapters configured nothing is reserved.
+export function refusesExternalId(v: string | null | undefined, adapters: readonly AdapterEntry[], writer?: string): boolean {
+  if (v == null) return false;
+  if (writer !== undefined && v.startsWith(`${writer}:`)) return false;
+  return isReservedExternalId(v, adapters);
+}

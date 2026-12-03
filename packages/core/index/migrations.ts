@@ -778,6 +778,33 @@ const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 16,
+    apply: (sql) => {
+      // Which adapter owns a task: the only authority (a link whose external_id
+      // looks like a mark owns nothing). Keyed by the task's sid, so the row
+      // follows the task through a move that changes its Graph ID. external_id
+      // is the upstream id without the adapter's prefix. comments is the
+      // adapter's comment list as JSON, already capped; comments_dropped counts
+      // what the cap left out. prior_status is the task's status before the
+      // adapter completed it, restored on reopen. A row stays when its task is
+      // deleted: the sid is spent, and the deletion still belongs to the adapter.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS task_source (
+          task_sid         TEXT PRIMARY KEY,
+          adapter_id       TEXT NOT NULL,
+          external_id      TEXT NOT NULL,
+          comments         TEXT NOT NULL DEFAULT '[]',
+          comments_dropped INTEGER NOT NULL DEFAULT 0,
+          prior_status     TEXT,
+          UNIQUE (adapter_id, external_id)
+        )
+      `);
+      // The adapter a logged change belongs to, for the adapter's feed.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(sync_log)").toArray().map((c) => c.name);
+      if (!cols.includes("adapter_id")) sql.exec("ALTER TABLE sync_log ADD COLUMN adapter_id TEXT");
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in

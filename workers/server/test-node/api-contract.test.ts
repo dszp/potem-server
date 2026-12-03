@@ -7,7 +7,7 @@ import { describe, it, expect } from "vitest";
 import { IndexCore } from "@potem/core/index/index-core";
 import { openDatabase, sqlDb, transactor } from "../src/hosts/node/sqlite-db";
 import { stateStore } from "../src/hosts/node/state-store";
-import { OPS, UPDATABLE } from "@potem/core/sync/mutations";
+import { ADAPTER_FIELDS, OPS, UPDATABLE } from "@potem/core/sync/mutations";
 import type { FeedChange } from "@potem/core/index/change-feed";
 import { handleApiRequest } from "@potem/core/api/router";
 import type { AppEnv } from "@potem/core/ports";
@@ -116,6 +116,22 @@ describe("mutations match section 5.2", () => {
       .map((l) => /^\| `([a-z_]+\.[a-z_]+)` \|/.exec(l)?.[1])
       .filter((x): x is string => !!x);
     expect(documented.filter((op) => !(OPS as readonly string[]).includes(op))).toEqual([]);
+  });
+});
+
+describe("adapter fields and errors match section 5.7", () => {
+  const section = DOC.slice(DOC.indexOf("### 5.7 Adapters"), DOC.indexOf("## 6. Conflicts"));
+  for (const [op, fields] of Object.entries(ADAPTER_FIELDS)) {
+    for (const field of fields ?? []) {
+      it(`${op} ${field} has a row`, () => {
+        expect(section.split("\n").some((l) => l.startsWith(`| \`${op}\` | \`${field}\` |`))).toBe(true);
+      });
+    }
+  }
+  it("names the adapter statuses and errors", () => {
+    for (const word of ["`reopen`", "`adapter_scope`", "`adapter_owned_link`", "`adapter_reserved_prefix`", "`duplicate_link`", "`ADOPT_PATCH_EXTERNAL_ID`"]) {
+      expect([word, section.includes(word)]).toEqual([word, true]);
+    }
   });
 });
 

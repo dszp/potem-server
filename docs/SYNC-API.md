@@ -1101,6 +1101,73 @@ same `409` again, not `duplicate`.
 
 `capabilities.attachment_upload: true` says the server has this route.
 
+### 5.7 Adapters
+
+An adapter is a server-side client that keeps tasks in step with another service,
+such as a ticket system. It sends the same mutations through its own entry point with
+a credential of its own, not the owner's token. It may write only into the lists the
+owner put in its scope, and only to tasks it owns. Any other mutation is `rejected` with
+`adapter_scope`. The same answer is given whether or not the target exists outside the
+adapter's scope.
+
+A task is the adapter's when the server holds an ownership row for it. Only two
+mutations write that row: an adapter's `task.create` and an adapter's adoption
+`link.update`. A link whose `external_id` merely starts with an adapter's prefix (its
+id followed by `:`) doesn't make the task the adapter's. Removing an adapter deletes
+every task it owns.
+
+**Fields only an adapter may send.** From the owner's apps each of these is
+`unknown_fields`, as it would be without adapters.
+
+| Op | Field | Meaning |
+| --- | --- | --- |
+| `task.create` | `source_external_id` | Required. The adapter's mark for the task: its prefix and the upstream id, such as `example:42`. Each mark names one task. |
+| `task.create` | `link` | `{ "url", "title", "external_id" }`, or `null` for a task without a link. `url` must match the adapter's link pattern and `external_id` must equal `source_external_id`. |
+| `task.update` | `source_comments` | The upstream comments, the full list each time: `[{ "author", "at", "edited_at", "text" }]`, with ISO 8601 times and plain text. |
+| `link.update` | `external_id` | Adoption: the mark for a task the adapter didn't create. Sent with `url`, the task's current link. |
+
+`status` in an adapter's `task.update` is `completed` or `reopen` (any other value is
+`invalid_field:status`). `completed` remembers the status it replaces; `reopen` puts
+that status back, or `notStarted`, and changes nothing on a task that isn't completed.
+`reopen` from the owner's apps is `invalid_field:status`.
+
+**`task.create`.** The server creates the task, writes the ownership row, then creates
+the link. If the link can't be created, the server deletes the task again and the
+mutation fails; a later attempt with the same `sid` starts over. A mark another task
+already holds, or a link `url` already on a live task in the adapter's scope, is
+`rejected` with `duplicate_link`. A `sid` of a task the adapter owns answers `sid_in_use`
+while the task exists and `deleted` after.
+
+**Adoption.** A `link.update` with `external_id` and `url` makes a task the adapter's.
+The task must be in a scope list, owned by no adapter, and its link's URL must match
+the adapter's link pattern and equal `url`; otherwise the result is `adapter_scope`. A
+mark another task holds is `duplicate_link`. The server writes the ownership row, then
+the link's `external_id`: by changing it in place when the server variable
+`ADOPT_PATCH_EXTERNAL_ID` is `true`, otherwise by deleting the link and creating it
+again from `url` with the same `sid`. A retry that finds the link gone creates it from
+`url`.
+
+**Comments.** The server keeps the newest 50 comments by `at`, then drops the oldest
+until their `text` is at most 32 KiB, and counts what it dropped. A change to the
+stored comments puts the task in the change feed.
+
+**`list.delete`.** An adapter may delete only a list it created, and only while the
+list is synced and holds no task on the server. Otherwise the result is
+`adapter_scope`.
+
+**Protection from other writers.** While an adapter is configured, no other writer can
+give a link that adapter's mark or change an adapter's link:
+
+| Error | When |
+| --- | --- |
+| `adapter_reserved_prefix` | An MCP tool sends an `external_id` that starts with a configured adapter's prefix. A link rule whose output would carry one skips that link and reports it as skipped. |
+| `adapter_owned_link` | The owner's `link.update` or `link.delete`, or an MCP tool, changes the link of a task an adapter owns. Link rules never run on such a task. |
+| `duplicate_link` | See `task.create` and adoption above. |
+
+The owner's `link.create` and `link.update` never take an `external_id`: the server sets
+it to the link's `sid` (section 5.4). A link that arrives from Microsoft To Do is stored
+as it is and makes no task an adapter's.
+
 ---
 
 ## 6. Conflicts: newest edit per field wins

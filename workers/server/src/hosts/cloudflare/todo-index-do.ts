@@ -183,6 +183,17 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   setAdapterState(...a: Parameters<IndexCore["setAdapterState"]>) { return this.#core.setAdapterState(...a); }
   adapterStates(...a: Parameters<IndexCore["adapterStates"]>) { return this.#core.adapterStates(...a); }
   deleteAdapter(...a: Parameters<IndexCore["deleteAdapter"]>) { return this.#core.deleteAdapter(...a); }
+  taskSource(...a: Parameters<IndexCore["taskSource"]>) { return this.#core.taskSource(...a); }
+  taskOwner(...a: Parameters<IndexCore["taskOwner"]>) { return this.#core.taskOwner(...a); }
+  claimTaskSource(...a: Parameters<IndexCore["claimTaskSource"]>) { return this.#core.claimTaskSource(...a); }
+  taskSourceExternalIdTaken(...a: Parameters<IndexCore["taskSourceExternalIdTaken"]>) { return this.#core.taskSourceExternalIdTaken(...a); }
+  forgetCreatedTask(...a: Parameters<IndexCore["forgetCreatedTask"]>) { return this.#core.forgetCreatedTask(...a); }
+  setTaskSourceComments(...a: Parameters<IndexCore["setTaskSourceComments"]>) { return this.#core.setTaskSourceComments(...a); }
+  setTaskSourcePriorStatus(...a: Parameters<IndexCore["setTaskSourcePriorStatus"]>) { return this.#core.setTaskSourcePriorStatus(...a); }
+  adapterLinkTaken(...a: Parameters<IndexCore["adapterLinkTaken"]>) { return this.#core.adapterLinkTaken(...a); }
+  parentTaskSid(...a: Parameters<IndexCore["parentTaskSid"]>) { return this.#core.parentTaskSid(...a); }
+  listHasTasks(...a: Parameters<IndexCore["listHasTasks"]>) { return this.#core.listHasTasks(...a); }
+  moveSid(...a: Parameters<IndexCore["moveSid"]>) { return this.#core.moveSid(...a); }
   runSyncCycle(...a: Parameters<IndexCore["runSyncCycle"]>) { return this.#core.runSyncCycle(...a); }
   search(...a: Parameters<IndexCore["search"]>) { return this.#core.search(...a); }
   searchChecklistItems(...a: Parameters<IndexCore["searchChecklistItems"]>) { return this.#core.searchChecklistItems(...a); }

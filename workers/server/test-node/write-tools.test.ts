@@ -691,3 +691,83 @@ describe("create_upload_link", () => {
     expect(r.result.reason).toBe("task_not_found");
   });
 });
+
+// An adapter's mark (`ninety:` here) is written only by that adapter through
+// the sync API (test/_adapter-checks.ts); the MCP tools and link rules refuse
+// it while the adapter is configured, and leave an adapter's task's link alone.
+describe("adapter marks and the MCP link tools", () => {
+  const ADAPTERS = JSON.stringify([{ id: "ninety", name: "Example", icon: "star", link_pattern: "^https://app\\.example\\.com/" }]);
+  const linkRoutes = [
+    on("POST", `${G}/L1/tasks/T1/linkedResources`, (b) => json({ id: "k1", ...(b as object) }, 201)),
+    on("PATCH", `${G}/L1/tasks/T1/linkedResources/k1`, (b) => json({ id: "k1", applicationName: "App", ...(b as object) })),
+    on("DELETE", `${G}/L1/tasks/T1/linkedResources/k1`, noContent),
+  ];
+  const linkWrites = (calls: Call[]) => calls.filter((c) => c.url.includes("/linkedResources") && c.method !== "GET");
+  // The task has no task_source row, so removing the adapter leaves it.
+  const unowned = async (h: Awaited<ReturnType<typeof harness>>) => {
+    const none = (await h.core.taskOwner("T1")) === null;
+    await h.core.deleteAdapter("ninety");
+    return none && h.tasks().length === 1;
+  };
+
+  it("MCP create_linked_resource with ninety: is adapter_reserved_prefix", async () => {
+    const h = await harness({ routes: linkRoutes, vars: { ADAPTERS } });
+    h.core.upsertTask(task("T1") as never, "L1");
+    const r = await h.call("create_linked_resource", { list: "L1", task_id: "T1", application_name: "App", web_url: "https://app.example.com/1", external_id: "ninety:1" });
+    expect([r.isError, r.result.reason]).toEqual([true, "adapter_reserved_prefix"]);
+    expect(linkWrites(h.calls)).toEqual([]);
+    expect(await unowned(h)).toBe(true);
+  });
+
+  it("MCP update_linked_resource with ninety: is adapter_reserved_prefix", async () => {
+    const h = await harness({ routes: linkRoutes, vars: { ADAPTERS } });
+    h.core.upsertTask(task("T1") as never, "L1");
+    const r = await h.call("update_linked_resource", { list: "L1", task_id: "T1", resource_id: "k1", external_id: "ninety:1" });
+    expect([r.isError, r.result.reason]).toEqual([true, "adapter_reserved_prefix"]);
+    expect(linkWrites(h.calls)).toEqual([]);
+    expect(await unowned(h)).toBe(true);
+  });
+
+  it("with ADAPTERS empty, MCP create_linked_resource with ninety: is written and makes no row", async () => {
+    const h = await harness({ routes: linkRoutes });
+    h.core.upsertTask(task("T1") as never, "L1");
+    const r = await h.call("create_linked_resource", { list: "L1", task_id: "T1", application_name: "App", web_url: "https://app.example.com/1", external_id: "ninety:1" });
+    expect(r.isError).toBe(false);
+    expect(linkWrites(h.calls).map((c) => c.method)).toEqual(["POST"]);
+    expect(await unowned(h)).toBe(true);
+  });
+
+  it("MCP delete_linked_resource and update_linked_resource on an owned task are refused", async () => {
+    const h = await harness({ routes: linkRoutes, vars: { ADAPTERS } });
+    h.core.upsertTask(task("T1") as never, "L1");
+    h.core.upsertLinkedResource("T1", "L1", { id: "k1", webUrl: "https://app.example.com/1", externalId: "ninety:1" } as never);
+    await h.core.claimTaskSource(h.sid("T1")!, "ninety", "1");
+    const del = await h.call("delete_linked_resource", { list: "L1", task_id: "T1", resource_id: "k1" });
+    const upd = await h.call("update_linked_resource", { list: "L1", task_id: "T1", resource_id: "k1", display_name: "D" });
+    const extract = await h.call("extract_links", { list: "L1", task_id: "T1" });
+    expect([del.result.reason, upd.result.reason, extract.result.reason]).toEqual(["adapter_owned_link", "adapter_owned_link", "adapter_owned_link"]);
+    expect(linkWrites(h.calls)).toEqual([]);
+  });
+
+  for (const [name, rule] of [
+    ["link rule default externalId is skipped", { id: "marks", pattern: "ninety:\\w+", url_template: "https://app.example.com/$0" }],
+    ["link rule template is skipped", { id: "tickets", pattern: "TKT-(\\d+)", url_template: "https://app.example.com/$1", external_id_template: "ninety:$1" }],
+  ] as const) {
+    it(name, async () => {
+      const h = await harness({
+        routes: [
+          on("POST", `${G}/L1/tasks`, (b) => json(task("T1", b as Record<string, unknown>), 201)),
+          ...linkRoutes,
+        ],
+        vars: { ADAPTERS },
+      });
+      const { storeLinkRules } = await import("@potem/core/config/loader");
+      await storeLinkRules(h.env, { rules: [{ flags: "", application_name: "Rules", ...rule }] } as never);
+      const r = await h.call("create_task", { list: "L1", title: "See ninety:abc and TKT-7" });
+      expect(r.isError).toBe(false);
+      expect(JSON.stringify(r.result)).toContain("adapter_reserved_prefix");
+      expect(linkWrites(h.calls)).toEqual([]);
+      expect(await unowned(h)).toBe(true);
+    });
+  }
+});

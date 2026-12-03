@@ -2,7 +2,7 @@
 // alone. A link keeps its url, title, application name and external id.
 import type { LinkedResource } from "../../graph/types";
 import type { OpsContext } from "../context";
-import type { LinkResult } from "../links";
+import { linkRefusal, type LinkResult } from "../links";
 import { err, ok, type ToolResult } from "../result";
 import { applyStandalone, mintSid } from "./common";
 import { rowToLink } from "./reads";
@@ -34,6 +34,8 @@ export function createLink(
   return ctx.writes.run(async () => {
     const task = await ctx.index.getTaskRow(task_id);
     if (!task || task.list_id !== list_id) return err("task_not_found", { list_id, task_id });
+    const refused = await linkRefusal(ctx, { list_id, task_id, external_id: input.external_id, existing: false });
+    if (refused) return refused;
     const r = await applyStandalone(ctx, {
       op: "link.create", sid: input.sid ?? mintSid(), task: task_id, url: input.web_url ?? "", title: input.display_name ?? "",
       application_name: input.application_name,
@@ -61,6 +63,8 @@ export function updateLink(
   const { list_id, task_id, resource_id } = input;
   return ctx.writes.run(async () => {
     if (!(await linkIn(ctx, list_id, task_id, resource_id))) return err("linked_resource_not_found", { list_id, task_id, resource_id });
+    const refused = await linkRefusal(ctx, { list_id, task_id, external_id: input.external_id, existing: true });
+    if (refused) return refused;
     const r = await applyStandalone(ctx, {
       op: "link.update",
       link: resource_id,
@@ -81,6 +85,8 @@ export function deleteLink(
   const { list_id, task_id, resource_id } = input;
   return ctx.writes.run(async () => {
     if (!(await linkIn(ctx, list_id, task_id, resource_id))) return err("linked_resource_not_found", { list_id, task_id, resource_id });
+    const refused = await linkRefusal(ctx, { list_id, task_id, existing: true });
+    if (refused) return refused;
     const r = await applyStandalone(ctx, { op: "link.delete", link: resource_id });
     return r.ok ? ok({ list_id, task_id, resource_id }) : err("linked_resource_not_found", { list_id, task_id, resource_id });
   });

@@ -31,7 +31,8 @@ export type StandaloneChange =
   | { op: "list_group.create"; sid: string; name: string; order: string }
   | { op: "list_group.update"; group: RowKey; name?: string; order?: string }
   | { op: "list_group.delete"; group: RowKey }
-  | { op: "task.create"; sid: string; list: RowKey; fields: TaskFields; order: string; now_ms: number; rule_link?: RuleLink }
+  // source: an adapter's create; its task_source row is written with the task.
+  | { op: "task.create"; sid: string; list: RowKey; fields: TaskFields; order: string; now_ms: number; rule_link?: RuleLink; source?: { adapter_id: string; external_id: string } }
   | { op: "task.update"; task: RowKey; fields: TaskFields; now_ms: number; rule_link?: RuleLink }
   | { op: "task.delete"; task: RowKey }
   | { op: "task.move"; task: RowKey; list: RowKey }
@@ -50,7 +51,7 @@ export type StandaloneChange =
 
 export type StandaloneResult =
   | { ok: true; key: RowKey }
-  | { ok: false; reason: "not_found" | "sid_in_use" | "not_standalone" | "invalid"; field?: string };
+  | { ok: false; reason: "not_found" | "sid_in_use" | "not_standalone" | "invalid" | "duplicate_source"; field?: string };
 
 export interface StandaloneDeps {
   // Mints a sid for a row the op creates on its own (tasks, steps: Task 4).
@@ -351,7 +352,16 @@ export function applyStandaloneChange(sql: SqlDb, raw: StandaloneChange, deps: S
       if (!made.ok) return invalid(made.field);
       if (change.rule_link && !change.rule_link.sid) return invalid("rule_link");
       if (change.rule_link && !sidFree(sql, "link", change.rule_link.sid)) return { ok: false, reason: "sid_in_use" };
+      if (
+        change.source &&
+        sql.exec("SELECT 1 FROM task_source WHERE adapter_id = ? AND external_id = ?", change.source.adapter_id, change.source.external_id).toArray().length
+      ) {
+        return { ok: false, reason: "duplicate_source" };
+      }
       if (!claimSid(sql, "task", change.sid, nowMs)) return { ok: false, reason: "sid_in_use" };
+      if (change.source) {
+        sql.exec("INSERT INTO task_source (task_sid, adapter_id, external_id) VALUES (?, ?, ?)", change.sid, change.source.adapter_id, change.source.external_id);
+      }
       const c = made.cols;
       // checklist_synced_at marks the steps, links and attachments as known:
       // in standalone mode the index is the only copy.

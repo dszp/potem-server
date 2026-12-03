@@ -122,6 +122,8 @@
     "SYNC_SOURCE": "graph",
     // The adapters this server knows: a JSON array of { "id", "name", "icon", "link_pattern" }. Off when empty.
     "ADAPTERS": "",
+    // How an adapter adopts a task's link: "true" PATCHes its externalId; "false" replaces the link (delete and create).
+    "ADOPT_PATCH_EXTERNAL_ID": "false",
     // Cloudflare Access team domain, `<team>.cloudflareaccess.com`. Access checks are off when empty; set with ACCESS_AUD.
     "ACCESS_TEAM_DOMAIN": "",
     // Audience (AUD) tag of the Access application. Off when empty.

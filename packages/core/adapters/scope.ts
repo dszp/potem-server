@@ -3,12 +3,12 @@
 // checkAdapterMutation first (sync/mutations.ts CallerRules), inside the
 // batch's write lease. An adapter writes only into the lists the owner put in
 // its scope and only to tasks it owns; everything else is adapter_scope.
-// Every refusal is the same `adapter_scope`, decided before the batch resolves
-// any sid, so the answers never tell an adapter whether something outside its
-// scope exists.
+// Every refusal is the same `adapter_scope` (but for a create of a sid the
+// adapter itself owns), decided before the batch resolves any sid, so the
+// answers never tell an adapter whether something outside its scope exists.
 import { log } from "../log";
 import type { IndexBackend } from "../ports";
-import { normalizeSid, type CallerRules, type MutationIn } from "../sync/mutations";
+import { ADAPTER_FIELDS, normalizeSid, type CallerRules, type MutationIn } from "../sync/mutations";
 
 export interface AdapterMutationContext {
   adapterId: string;
@@ -22,8 +22,10 @@ export interface AdapterMutationContext {
   listOf: (taskSid: string) => Promise<string | null>;
   // The task sid a step or link belongs to, or null when unknown.
   taskOf: (kind: "step" | "link", sid: string) => Promise<string | null>;
-  // Whether a list or task sid has ever been issued (live or deleted).
-  known: (kind: "list" | "task", sid: string) => Promise<boolean>;
+  // Whether a sid has ever been issued (live or deleted).
+  known: (kind: "list" | "task" | "step" | "link", sid: string) => Promise<boolean>;
+  // Whether a task sid names a live task.
+  live: (taskSid: string) => Promise<boolean>;
 }
 
 const SCOPE_ERROR = { error: "adapter_scope" } as const;
@@ -44,17 +46,19 @@ const ITEM_OPS: Record<string, "step" | "link"> = {
   "step.update": "step",
   "step.delete": "step",
   "step.reorder": "step",
-  "link.update": "link",
   "link.delete": "link",
 };
 
 // `attempt.retry`: an earlier attempt of this same mutation (same adapter, op
 // and sid) may have made what it names, so a sid that now exists can be its own.
+// Every refusal is adapter_scope, except that a task.create with the sid of a
+// task the adapter already owns answers sid_in_use (live) or deleted: that
+// task is the adapter's own, so the answer tells it nothing new.
 export async function checkAdapterMutation(
   m: MutationIn,
   ctx: AdapterMutationContext,
   attempt: { retry: boolean } = { retry: false },
-): Promise<null | { error: "adapter_scope" }> {
+): Promise<null | { error: "adapter_scope" | "sid_in_use" | "deleted" }> {
   const f = m.fields ?? {};
   const inScope = (list: unknown) => typeof list === "string" && ctx.scope.has(normalizeSid(list));
   const owns = async (task: unknown) => typeof task === "string" && (await ctx.ownerOf(normalizeSid(task))) === ctx.adapterId;
@@ -83,7 +87,9 @@ export async function checkAdapterMutation(
     // adapter's own attempt, or a task it owns.
     case "task.create":
       if (!inScope(f.list_id)) return SCOPE_ERROR;
-      return allowedIf(attempt.retry || !(await ctx.known("task", m.sid)) || (await owns(m.sid)));
+      if (attempt.retry || !(await ctx.known("task", m.sid))) return null;
+      if (!(await owns(m.sid))) return SCOPE_ERROR;
+      return { error: (await ctx.live(m.sid)) ? "sid_in_use" : "deleted" };
     // From one scope list to another, and only a task the adapter owns.
     case "task.move":
       return allowedIf(inScope(f.list_id) && (await owns(m.sid)) && inScope(await ctx.listOf(m.sid)));
@@ -95,15 +101,34 @@ export async function checkAdapterMutation(
     case "task.delete":
     case "task.reorder":
       return allowedIf(await owns(m.sid));
+    // The same existence rule as task.create: a step or link sid already
+    // issued is answered only for a retry or a step or link of the adapter's
+    // own task, so the answer never says that one exists elsewhere.
     case "step.create":
-    case "link.create":
-      return allowedIf(await owns(f.task_id));
+    case "link.create": {
+      if (!(await owns(f.task_id))) return SCOPE_ERROR;
+      const kind = m.op === "step.create" ? "step" : "link";
+      return allowedIf(attempt.retry || !(await ctx.known(kind, m.sid)) || (await owns(await ctx.taskOf(kind, m.sid))));
+    }
+    // With external_id this is an adoption (sync/executor.ts): the link's task
+    // is in a scope list and no adapter, or this one, owns it yet. Without,
+    // an edit of its own task's link.
+    case "link.update": {
+      const task = await ctx.taskOf("link", m.sid);
+      if (f.external_id === undefined) return allowedIf(await owns(task));
+      if (task === null || !inScope(await ctx.listOf(task))) return SCOPE_ERROR;
+      const owner = await ctx.ownerOf(task);
+      return allowedIf(owner === null || owner === ctx.adapterId);
+    }
+    // Only a list the adapter made; the executor checks, under the lease,
+    // that it isn't excluded and holds no task.
+    case "list.delete":
+      return allowedIf(ctx.ownLists.has(m.sid));
   }
   const item = ITEM_OPS[m.op];
   if (item) return allowedIf(await owns(await ctx.taskOf(item, m.sid)));
-  // Every list op but list.create (list.delete of a list the adapter made
-  // arrives with task_source, plan Task 6), and every list group, My Day,
-  // settings, theme image and attachment op.
+  // Every other list op, and every list group, My Day, settings, theme image
+  // and attachment op.
   return SCOPE_ERROR;
 }
 
@@ -116,10 +141,8 @@ export async function adapterMutationRules(index: IndexBackend, adapterId: strin
     adapterId,
     scope,
     ownLists,
-    // task_source arrives in plan Task 6, which replaces these two stubs; until
-    // then no task is an adapter's, so every op on an existing task is refused.
-    ownerOf: async () => null,
-    taskOf: async () => null,
+    ownerOf: async (taskSid) => (await index.taskSource(taskSid))?.adapter_id ?? null,
+    taskOf: (kind, sid) => index.parentTaskSid(kind, sid),
     listOf: async (taskSid) => {
       const list = (await index.syncTask(taskSid))?.data.list_id;
       return list ? normalizeSid(list) : null;
@@ -128,8 +151,13 @@ export async function adapterMutationRules(index: IndexBackend, adapterId: strin
       const r = await index.resolveSids([{ kind, sid }]);
       return Boolean(r[`${kind}:${sid}`]?.graph_id);
     },
+    live: async (taskSid) => {
+      const r = await index.resolveSids([{ kind: "task", sid: taskSid }]);
+      return r[`task:${taskSid}`]?.live === true;
+    },
   };
   return {
+    fields: ADAPTER_FIELDS,
     async refuse(m, attempt) {
       return (await checkAdapterMutation(m, ctx, attempt))?.error ?? null;
     },

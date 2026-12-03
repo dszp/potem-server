@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { GraphError } from "../graph/client";
 import { SubstrateError, type SubstrateFolderGroup } from "../graph/substrate-client";
 import { TodoTaskListSchema, type TodoTaskList } from "../graph/types";
@@ -10,6 +11,7 @@ import * as standalone from "./standalone/lists";
 // list.create / list.update / list.delete (docs/SYNC-API.md section 5.2).
 
 const LISTS_URL = "https://graph.microsoft.com/v1.0/me/todo/lists";
+const OnePageSchema = z.object({ value: z.array(z.unknown()) }).passthrough();
 const listUrl = (listId: string) => `${LISTS_URL}/${encodeURIComponent(listId)}`;
 
 const upsertList = (ctx: OpsContext, list: TodoTaskList) =>
@@ -349,11 +351,18 @@ async function patchFolder(ctx: OpsContext, list_id: string, body: Record<string
   }
 }
 
-export function deleteList(ctx: OpsContext, input: { list_id: string }): Promise<ToolResult<{ list_id: string }>> {
+// `only_if_empty`: refuse (list_not_empty) unless Graph holds no task in the
+// list, checked under the lease just before the delete. Graph, not the
+// mirror: the mirror can lag a task made in To Do moments ago.
+export function deleteList(ctx: OpsContext, input: { list_id: string; only_if_empty?: boolean }): Promise<ToolResult<{ list_id: string }>> {
   if (ctx.source === "standalone") return standalone.deleteList(ctx, input);
   const { list_id } = input;
   return ctx.writes.run(async () => {
     try {
+      if (input.only_if_empty) {
+        const page = await ctx.graph.getJson(`${listUrl(list_id)}/tasks?$top=1`, OnePageSchema);
+        if (page.value.length > 0) return err("list_not_empty", { list_id });
+      }
       await ctx.graph.deleteResource(listUrl(list_id));
       await bestEffort("index_delete_list_failed", { list_id }, () => ctx.index.deleteList(list_id));
       return ok({ list_id });

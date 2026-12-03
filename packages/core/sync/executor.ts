@@ -14,7 +14,7 @@ import { isReauthRequired } from "../auth/reauth";
 import { GraphError } from "../graph/client";
 import { SubstrateError } from "../graph/substrate-client";
 import { bestEffort, type OpsContext } from "../ops/context";
-import { createLink, deleteLink, findCreatedLinks, updateLink } from "../ops/links";
+import { createLink, deleteLink, findCreatedLinks, replaceLink, updateLink } from "../ops/links";
 import {
   adoptCreatedListGroup,
   createList,
@@ -39,12 +39,17 @@ import {
   createTask,
   deleteTask,
   findCreatedTasks,
+  finishFoundSourceTask,
   moveTask,
   refreshTask,
   reorderTask,
   updateTask,
+  type TaskSourceInput,
   type UpdateTaskInput,
 } from "../ops/tasks";
+import { parseMark } from "../adapters/mark";
+import type { AdapterEntry } from "../adapters/registry";
+import { parseSourceComments } from "../adapters/comments";
 import { WriteBusyError } from "../ops/write-lease";
 import { attachmentBlobKey, THEME_IMAGE_ID, themeImageBlobKey } from "../blobs";
 import type { ImageStyle, SmartList, SmartListTheme } from "../index/change-feed";
@@ -253,6 +258,15 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
       return deleted(r, graphId, "list_group_not_found");
     }
     case "list.delete": {
+      // An adapter deletes only a list it made (adapters/scope.ts), and only
+      // one that is still synced and holds no task on the server.
+      if (ctx.adapter) {
+        const sid = input.sid.toLowerCase();
+        if ((await ctx.index.excludedLists()).some((l) => l.id.toLowerCase() === sid)) return rejected("adapter_scope");
+        const r = await deleteList(ctx, { list_id: graphId, only_if_empty: true });
+        if (!r.ok && r.reason === "list_not_empty") return rejected("adapter_scope");
+        return deleted(r, graphId, "list_not_found");
+      }
       const r = await deleteList(ctx, { list_id: graphId });
       if (!r.ok && r.reason === "list_not_found") {
         await bestEffort("index_delete_list_failed", { list_id: graphId }, () => ctx.index.deleteList(graphId));
@@ -263,14 +277,25 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
     case "task.create": {
       const list_id = ref("list_id");
       const title = requiredText(fields, "title");
-      const t = completion(taskFields(fields), today(ctx));
+      const { link: _link, source_external_id: _mark, ...taskOnly } = fields;
+      const t = completion(taskFields(taskOnly), today(ctx));
+      const source = ctx.adapter ? adapterSource(ctx.adapter, fields) : undefined;
+      if (ctx.adapter && source) {
+        // One task per upstream record (section 5.7).
+        if (await ctx.index.taskSourceExternalIdTaken(source.adapter_id, source.external_id)) return rejected("duplicate_link");
+        if (source.link && (await ctx.index.adapterLinkTaken(source.adapter_id, source.link.url))) return rejected("duplicate_link");
+      }
       if (input.priorAttemptMs !== undefined) {
         // An earlier attempt may have made it (section 5.4).
         const found = await findCreatedTasks(ctx, { list_id, title, since_ms: input.priorAttemptMs, sid: input.sid });
+        if (found.length === 1 && source) {
+          const r = await finishFoundSourceTask(ctx, { list_id, task_id: found[0].id, sid: input.sid, source });
+          return r.ok ? applied(found[0].id) : rejected(r.reason);
+        }
         if (found.length === 1) return applied(found[0].id);
         if (found.length > 1) return rejected("ambiguous_create");
       }
-      const r = await createTask(ctx, { list_id, title, ...createFields(t), sid: input.sid });
+      const r = await createTask(ctx, { list_id, title, ...createFields(t), sid: input.sid, ...(source ? { source } : {}) });
       if (!r.ok) return rejected(r.reason);
       const taskId = r.value.task.id;
       // Graph's create takes no completion date; a backdated completion is a
@@ -286,6 +311,7 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
     case "task.update": {
       const list_id = await listOfTask(ctx, graphId);
       if (!list_id) return rejected("unknown_task");
+      if (ctx.adapter) return adapterTaskUpdate(ctx, input, list_id);
       const t = completion(taskFields(fields), today(ctx));
       let r = await updateTask(ctx, { list_id, task_id: graphId, ...t });
       if (ctx.source !== "standalone" && !r.ok && r.reason === "recurring_completion_unsupported") {
@@ -441,6 +467,11 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
     case "link.update": {
       const parent = await ctx.index.findParentOf("link", graphId);
       if (!parent) return rejected("unknown_link");
+      if (ctx.adapter && fields.external_id !== undefined) return adoptLink(ctx, ctx.adapter, input, parent);
+      // An adapter's own link keeps a URL of its records.
+      if (ctx.adapter && fields.url !== undefined && !(typeof fields.url === "string" && ctx.adapter.linkPattern.test(fields.url))) {
+        invalid("url");
+      }
       const r = await updateLink(ctx, {
         ...parent,
         resource_id: graphId,
@@ -504,6 +535,122 @@ async function execute(ctx: OpsContext, input: ExecInput): Promise<ExecOutcome> 
       return deleted(r, graphId, "linked_resource_not_found");
     }
   }
+}
+
+// ---- adapters (section 5.7) ------------------------------------------------
+
+// An adapter's task.create fields: `source_external_id` is the mark (the
+// adapter's prefix and its upstream id) that makes the task the adapter's,
+// and `link`, when not null, the task's marked link: a URL of the adapter's
+// records, carrying the same mark.
+function adapterSource(adapter: AdapterEntry, fields: Record<string, unknown>): TaskSourceInput {
+  const mark = fields.source_external_id;
+  const parsed = typeof mark === "string" && mark.startsWith(`${adapter.id}:`) ? parseMark(mark) : null;
+  if (!parsed || parsed.adapter !== adapter.id) return invalid("source_external_id");
+  const l = fields.link;
+  if (l === undefined || l === null) return { adapter_id: adapter.id, external_id: parsed.external_id, link: null };
+  if (typeof l !== "object" || Array.isArray(l)) return invalid("link");
+  const { url, title, external_id, ...rest } = l as Record<string, unknown>;
+  if (Object.keys(rest).length > 0) return invalid("link");
+  if (typeof url !== "string" || !adapter.linkPattern.test(url)) return invalid("link");
+  if (title !== undefined && title !== null && typeof title !== "string") return invalid("link");
+  if (external_id !== mark) return invalid("link");
+  return {
+    adapter_id: adapter.id,
+    external_id: parsed.external_id,
+    link: { url, ...(typeof title === "string" ? { title } : {}), application_name: adapter.name, external_id: mark as string },
+  };
+}
+
+// An adapter's task.update on its own task (adapters/scope.ts checked
+// ownership). Status: only `completed`, which first remembers the status it
+// replaces, and `reopen`, which puts that status back (else notStarted) and
+// changes nothing on a task that isn't completed, so the owner's inProgress or
+// waitingOnOthers stays. `source_comments` is stored beside the task.
+async function adapterTaskUpdate(ctx: OpsContext, input: ExecInput, list_id: string): Promise<ExecOutcome> {
+  const graphId = input.graphId ?? "";
+  const { source_comments, status, ...rest } = input.fields;
+  const comments = source_comments === undefined ? undefined : (parseSourceComments(source_comments) ?? invalid("source_comments"));
+  if (status !== undefined && status !== "completed" && status !== "reopen") invalid("status");
+  const t = completion(taskFields(rest), today(ctx));
+  let reopened = false;
+  if (status !== undefined) {
+    const current = (await ctx.index.getTaskRow(graphId))?.status ?? null;
+    if (status === "completed") {
+      if (current !== "completed") await ctx.index.setTaskSourcePriorStatus(input.sid, current);
+      t.status = "completed";
+    } else if (current === "completed") {
+      const prior = (await ctx.index.taskSource(input.sid))?.prior_status;
+      t.status = (STATUS as readonly string[]).includes(prior ?? "") && prior !== "completed" ? (prior as TaskFields["status"]) : "notStarted";
+      reopened = true;
+    }
+  }
+  if (Object.keys(t).length > 0) {
+    let r = await updateTask(ctx, { list_id, task_id: graphId, ...t });
+    if (ctx.source !== "standalone" && !r.ok && r.reason === "recurring_completion_unsupported") {
+      const { completed_date: _dropped, ...without } = t;
+      r = await updateTask(ctx, { list_id, task_id: graphId, ...without, status: without.status ?? "completed" });
+    }
+    if (!r.ok) return rejected(r.reason);
+  }
+  if (reopened) {
+    await bestEffort("adapter_prior_status_clear_failed", { task_id: graphId }, () => ctx.index.setTaskSourcePriorStatus(input.sid, null));
+  }
+  if (comments !== undefined) await ctx.index.setTaskSourceComments(input.sid, comments);
+  return applied(graphId);
+}
+
+// Adoption: an adapter marks a task it didn't create (adapters/scope.ts let
+// it through: the task is in a scope list, and no adapter or this one owns
+// it). The task's link must be a URL of the adapter's records and the one the
+// adapter names; then the task_source row is written, then the mark. Graph
+// may refuse a PATCH of externalId (owner gate G1), so unless
+// ADOPT_PATCH_EXTERNAL_ID is "true" the link is replaced instead (delete,
+// create from the carried `url`, same sid). A retry that finds the link gone
+// creates it again from `url`.
+async function adoptLink(
+  ctx: OpsContext,
+  adapter: AdapterEntry,
+  input: ExecInput,
+  parent: { task_id: string; list_id: string },
+): Promise<ExecOutcome> {
+  const graphId = input.graphId ?? "";
+  const { external_id: mark, url, ...rest } = input.fields;
+  if (Object.keys(rest).length > 0) invalid(Object.keys(rest)[0]);
+  const parsed = typeof mark === "string" && mark.startsWith(`${adapter.id}:`) ? parseMark(mark) : null;
+  if (!parsed || parsed.adapter !== adapter.id) return invalid("external_id");
+  if (typeof url !== "string" || !adapter.linkPattern.test(url)) return rejected("adapter_scope");
+  const link = (await ctx.index.getLinkedResources(parent.task_id)).find((l) => l.link_id === graphId);
+  if (!link) return rejected("unknown_link");
+  const taskSid = await ctx.index.parentTaskSid("link", input.sid);
+  if (!taskSid) return rejected("unknown_link");
+  const owner = await ctx.index.taskOwner(parent.task_id);
+  if (owner === null) {
+    // The link the adapter names must be the one the task has.
+    if (link.web_url !== url) return rejected("adapter_scope");
+    const claim = await ctx.index.claimTaskSource(taskSid, adapter.id, parsed.external_id);
+    if (claim === "duplicate") return rejected("duplicate_link");
+    if (claim !== "ok") return rejected("adapter_scope");
+  } else if (owner !== adapter.id || (await ctx.index.taskSource(taskSid))?.external_id !== parsed.external_id) {
+    return rejected("adapter_scope");
+  }
+  const replace = () =>
+    replaceLink(ctx, {
+      ...parent,
+      resource_id: graphId,
+      sid: input.sid,
+      application_name: link.application_name ?? adapter.name,
+      ...(link.display_name ? { display_name: link.display_name } : {}),
+      external_id: mark as string,
+      web_url: url,
+    });
+  if (ctx.source === "standalone" || ctx.env.ADOPT_PATCH_EXTERNAL_ID === "true") {
+    const r = await updateLink(ctx, { ...parent, resource_id: graphId, external_id: mark as string });
+    if (r.ok) return applied(graphId);
+    if (r.reason !== "linked_resource_not_found" || ctx.source === "standalone") return rejected(r.reason);
+  }
+  const r = await replace();
+  return r.ok ? applied(r.value.linked_resource.id) : rejected(r.reason);
 }
 
 // A theme image id (section 4.8), or null to clear.

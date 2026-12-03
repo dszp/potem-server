@@ -11,7 +11,7 @@ import { rowToTask, type TaskRow } from "../../index/sql";
 import type { OpsContext } from "../context";
 import { computeOrder, orderValues, type ReorderPosition } from "../position";
 import { err, ok, type ToolResult } from "../result";
-import type { CreateTaskInput, LinkRulesOutcome, MoveTaskOutcome, UpdateTaskInput } from "../tasks";
+import { linkRuleGuard, type CreateTaskInput, type LinkRulesOutcome, type MoveTaskOutcome, type UpdateTaskInput } from "../tasks";
 import { applyStandalone, mintSid, rowToSubstrateTask } from "./common";
 import { normalizeOrder } from "../../util/order-format";
 
@@ -38,13 +38,16 @@ async function ruleLink(
   ctx: OpsContext,
   task: { title: string; body: string | null },
   hasLink: boolean,
+  // An adapter owns the task: rules never touch it.
+  owned = false,
 ): Promise<{ rule_link?: { sid: string; url: string; title: string }; outcome: LinkRulesOutcome }> {
   try {
     const config = await loadLinkRules(ctx.env);
-    if (config.rules.filter((r) => r.enabled).length === 0) return { outcome: { created: [], skipped: [], failed: [] } };
-    const matches = runLinkRules(config, { title: task.title, body: { content: task.body } });
+    if (owned || config.rules.filter((r) => r.enabled).length === 0) return { outcome: { created: [], skipped: [], failed: [] } };
+    const reserved: LinkRulesOutcome["skipped"] = [];
+    const matches = runLinkRules(config, { title: task.title, body: { content: task.body } }, linkRuleGuard(ctx.env, reserved));
     const skip = (m: (typeof matches)[number]) => ({ match: m, reason: "todo_one_linked_resource_per_task" });
-    if (matches.length === 0) return { outcome: { created: [], skipped: [], failed: [] } };
+    if (matches.length === 0) return { outcome: { created: [], skipped: reserved, failed: [] } };
     if (hasLink) return { outcome: { created: [], skipped: matches.map(skip), failed: [] } };
     const [first, ...rest] = matches;
     return {
@@ -67,9 +70,16 @@ export function createTask(
   ctx: OpsContext,
   input: CreateTaskInput,
 ): Promise<ToolResult<{ list_id: string; task: TodoTask; link_rules: LinkRulesOutcome }>> {
-  const { list_id, sid, ...fields } = input;
+  const { list_id, sid, source, ...fields } = input;
   return ctx.writes.run(async () => {
-    const rules = await ruleLink(ctx, { title: input.title, body: input.body ?? null }, false);
+    // An adapter's create carries its own marked link, and its task_source row
+    // goes in with the task; link rules never touch an adapter's task.
+    const rules = source
+      ? { outcome: { created: [], skipped: [], failed: [] } as LinkRulesOutcome }
+      : await ruleLink(ctx, { title: input.title, body: input.body ?? null }, false);
+    const link = source?.link
+      ? { sid: mintSid(), url: source.link.url, title: source.link.title ?? "", application_name: source.link.application_name, external_id: source.link.external_id }
+      : rules.rule_link;
     const nowMs = Date.now();
     const r = await applyStandalone(ctx, {
       op: "task.create",
@@ -79,11 +89,13 @@ export function createTask(
       // The top of the list, as To Do puts a new task.
       order: new Date(nowMs).toISOString(),
       now_ms: nowMs,
-      ...(rules.rule_link ? { rule_link: rules.rule_link } : {}),
+      ...(link ? { rule_link: link } : {}),
+      ...(source ? { source: { adapter_id: source.adapter_id, external_id: source.external_id } } : {}),
     });
     if (!r.ok) {
       if (r.reason === "not_found") return err("list_not_found", { list_id });
       if (r.reason === "sid_in_use") return err("sid_in_use", { list_id });
+      if (r.reason === "duplicate_source") return err("duplicate_link", { list_id });
       return invalidField(r.field ?? "", input);
     }
     return ok({ list_id, task: await storedTask(ctx, r.key), link_rules: rules.outcome });
@@ -106,6 +118,7 @@ export function updateTask(
           ctx,
           { title: input.title ?? row.title, body: input.body ?? row.body_content },
           (await ctx.index.getLinkedResources(task_id)).length > 0,
+          (await ctx.index.taskOwner(task_id)) !== null,
         )
       : undefined;
     const r = await applyStandalone(ctx, {
