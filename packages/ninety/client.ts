@@ -156,7 +156,7 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
       throw new NinetyError("network", `Ninety ${method} ${path} could not be reached`);
     }
     if (res.status === 429 && !retried) {
-      await res.body?.cancel();
+      await res.body?.cancel().catch(() => {});
       await sleep(RETRY_429_MS);
       return send(method, path, signal, query, body, true);
     }
