@@ -11,7 +11,9 @@ import type { Caller } from "../adapters/auth";
 import { adapterNames } from "../adapters/registry";
 import type { Props } from "../types";
 import { VERSION } from "../version";
-import { adapterAction, getAdapterSettings, listAdapters, putAdapterSettings } from "./adapters";
+import {
+  adapterAction, getAdapterSelf, getAdapterSettings, listAdapters, putAdapterSelf, putAdapterSettings, syncInfoAdapters,
+} from "./adapters";
 import { attachmentBySid } from "./attachments";
 import { currentLinkRules, linkRulesRoute } from "./link-rules";
 import { syncMutations, type BackgroundWork } from "./mutations";
@@ -111,6 +113,9 @@ export const API_ROUTES: readonly ApiRoute[] = [
   route("POST", "/adapters/{id}/actions/{action}", ({ req, env, caller, params }) =>
     adapterAction(req, env, caller, params[0], params[1]),
   ),
+  // The adapter's own report, reached only through the adapter entry.
+  route("GET", "/adapter/self", ({ env, caller }) => getAdapterSelf(env, caller)),
+  route("PUT", "/adapter/self", ({ req, env, caller }) => putAdapterSelf(req, env, caller)),
 ];
 
 // The route for a method and a path under /api/v1. `allow` when the path is a
@@ -216,23 +221,26 @@ export function ftsTerms(text: string): string {
 // GET /api/v1/sync/info with a token: everything the app needs to set up and
 // label the account (section 14.1). The owner's address is sent as a hint.
 async function syncInfo(env: AppEnv): Promise<Response> {
-  const [info, identity, linkRules] = await Promise.all([
+  const [info, identity, linkRules, adapters] = await Promise.all([
     ownerIndex(env).syncInfo(),
     loadIdentity(env),
     // Stored rules that no longer parse mustn't take /sync/info down with
     // them; the app then keeps the rules it has (section 4.7).
     currentLinkRules(env).catch(() => null),
+    syncInfoAdapters(env),
   ]);
   return json({
     server_id: info.server_id,
     cursor: info.cursor,
     account: { name: identity?.displayName ?? null, email_hint: emailHint(info.account.email) },
     version: VERSION,
-    capabilities: info.capabilities,
+    // adapters: ADAPTERS names at least one, so the apps show adapter settings.
+    capabilities: { ...info.capabilities, adapters: adapters.length > 0 },
     link_rules_rev: linkRules?.rev ?? null,
     // The zone the feed's bare dates are in, and the one a client's "today"
     // uses (section 4.10). Unset means UTC, as the change feed reads it.
     timezone: env.TIMEZONE || "UTC",
+    adapters,
   });
 }
 

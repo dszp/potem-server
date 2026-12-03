@@ -15,7 +15,7 @@
 // and the adapter's scope, read from the owner's own PUT body.
 import type { Caller } from "../adapters/auth";
 import { listRefPaths, listRefValues, readListRef } from "../adapters/list-refs";
-import { AdaptersConfigError, parseAdapters, type AdapterEntry } from "../adapters/registry";
+import { AdaptersConfigError, isAdapterState, parseAdapters, type AdapterEntry } from "../adapters/registry";
 import { log } from "../log";
 import { ownerIndex } from "../owner-index";
 import type { AdapterTransport, AppEnv } from "../ports";
@@ -23,6 +23,8 @@ import { readBytes, TOO_LARGE } from "./mutations";
 import { json } from "./respond";
 
 export const ADAPTER_ACTIONS = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"] as const;
+// The task fields an adapter may report it keeps in step (PUT /adapter/self).
+export const SELF_SYNCED_FIELDS = ["title", "body", "due", "status"] as const;
 
 // The owner's request body, at most this.
 export const RELAY_REQUEST_MAX_BYTES = 64 * 1024;
@@ -52,23 +54,107 @@ const forbidden = () => json({ error: "adapter_forbidden" }, 403);
 const notFound = () => json({ error: "not_found" }, 404);
 const saved = (r: AdapterAnswer) => r.kind === "answer" && (r.status === 200 || r.status === 204);
 
+export interface AdapterSummary {
+  id: string;
+  name: string;
+  icon: string;
+  state: string;
+  synced_fields: string[];
+}
+
+// Every adapter in `known` with its stored state (none stored is off).
+async function summaries(env: AppEnv, known: AdapterEntry[]): Promise<AdapterSummary[]> {
+  // No adapters: none, without asking the index.
+  if (known.length === 0) return [];
+  const states = new Map((await ownerIndex(env).adapterStates()).map((s) => [s.id, s]));
+  return known.map((a) => ({
+    id: a.id,
+    name: a.name,
+    icon: a.icon,
+    state: states.get(a.id)?.state ?? "off",
+    synced_fields: states.get(a.id)?.synced_fields ?? [],
+  }));
+}
+
 // GET /api/v1/adapters — every adapter in ADAPTERS with its state.
 export async function listAdapters(env: AppEnv, caller: Caller): Promise<Response> {
   if (caller.kind !== "owner") return forbidden();
   const known = configured(env);
   if (known instanceof Response) return known;
-  // No adapters: an empty list, without asking the index.
-  if (known.length === 0) return json([]);
-  const states = new Map((await ownerIndex(env).adapterStates()).map((s) => [s.id, s]));
-  return json(
-    known.map((a) => ({
-      id: a.id,
-      name: a.name,
-      icon: a.icon,
-      state: states.get(a.id)?.state ?? "off",
-      synced_fields: states.get(a.id)?.synced_fields ?? [],
-    })),
-  );
+  return json(await summaries(env, known));
+}
+
+// The adapters /sync/info lists. An ADAPTERS that doesn't parse lists none
+// (logged by configured()): it fails the adapter routes, not /sync/info.
+export async function syncInfoAdapters(env: AppEnv): Promise<AdapterSummary[]> {
+  const known = configured(env);
+  return known instanceof Response ? [] : summaries(env, known);
+}
+
+// -- The adapter's own report --------------------------------------------------------
+// GET|PUT /api/v1/adapter/self, reached only through the adapter entry
+// (adapters/auth.ts ADAPTER_ROUTES). An owner caller gets not_found: the
+// route isn't theirs.
+
+const SELF_MAX_BYTES = 16 * 1024;
+const SELF_KEYS = new Set(["state", "synced_fields", "removed"]);
+
+// GET /api/v1/adapter/self — what the adapter needs before it writes: its
+// state, whether the feed carries every task's sub-resources, how many of
+// its tasks still lack them, and how many look-alike links its lists hold.
+export async function getAdapterSelf(env: AppEnv, caller: Caller): Promise<Response> {
+  if (caller.kind !== "adapter") return notFound();
+  const index = ownerIndex(env);
+  const [states, info, status] = await Promise.all([
+    index.adapterStates(),
+    index.syncInfo(),
+    index.adapterSelfStatus(caller.adapterId),
+  ]);
+  const mine = states.find((s) => s.id === caller.adapterId);
+  return json({
+    state: mine?.state ?? "off",
+    synced_fields: mine?.synced_fields ?? [],
+    sub_resources: info.capabilities.sub_resources,
+    backfill_remaining: status.backfill_remaining,
+    look_alike: status.look_alike,
+  });
+}
+
+// PUT /api/v1/adapter/self { state, synced_fields, removed? } — the adapter
+// reports its state. `removed: true` (with state off) ends a remove: the
+// server deletes everything it holds for the adapter, its credential included.
+export async function putAdapterSelf(req: Request, env: AppEnv, caller: Caller): Promise<Response> {
+  if (caller.kind !== "adapter") return notFound();
+  const bad = (detail: string) => json({ error: "bad_self", detail }, 400);
+  const bytes = await readBytes(req, SELF_MAX_BYTES);
+  if (bytes === TOO_LARGE) return json({ error: "body_too_large", max: SELF_MAX_BYTES }, 413);
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder().decode(bytes ?? new Uint8Array()));
+  } catch {
+    return json({ error: "bad_json" }, 400);
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return bad("not an object");
+  const extra = Object.keys(body).filter((k) => !SELF_KEYS.has(k));
+  if (extra.length) return bad(`unknown keys: ${extra.join(", ")}`);
+  const { state, synced_fields, removed } = body as Record<string, unknown>;
+  if (!isAdapterState(state)) return bad("state");
+  if (
+    !Array.isArray(synced_fields) ||
+    !synced_fields.every((f) => (SELF_SYNCED_FIELDS as readonly unknown[]).includes(f)) ||
+    new Set(synced_fields).size !== synced_fields.length
+  ) {
+    return bad("synced_fields");
+  }
+  if (removed !== undefined && typeof removed !== "boolean") return bad("removed");
+  const index = ownerIndex(env);
+  if (removed) {
+    if (state !== "off") return bad("removed needs state off");
+    await index.deleteAdapter(caller.adapterId);
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  }
+  await index.setAdapterState(caller.adapterId, { state, synced_fields: synced_fields as string[] });
+  return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
 
 // The relay's deadline for one adapter call; tests shorten it.

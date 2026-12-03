@@ -27,9 +27,8 @@ export type Caller = { kind: "owner"; props: Partial<Props> | undefined } | { ki
 // running after the caller goes away.
 export type ExecutionContextLike = BackgroundWork;
 
-// Every route an adapter may call, as `${method} ${path}` under /api/v1. The
-// first three are router routes (api/router.ts API_ROUTES); /adapter/self has
-// no handler yet (plan Task 9) and answers 404 until it does.
+// Every route an adapter may call, as `${method} ${path}` under /api/v1, each
+// a router route (api/router.ts API_ROUTES).
 export const ADAPTER_ROUTES: readonly string[] = [
   "GET /sync/changes",
   "POST /sync/mutations",
@@ -87,7 +86,6 @@ export async function handleAdapterApi(req: Request, env: AppEnv, ctx: Execution
   const match = path === null ? null : matchApiRoute(req.method, path);
   const key = match && "route" in match ? `${req.method} ${match.route.path}` : `${req.method} ${path}`;
   if (path === null || !ADAPTER_ROUTES.includes(key)) return json({ error: "adapter_forbidden" }, 403);
-  // An allowlisted route without a handler yet (/adapter/self).
   if (!match || !("route" in match)) return json({ error: "not_found" }, 404);
   return dispatchApi(req, env, { kind: "adapter", adapterId }, ctx);
 }

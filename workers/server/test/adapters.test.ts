@@ -10,6 +10,7 @@ import { AdapterApi } from "../src/hosts/cloudflare/adapter-api";
 import { oauthFront } from "../src/hosts/shared/oauth";
 import { runAdapterApiChecks, runAdapterChecks, runAdapterScopeRuleChecks, runAdapterWriteChecks } from "./_adapter-checks";
 import { runAdapterRelayChecks } from "./_adapter-relay-checks";
+import { runAdapterSelfChecks } from "./_adapter-self-checks";
 import { cloudflareAdapterTransport } from "../src/hosts/cloudflare/adapter-transport";
 import { ORIGIN } from "../test-node/_oauth-client";
 
@@ -113,6 +114,25 @@ describe("the adapter entry and the public /api/v1 (workers)", () => {
     await expect(transport("other_one", new Request("https://adapter.internal/settings"))).rejects.toThrow();
     expect(appEnv(env as unknown as Env).adapterTransport).toBeTypeOf("function");
   });
+
+  it("the adapter's self-report and /sync/info", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const raw = env as unknown as Env;
+    const r = await runAdapterSelfChecks({
+      env: { ...appEnv(raw), ENABLE_MY_DAY: "false" },
+      publicFetch: (e, req) =>
+        oauthFront<Env>({ origin: ORIGIN, toAppEnv: () => e, mcpHandler: { fetch: async () => new Response("mcp") } }).fetch(
+          req,
+          raw,
+          createExecutionContext(),
+        ),
+      adapterFetch: (e, req) => handleAdapterApi(req, e, createExecutionContext()),
+      principalOf: async () => null,
+    });
+    expect(Object.entries(r).filter(([, ok]) => !ok).map(([name]) => name)).toEqual([]);
+  }, 15_000);
 
   it("checks each mutation against the adapter's scope and ownership", async () => {
     for (const [name, ok] of Object.entries(await runAdapterScopeRuleChecks())) expect([name, ok]).toEqual([name, true]);

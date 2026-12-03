@@ -52,6 +52,7 @@ import { capComments, type SourceComment } from "../adapters/comments";
 import { cutGraphBody } from "../adapters/comments-body";
 import { parseSyncSource, type SyncSource } from "./sync-source";
 import {
+  backfillRemaining,
   bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
   type AdapterNames, type FeedResult, type FeedThemeImage, type ImageStyle, type SmartList, type SmartListTheme,
@@ -702,6 +703,28 @@ export class IndexCore implements TokenProvider {
       this.#sql.exec("UPDATE adapter_state SET enable_started_ms = NULL, enable_prior_state = NULL WHERE adapter_id = ?", id);
       return true;
     });
+  }
+
+  // What GET /adapter/self reports beside the adapter's state: the tasks its
+  // feed carries whose steps, links and attachments the server hasn't read
+  // yet, and the look-alikes: tasks in its scope lists whose link carries its
+  // mark (`<id>:<1 to 200 characters>`) but that no adapter owns.
+  adapterSelfStatus(id: string): { backfill_remaining: number; look_alike: number } {
+    const lookAlike = this.#sql
+      .exec<{ n: number }>(
+        `SELECT count(DISTINCT t.task_id) AS n
+           FROM tasks t
+           JOIN linked_resources r ON r.task_id = t.task_id
+           JOIN entity_map lm ON lm.kind = 'list' AND lm.graph_id = t.list_id
+           JOIN entity_map tm ON tm.kind = 'task' AND tm.graph_id = t.task_id
+          WHERE lower(lm.sid) IN (SELECT list_sid FROM adapter_scopes WHERE adapter_id = ?)
+            AND substr(r.external_id, 1, length(?) + 1) = ? || ':'
+            AND length(r.external_id) BETWEEN length(?) + 2 AND length(?) + 201
+            AND NOT EXISTS (SELECT 1 FROM task_source s WHERE s.task_sid = tm.sid)`,
+        id, id, id, id, id,
+      )
+      .one().n;
+    return { backfill_remaining: backfillRemaining(this.#sql, id), look_alike: lookAlike };
   }
 
   // The enable in progress, or null.
