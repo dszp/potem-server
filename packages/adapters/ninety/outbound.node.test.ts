@@ -28,6 +28,7 @@ async function ownerEdit(h: Awaited<ReturnType<typeof setup>>, n: number, fields
 async function synced(w: Parameters<ReturnType<typeof ninetyWorld>["setWrites"]>[0], todos: NinetyTodo[] = [todo(1)]) {
   const h = await setup();
   const n = ninetyWorld(h, todos);
+  await h.store.putMeta("state", "active");
   expect((await n.inbound()).created).toBe(todos.length);
   await n.setWrites(w);
   expect((await n.outbound()).planned).toEqual([]);
@@ -319,6 +320,30 @@ describe("syncOutbound", () => {
     await ownerEdit(h, 1, { title: "Owner title" });
     n.todos[0].userId = "aaaaaaaaaaaaaaaaaaaaaaa8";
     expect((await n.outbound()).planned).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("sends nothing while the adapter's state is unset", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, [todo(1)]);
+    expect((await n.inbound()).created).toBe(1);
+    await n.setWrites(["title"]);
+    expect((await n.outbound()).planned).toEqual([]);
+    await ownerEdit(h, 1, { title: "After" });
+    const r = await n.outbound();
+    expect(r.planned).toHaveLength(1);
+    expect(r.sent).toBe(0);
+    expect(n.updates).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("a settings save refused as stale keeps the owner's pending edit", async () => {
+    const { h, n } = await synced(["title"]);
+    await ownerEdit(h, 1, { title: "After" });
+    const { settings, rev } = await h.store.getSettings();
+    await expect(saveSettings(h.store, { ...settings, writes: "off" }, rev + 5)).rejects.toThrow();
+    expect((await n.outbound()).sent).toBe(1);
+    expect(n.updates).toEqual([{ id: todoId(1), patch: { title: "After" } }]);
     await h.handler.drain();
   });
 

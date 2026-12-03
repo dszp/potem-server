@@ -242,6 +242,49 @@ describe("the Potem credential", () => {
   });
 });
 
+describe("the first pass after enable", () => {
+  async function enabling() {
+    const h = await setup();
+    const n = ninetyWorld(h, [todo(1)]);
+    await n.enabled("enabling");
+    return { h, n };
+  }
+  const serverStates = async (h: Awaited<ReturnType<typeof setup>>) => (await h.core.adapterStates()).map((a) => a.state);
+
+  it("stays enabling when Ninety can't answer the identity check", async () => {
+    const { h, n } = await enabling();
+    h.ninety.usersByEmail = async () => {
+      throw new NinetyError("server", "unavailable", 503);
+    };
+    const r = await syncPass(n.deps());
+    expect(r.inbound?.errors).toEqual(["identity_unavailable"]);
+    expect(await localState(h.store)).toBe("enabling");
+    expect(await serverStates(h)).not.toContain("active");
+    await h.handler.drain();
+  });
+
+  it("stays enabling when the feed answers 503", async () => {
+    const { h, n } = await enabling();
+    h.potem.changes = async () => {
+      throw new PotemError(503, "unavailable");
+    };
+    const r = await syncPass(n.deps());
+    expect(r.inbound?.errors.length).toBeGreaterThan(0);
+    expect(await localState(h.store)).toBe("enabling");
+    expect(await serverStates(h)).not.toContain("active");
+    await h.handler.drain();
+  });
+
+  it("a clean first pass moves to active and reports it", async () => {
+    const { h, n } = await enabling();
+    const r = await syncPass(n.deps());
+    expect(r).toMatchObject({ ran: true, state: "active" });
+    expect(await localState(h.store)).toBe("active");
+    expect(await serverStates(h)).toEqual(["active"]);
+    await h.handler.drain();
+  });
+});
+
 describe("the state report", () => {
   it("a re-enable after a server-only removal reports active again", async () => {
     const { h, n } = await active();

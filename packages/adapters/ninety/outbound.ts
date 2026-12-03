@@ -353,9 +353,10 @@ class OutboundRun {
       return;
     }
     // The owner may have paused, removed or changed writes since the pass
-    // began: only fields still listed now, and only while still syncing.
+    // began: only fields still listed now, and only while still syncing. An
+    // unset state is off (lifecycle.ts localState).
     const state = await store.getMeta(STATE_META);
-    if (state !== null && state !== "active" && state !== "enabling") {
+    if (state !== "active" && state !== "enabling") {
       log("outbound_skipped", { todo: p.todoId, reason: `state_${state}` });
       return;
     }

@@ -29,6 +29,7 @@ import { NinetyError } from "@potem/ninety/client";
 import { sha256Hex } from "../sha256";
 import { FEED_META, type Mirror } from "./feed";
 import { confirmDeletions } from "./gone";
+import { IDENTITY_META } from "./identity";
 import { ADAPTER, STATE_META } from "./ids";
 import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
 import { DRY_RUN_DONE_META, syncOutbound, WRITES_GEN_META, writesGen, type OutboundResult } from "./outbound";
@@ -146,15 +147,20 @@ async function reportQuietly(d: AdapterDeps, state: AdapterStateName): Promise<v
 const writesKey = (w: Writes) => JSON.stringify(Array.isArray(w) ? [...w].sort() : w);
 
 // Saves settings (throws StaleSettings). A change to `writes` starts a new
-// writes generation, which drops any completed dry run; it is written before
-// the settings, so a crash between the two only asks for another dry run.
+// writes generation, which drops any completed dry run. The dry run is
+// dropped before the save, so a save refused as stale, or a crash, only asks
+// for another dry run. The generation moves only after the save: a new one
+// makes outbound re-take every enabled field's baseline, which would drop an
+// owner edit not yet sent if the save didn't happen. A crash between the save
+// and the bump still reads as a change, since outbound also compares writes
+// itself (outbound.ts SEEN_META).
 export async function saveSettings(store: AdapterStore, s: NinetySettings, rev: number): Promise<number> {
   const { settings: current } = await store.getSettings();
-  if (writesKey(current.writes) !== writesKey(s.writes)) {
-    await store.putMeta(WRITES_GEN_META, String((await writesGen(store)) + 1));
-    await store.putMeta(DRY_RUN_DONE_META, "");
-  }
-  return store.putSettings(s, rev);
+  const changed = writesKey(current.writes) !== writesKey(s.writes);
+  if (changed) await store.putMeta(DRY_RUN_DONE_META, "");
+  const next = await store.putSettings(s, rev);
+  if (changed) await store.putMeta(WRITES_GEN_META, String((await writesGen(store)) + 1));
+  return next;
 }
 
 // A dry run finished a full pass since writes last changed, and writes is still dry_run.
@@ -207,9 +213,12 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   // Ninety changed between the two reads.
   const outbound = await syncOutbound({ store, potem, ninety: d.ninety, token, now, log: d.log });
   if (outbound.stopped) return stop(d, potem, token, outbound.stopped, { inbound, outbound });
-  // The first pass after an enable that finishes makes the adapter active:
-  // the server's enable leaves it enabling until this report.
-  const next: AdapterStateName = state === "enabling" ? "active" : state;
+  // The first clean pass after an enable makes the adapter active: the
+  // server's enable leaves it enabling until this report. A pass with any
+  // error, or without a confirmed identity, leaves it enabling, and the next
+  // tick tries again.
+  const clean = inbound.errors.length === 0 && outbound.errors.length === 0 && (await store.getMeta(IDENTITY_META)) !== null;
+  const next: AdapterStateName = state === "enabling" && clean ? "active" : state;
   if (next !== state) await setState(store, next);
   try {
     await warnExpiry(d, potem, now);
