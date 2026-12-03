@@ -3,10 +3,10 @@
 // reaches Potem and its storage only through them.
 
 import type { AdapterStateName } from "@potem/core/adapters/registry";
-import type { FeedComment, FeedPage, FeedTask } from "@potem/core/index/feed-types";
+import type { FeedComment, FeedList, FeedPage, FeedTask } from "@potem/core/index/feed-types";
 import type { MutationIn, MutationResult } from "@potem/core/sync/mutations";
 
-export type { AdapterStateName, FeedComment, FeedPage, FeedTask, MutationResult };
+export type { AdapterStateName, FeedComment, FeedList, FeedPage, FeedTask, MutationResult };
 export type Mutation = MutationIn;
 
 // The server's /api/v1, called with the adapter's credential.
@@ -39,6 +39,10 @@ export interface Snapshot {
   baseline_ms: Partial<Record<SyncedField, number>>; // when the field was last enabled in writes
   counter: number; // mutation-id counter, stored before sending
   state: "live" | "owner_deleted" | "deleted_by_adapter" | "released";
+  // The task isn't in the adapter's feed (its list excluded, a full pull
+  // without it, ownership lost), but nothing shows the owner deleted it:
+  // nothing is planned for it until it is back.
+  missing?: boolean;
 }
 
 // putSettings was given a rev other than the stored one: another device saved first.

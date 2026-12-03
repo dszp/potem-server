@@ -18,6 +18,12 @@
 //   applied, then the adapter stopped) is taken back from the feed, with the
 //   same baseline as an adoption.
 //
+// A task that leaves the feed is not taken as deleted: an excluded list, a
+// scope change or lost ownership drop it too (feed.ts). The snapshot stays
+// live and is flagged missing, and nothing is planned for it until it is
+// back; owner_deleted, which is final, needs a deletion record, a 404 and a
+// last list still in the feed.
+//
 // Nothing is created or adopted while any list in the adapter's scope may hold
 // a task whose links the server hasn't read (subresources_complete false), the
 // server reads no sub-resources at all (sub_resources false; Graph mode needs
@@ -53,6 +59,8 @@ export interface InboundReport {
   repaired: number;
   // Snapshots found deleted by the owner in this run.
   owner_deleted: number;
+  // Live snapshots whose task isn't in the feed (see the top of this file).
+  missing: number;
   // Codes and ids only, never titles or text.
   errors: string[];
   // Scope lists that block creates and adoptions (see the top of this file).
@@ -73,6 +81,21 @@ const HEX24 = /^[0-9a-f]{24}$/;
 const pendingKey = (snapId: string) => `pending:${snapId}`;
 const rejectionsKey = (snapId: string) => `rejections:${snapId}`;
 const newListKey = (name: string) => `new_list:${name}`;
+const MAX_BACKOFF_MS = DAY_MS;
+
+// A refusal of a fixed id (a create, an adoption, a repair, a new list): the
+// next attempt takes the suffix -r<n>. It is tried again only once something
+// that could change the answer has changed (the target list, the settings, a
+// restart of the feed after a scope change) or the backoff, 2^n poll
+// intervals up to a day, has run out.
+interface Rejection {
+  n: number;
+  list: string | null;
+  settings_rev: number;
+  resets: number;
+  at: number;
+  error: string;
+}
 
 // --- one to-do, prepared ----------------------------------------------------
 
@@ -139,7 +162,7 @@ function userName(u: NinetyUser): string {
 // --- the run ------------------------------------------------------------------
 
 class InboundRun {
-  readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, errors: [], blocked_lists: [] };
+  readonly report: InboundReport = { created: 0, updated: 0, adopted: 0, moved: 0, released: 0, repaired: 0, owner_deleted: 0, missing: 0, errors: [], blocked_lists: [] };
   private readonly feed: Feed;
   private snaps = new Map<string, Snapshot>();
   private byTask = new Map<string, string>();
@@ -150,6 +173,10 @@ class InboundRun {
   // No creates or adoptions this run (blockLists).
   private createsBlocked = true;
   private settings!: NinetySettings;
+  private settingsRev = 0;
+  // Built once per planning round from the mirror (index()).
+  private byUrl = new Map<string, { task: string; link: string }[]>();
+  private byExternal = new Map<string, string>();
 
   constructor(private readonly d: InboundDeps) {
     this.feed = new Feed(d.store, d.potem);
@@ -161,19 +188,11 @@ class InboundRun {
 
   async run(): Promise<void> {
     const { store, potem, ninety } = this.d;
-    this.settings = (await store.getSettings()).settings;
+    ({ settings: this.settings, rev: this.settingsRev } = await store.getSettings());
     await this.feed.load();
     for (const s of await store.snapshots()) this.remember(s);
 
-    const full = await this.pull();
-    // A pull from no cursor carries every task the adapter owns, wherever it
-    // is, and no deletion records: a live snapshot whose task isn't there was
-    // deleted.
-    if (full) {
-      for (const s of this.snaps.values()) {
-        if (s.state === "live" && !this.mirror.tasks[s.task_sid]) await this.ownerDeleted(s);
-      }
-    }
+    await this.pull();
 
     const todos = await ninety.queryTodos({});
     const info = await potem.info();
@@ -191,6 +210,7 @@ class InboundRun {
     this.blockLists(prepared, info);
 
     for (let round = 0; round < MAX_ROUNDS; round++) {
+      this.index();
       const items: Item[] = [];
       for (const p of prepared) {
         if (this.done.has(p.snapId)) continue;
@@ -200,15 +220,46 @@ class InboundRun {
       if (items.length === 0) break;
       await this.send(items);
     }
+    await this.feed.forgetDeletions();
+    for (const s of this.snaps.values()) if (s.state === "live" && s.missing) this.report.missing++;
   }
 
   // --- feed ---
 
-  private pull(): Promise<boolean> {
-    return this.feed.pull(async (sid) => {
+  // Pulls, judges the deletion records of tasks with a live snapshot, then
+  // flags each live snapshot missing or back.
+  private async pull(): Promise<void> {
+    await this.feed.pull();
+    await this.feed.settleDeletions(async (sid) => {
       const s = this.snapOfTask(sid);
-      if (s?.state === "live") await this.ownerDeleted(s);
+      if (!s) return false;
+      if (s.state === "live" && (await this.feed.wasDeleted(sid))) await this.ownerDeleted(s);
+      return true;
     });
+    for (const s of [...this.snaps.values()]) {
+      if (s.state !== "live") continue;
+      const missing = !this.mirror.tasks[s.task_sid];
+      if (missing !== !!s.missing) await this.save({ ...s, missing });
+    }
+  }
+
+  // The url and ownership lookups for one planning round.
+  private index(): void {
+    this.byUrl.clear();
+    this.byExternal.clear();
+    for (const [sid, m] of Object.entries(this.mirror.tasks)) {
+      if (m.owner === ADAPTER && m.external_id) {
+        if (!this.byExternal.has(m.external_id)) this.byExternal.set(m.external_id, sid);
+      } else if (m.owner === null) {
+        for (const l of m.links) {
+          if (!l.url) continue;
+          const at = this.byUrl.get(l.url) ?? [];
+          // One candidate per task, its first link to the to-do.
+          if (!at.some((c) => c.task === sid)) at.push({ task: sid, link: l.id });
+          this.byUrl.set(l.url, at);
+        }
+      }
+    }
   }
 
   private task(sid: string): Promise<FeedTask | null> {
@@ -235,7 +286,7 @@ class InboundRun {
   // Deleted in Potem, not by the adapter (its own deletes flag the snapshot
   // deleted_by_adapter first): never recreated.
   private async ownerDeleted(s: Snapshot): Promise<void> {
-    await this.save({ ...s, state: "owner_deleted" });
+    await this.save({ ...s, state: "owner_deleted", missing: false });
     this.report.owner_deleted++;
   }
 
@@ -308,13 +359,19 @@ class InboundRun {
     const byId = new Map<string, string>();
     for (const name of names) {
       const raw = await this.d.store.getMeta(newListKey(name));
-      const stored = raw ? (JSON.parse(raw) as { sid: string; made: boolean }) : null;
-      if (stored?.made) {
+      const stored = raw ? (JSON.parse(raw) as { sid: string | null; made: boolean; rejected?: Rejection }) : null;
+      if (stored?.made && stored.sid) {
         this.newLists.set(name, stored.sid);
         continue;
       }
-      const sid = stored?.sid ?? crypto.randomUUID();
-      if (!stored) await this.d.store.putMeta(newListKey(name), JSON.stringify({ sid, made: false }));
+      if (stored?.rejected && this.wait(stored.rejected, null)) {
+        this.report.errors.push(`list_create_${stored.rejected.error}`);
+        continue;
+      }
+      // A refused sid is never sent again: the server answers it from the
+      // stored rejection.
+      const sid = (!stored?.rejected && stored?.sid) || crypto.randomUUID();
+      if (sid !== stored?.sid) await this.d.store.putMeta(newListKey(name), JSON.stringify({ ...stored, sid, made: false }));
       const id = `${ADAPTER}-list-${sid}`;
       creates.push({ id, at: this.d.now.toISOString(), op: "list.create", sid, fields: { name } });
       byId.set(id, name);
@@ -330,10 +387,11 @@ class InboundRun {
           await this.d.store.putMeta(newListKey(name), JSON.stringify({ sid, made: true }));
           this.newLists.set(name, sid);
         } else if (o.rejected) {
-          // The stored rejection would answer every resend of this id: the
-          // next run tries a new sid.
-          await this.d.store.putMeta(newListKey(name), "");
-          this.report.errors.push(`list_create_${errorCode(o.rejected)}`);
+          const raw = await this.d.store.getMeta(newListKey(name));
+          const prev = raw ? (JSON.parse(raw) as { rejected?: Rejection }).rejected : undefined;
+          const rejected = this.rejection(prev, null, o.rejected);
+          await this.d.store.putMeta(newListKey(name), JSON.stringify({ sid, made: false, rejected }));
+          this.report.errors.push(`list_create_${rejected.error}`);
         }
       }
     }
@@ -343,17 +401,31 @@ class InboundRun {
   // unowned task whose links the server hasn't read. When the server reads no
   // sub-resources, or its backfill isn't done and no list shows why, every
   // list the to-dos map to is listed, since none can be trusted.
+  //
+  // Only tasks the server's scan will read count: it never reads flagged
+  // email, nor a reference list's completed tasks (IndexCore
+  // #runChecklistScanBatch; the same filter as backfillRemaining in
+  // core index/change-feed.ts). A task waiting there would block its list
+  // for good.
   private blockLists(prepared: Prepared[], info: { sub_resources: boolean; backfill_remaining: number }): void {
     const blocked = new Set<string>();
+    let waiting = 0;
     for (const t of Object.values(this.mirror.tasks)) {
-      if (t.owner === null && !t.complete && t.list) blocked.add(t.list);
+      if (t.complete || !t.list) continue;
+      const list = this.mirror.lists[t.list];
+      if (list?.wellknown === "flaggedEmails" || (list?.sync === "reference" && t.completed)) continue;
+      waiting++;
+      if (t.owner === null) blocked.add(t.list);
     }
+    // Backfill the feed doesn't show: a task the scan hasn't read is out of
+    // sight, and any list could hold it.
+    const unseen = info.backfill_remaining > waiting;
     if (!info.sub_resources) this.report.errors.push("sub_resources_unavailable");
-    if (info.backfill_remaining > 0) this.report.errors.push("backfill_pending");
-    if (!info.sub_resources || (info.backfill_remaining > 0 && blocked.size === 0)) {
+    if (unseen) this.report.errors.push("backfill_pending");
+    if (!info.sub_resources || unseen) {
       for (const p of prepared) if (typeof p.target === "string") blocked.add(p.target);
     }
-    this.createsBlocked = blocked.size > 0 || !info.sub_resources || info.backfill_remaining > 0;
+    this.createsBlocked = blocked.size > 0 || !info.sub_resources || unseen;
     this.report.blocked_lists = [...blocked].sort();
   }
 
@@ -373,17 +445,19 @@ class InboundRun {
   // A task the feed says is this to-do's, with no snapshot: its create or
   // adoption applied and the adapter stopped before storing it.
   private ownedTask(p: Prepared): string | null {
-    for (const [sid, t] of Object.entries(this.mirror.tasks)) {
-      if (t.owner === ADAPTER && t.external_id === p.todo.id) return sid;
-    }
-    return null;
+    return this.byExternal.get(p.todo.id) ?? null;
   }
 
+  // A task the adapter created (its sid is createdSid) takes the task as the
+  // baseline for every field, so a completion made in Ninety meanwhile is
+  // still sent. An adopted task keeps Ninety's completion as its baseline:
+  // adoption never touches status.
   private async takeBack(p: Prepared, sid: string): Promise<Snapshot | null> {
     const task = await this.task(sid);
     if (!task) return null;
     const base = hashPotem(task);
-    const snap = this.newSnapshot(p, sid, task.list_id?.toLowerCase() ?? p.target ?? "", { ...base, completed: p.hashes.completed }, base);
+    const ninety = sid === createdSid(p.snapId) ? base : { ...base, completed: p.hashes.completed };
+    const snap = this.newSnapshot(p, sid, task.list_id?.toLowerCase() ?? p.target ?? "", ninety, base);
     await this.save(snap);
     return snap;
   }
@@ -405,8 +479,15 @@ class InboundRun {
     }
     // Ninety archives completed to-dos in its weekly meeting; that isn't an edit.
     if (p.todo.archived) return null;
+    if (snap.missing) return null;
     const m = this.mirror.tasks[snap.task_sid];
-    if (m && m.owner === ADAPTER && !m.links.some((l) => l.external_id === p.mark)) return this.repairItem(p, snap, m);
+    // Only once the server has read the task's links: until then a missing
+    // mark may only be unread.
+    if (m && m.owner === ADAPTER && m.complete && !m.links.some((l) => l.external_id === p.mark)) {
+      const r = await this.rejected(p.snapId);
+      if (r && this.wait(r, snap.list_sid)) return this.leave(p.snapId, r.error);
+      return this.repairItem(p, snap, m);
+    }
     if (p.target !== snap.list_sid) return this.stored(p, snap, { kind: "move", list: p.target }, [{ op: "task.move", sid: snap.task_sid, fields: { list_id: p.target } }]);
     const fields = changed(snap.ninety, p.hashes);
     return fields.length ? this.updateItem(p, snap, fields) : null;
@@ -416,18 +497,11 @@ class InboundRun {
     const t = p.todo;
     if (t.archived || typeof p.target !== "string") return null;
     if (this.createsBlocked) return null;
-    const candidates: { task: string; link: string }[] = [];
-    for (const [sid, m] of Object.entries(this.mirror.tasks)) {
-      if (m.owner !== null) continue;
-      const link = m.links.find((l) => l.url === p.url);
-      if (link) candidates.push({ task: sid, link: link.id });
-    }
-    if (candidates.length > 1) {
-      this.report.errors.push(`${p.snapId}: ambiguous_adoption`);
-      this.done.add(p.snapId);
-      return null;
-    }
-    const suffix = await this.rejections(p.snapId);
+    const candidates = this.byUrl.get(p.url) ?? [];
+    if (candidates.length > 1) return this.leave(p.snapId, "ambiguous_adoption");
+    const r = await this.rejected(p.snapId);
+    if (r && this.wait(r, p.target)) return this.leave(p.snapId, r.error);
+    const suffix = r ? `-r${r.n}` : "";
     if (candidates.length === 1) return this.adoptItem(p, candidates[0], suffix);
     // Completed to-dos are imported only within import_completed_days. An
     // existing linked task (above) is adopted whatever its age: that links
@@ -443,17 +517,28 @@ class InboundRun {
   // A fixed id (create, adoption) that the server rejected stays rejected for
   // good: a resend is answered from the stored result. After a rejection the
   // next attempt gets a new id, so a refusal that no longer holds (a list the
-  // owner since remapped) doesn't block the to-do forever.
-  private async rejections(snapId: string): Promise<string> {
-    const n = Number((await this.d.store.getMeta(rejectionsKey(snapId))) || 0);
-    return n > 0 ? `-r${n}` : "";
+  // owner since remapped) doesn't block the to-do forever; see Rejection for
+  // when that attempt is made.
+  private async rejected(snapId: string): Promise<Rejection | null> {
+    const raw = await this.d.store.getMeta(rejectionsKey(snapId));
+    return raw ? (JSON.parse(raw) as Rejection) : null;
   }
 
-  private async rejected(snapId: string, error: string): Promise<void> {
-    const n = Number((await this.d.store.getMeta(rejectionsKey(snapId))) || 0);
-    await this.d.store.putMeta(rejectionsKey(snapId), String(n + 1));
-    this.report.errors.push(`${snapId}: ${errorCode(error)}`);
-    this.done.add(snapId);
+  private rejection(prev: Rejection | undefined | null, list: string | null, error: string): Rejection {
+    return { n: (prev?.n ?? 0) + 1, list, settings_rev: this.settingsRev, resets: this.mirror.resets, at: this.d.now.getTime(), error: errorCode(error) };
+  }
+
+  // True while nothing that could change the answer has changed.
+  private wait(r: Rejection, list: string | null | undefined): boolean {
+    if ((list ?? null) !== r.list || r.settings_rev !== this.settingsRev || r.resets !== this.mirror.resets) return false;
+    const backoff = Math.min(2 ** r.n * this.settings.poll_minutes * 60_000, MAX_BACKOFF_MS);
+    return this.d.now.getTime() < r.at + backoff;
+  }
+
+  private async reject(snapId: string, list: string | null, error: string): Promise<void> {
+    const r = this.rejection(await this.rejected(snapId), list, error);
+    await this.d.store.putMeta(rejectionsKey(snapId), JSON.stringify(r));
+    this.leave(snapId, r.error);
   }
 
   private mutation(id: string, op: Mutation["op"], sid: string, fields: Record<string, unknown>): Mutation {
@@ -478,7 +563,7 @@ class InboundRun {
         const o = outcome(results.get(m.id));
         if (o.ok) {
           const task = await this.task(sid);
-          if (!task) return this.leave(p.snapId, "created_task_missing");
+          if (!task) return this.vanished(p, sid, list);
           // The baseline is the task as made; the next round sends whatever
           // differs from the to-do (its comments, or a field a resent create
           // didn't carry).
@@ -490,12 +575,24 @@ class InboundRun {
           await this.save({ ...this.newSnapshot(p, sid, list, p.hashes, p.hashes), state: "owner_deleted" });
           this.report.owner_deleted++;
         } else if (o.rejected) {
-          await this.rejected(p.snapId, o.rejected);
+          await this.reject(p.snapId, list, o.rejected);
         } else {
           this.done.add(p.snapId);
         }
       },
     };
+  }
+
+  // A create or adoption applied (now, or in an earlier run that stopped
+  // before storing it) but its task is gone from the feed and GET /tasks.
+  // The snapshot is written anyway, missing, so the to-do isn't sent again
+  // every run; a deletion record seen for it decides owner_deleted as for any
+  // other task.
+  private async vanished(p: Prepared, sid: string, list: string): Promise<void> {
+    const snap: Snapshot = { ...this.newSnapshot(p, sid, list, p.hashes, p.hashes), missing: true };
+    await this.save(snap);
+    if (this.feed.noted(sid) && (await this.feed.wasDeleted(sid))) await this.ownerDeleted(snap);
+    this.done.add(p.snapId);
   }
 
   // The adoption link.update: the server writes the ownership row and the
@@ -510,10 +607,10 @@ class InboundRun {
       settle: async (results) => {
         const o = outcome(results.get(m.id));
         if (o.ok) {
-          if (!(await this.takeBack(p, c.task))) return this.leave(p.snapId, "adopted_task_missing");
+          if (!(await this.takeBack(p, c.task))) return this.vanished(p, c.task, p.target as string);
           this.report.adopted++;
         } else if (o.rejected) {
-          await this.rejected(p.snapId, o.rejected);
+          await this.reject(p.snapId, p.target as string, o.rejected);
         } else {
           this.done.add(p.snapId);
         }
@@ -600,7 +697,12 @@ class InboundRun {
         } else if (rejected && !rejected.ok) {
           // A rejection is final for this id; the next plan numbers a new one.
           await this.d.store.putMeta(pendingKey(p.snapId), "");
-          this.report.errors.push(`${p.snapId}: ${errorCode(rejected.rejected ?? "rejected")}`);
+          const code = errorCode(rejected.rejected ?? "rejected");
+          const snap = this.snaps.get(p.snapId);
+          // A refused repair would be planned again every run: it waits like
+          // a refused create.
+          if (pending.kind === "repair" && code === "adapter_scope" && snap) return this.reject(p.snapId, snap.list_sid, code);
+          this.report.errors.push(`${p.snapId}: ${code}`);
           this.done.add(p.snapId);
         } else {
           // Not tried, or failed with retry: the same mutations go next run.
@@ -610,9 +712,10 @@ class InboundRun {
     };
   }
 
-  private leave(snapId: string, error: string): void {
+  private leave(snapId: string, error: string): null {
     this.report.errors.push(`${snapId}: ${error}`);
     this.done.add(snapId);
+    return null;
   }
 
   // --- sending ---

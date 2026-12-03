@@ -481,4 +481,191 @@ describe("syncInbound against the Node handler", () => {
     expect(h.requests).toHaveLength(1);
     await h.handler.drain();
   });
+
+  it("excluding a list and including it again keeps the task syncing", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    await h.core.updateListsConfig({ overrides: { [LIST_A]: "excluded" } });
+    const hidden = await h.run([todo(1, { title: "While hidden" })]);
+    expect(hidden).toMatchObject({ owner_deleted: 0, missing: 1, updated: 0, errors: [] });
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ state: "live", missing: true });
+    await h.core.updateListsConfig({ overrides: { [LIST_A]: "todo" } });
+    const back = await h.run([todo(1, { title: "Back" })]);
+    expect(back).toMatchObject({ owner_deleted: 0, missing: 0, updated: 1 });
+    expect(h.task(createdFor(1))?.title).toBe("Back");
+    expect((await h.store.snapshot(`todo-${todoId(1)}`))?.missing).toBeFalsy();
+    await h.handler.drain();
+  });
+
+  it("a null-cursor pull with a task missing marks nothing deleted", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    await h.core.applyStandalone({ op: "task.delete", task: createdFor(1) });
+    // The adapter lost its cursor: the next pull is a full one, with no deletion records.
+    const mirror = JSON.parse((await h.store.getMeta("inbound_feed"))!);
+    await h.store.putMeta("inbound_feed", JSON.stringify({ ...mirror, cursor: null }));
+    const r = await h.run([todo(1, { title: "Edited" })]);
+    expect(r).toMatchObject({ owner_deleted: 0, missing: 1, created: 0, updated: 0 });
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ state: "live", missing: true });
+    await h.handler.drain();
+  });
+
+  it("a deletion record is owner_deleted only with 404 and a live last list", async () => {
+    // The task still answers GET /tasks/{sid}: not deleted.
+    const h = await setup();
+    await h.run([todo(1)]);
+    const kept = h.task(createdFor(1));
+    await h.core.applyStandalone({ op: "task.delete", task: createdFor(1) });
+    const task = h.potem.task;
+    h.potem.task = async (s) => (s === createdFor(1) ? kept : task(s));
+    expect(await h.run([todo(1)])).toMatchObject({ owner_deleted: 0, missing: 1 });
+    expect((await h.store.snapshot(`todo-${todoId(1)}`))?.state).toBe("live");
+    await h.handler.drain();
+
+    // 404, but its list left the feed in the same pull (excluded): not deleted.
+    const g = await setup();
+    await g.run([todo(1)]);
+    await g.core.updateListsConfig({ overrides: { [LIST_A]: "excluded" } });
+    expect(await g.run([todo(1)])).toMatchObject({ owner_deleted: 0, missing: 1 });
+    // 404 and its list still live: the owner deleted it.
+    const other = await g.run([todo(2, { teamId: TEAM_B })]);
+    expect(other.created).toBe(1);
+    await g.core.applyStandalone({ op: "task.delete", task: createdFor(2) });
+    expect(await g.run([todo(2, { teamId: TEAM_B })])).toMatchObject({ owner_deleted: 1 });
+    expect((await g.store.snapshot(`todo-${todoId(2)}`))?.state).toBe("owner_deleted");
+    await g.handler.drain();
+  });
+
+  it("a resent create whose task was deleted meanwhile is recorded once, without an error", async () => {
+    const h = await setup();
+    h.potem.mutateHook = () => {
+      throw new Error("crash after the server answered");
+    };
+    await expect(h.run([todo(1)])).rejects.toThrow("crash");
+    h.potem.mutateHook = undefined;
+    await h.core.applyStandalone({ op: "task.delete", task: createdFor(1) });
+    const r1 = await h.run([todo(1)]);
+    expect(r1.errors).toEqual([]);
+    expect(await h.store.snapshot(`todo-${todoId(1)}`)).toMatchObject({ task_sid: createdFor(1), state: "live", missing: true });
+    const before = h.ops().length;
+    const r2 = await h.run([todo(1)]);
+    expect(r2.errors).toEqual([]);
+    expect(h.ops().length).toBe(before);
+    await h.handler.drain();
+  });
+
+  it("a rejected create waits for its list, the settings, a feed restart or the backoff", async () => {
+    const outside = sid(950);
+    const h = await setup({ settings: settingsWith({ teams: { [TEAM_A]: { todos: outside, rocks: null, milestones: "off" } } }) });
+    const creates = () => h.ops().filter((m) => m.op === "task.create").map((m) => m.id);
+    const base = `ninety-create-todo-${todoId(1)}`;
+    expect((await h.run([todo(1)])).errors).toEqual([`todo-${todoId(1)}: adapter_scope`]);
+    // Nothing changed and the backoff (2 × 5 minutes) hasn't run out: not sent.
+    const waiting = await h.run([todo(1)], [], new Date(NOW.getTime() + 9 * 60_000));
+    expect(waiting.errors).toEqual([`todo-${todoId(1)}: adapter_scope`]);
+    expect(creates()).toEqual([base]);
+    // The backoff ran out: tried again, refused again (n = 2, next wait 20 minutes).
+    await h.run([todo(1)], [], new Date(NOW.getTime() + 11 * 60_000));
+    expect(creates()).toEqual([base, `${base}-r1`]);
+    await h.run([todo(1)], [], new Date(NOW.getTime() + 12 * 60_000));
+    expect(creates()).toEqual([base, `${base}-r1`]);
+    // A feed restart (the scope changed) retries at once.
+    await h.core.addAdapterScope("ninety", [sid(951)]);
+    await h.run([todo(1)], [], new Date(NOW.getTime() + 13 * 60_000));
+    expect(creates()).toEqual([base, `${base}-r1`, `${base}-r2`]);
+    // So does a settings change.
+    await h.store.putSettings(settingsWith(), 1);
+    expect(await h.run([todo(1)], [], new Date(NOW.getTime() + 14 * 60_000))).toMatchObject({ created: 1, errors: [] });
+    expect(creates()).toEqual([base, `${base}-r1`, `${base}-r2`, `${base}-r3`]);
+    await h.handler.drain();
+  });
+
+  it("a rejected new list waits for the backoff before a new sid", async () => {
+    const h = await setup({ settings: settingsWith({ unmapped_teams: { new: "Other teams" } }) });
+    // A sid the server already knows as someone else's list: refused.
+    await h.store.putMeta("new_list:Other teams", JSON.stringify({ sid: LIST_B, made: false }));
+    const other = "bbbbbbbbbbbbbbbbbbbbbbb9";
+    const lists = () => h.ops().filter((m) => m.op === "list.create");
+    expect((await h.run([todo(1, { teamId: other })])).errors).toContain("list_create_adapter_scope");
+    await h.run([todo(1, { teamId: other })], [], new Date(NOW.getTime() + 9 * 60_000));
+    expect(lists()).toHaveLength(1);
+    const r = await h.run([todo(1, { teamId: other })], [], new Date(NOW.getTime() + 11 * 60_000));
+    expect(lists()).toHaveLength(2);
+    expect(lists()[1].sid).not.toBe(LIST_B);
+    expect(r.created).toBe(1);
+    expect(h.task(createdFor(1))?.list_id).toBe(lists()[1].sid);
+    await h.handler.drain();
+  });
+
+  it("completed tasks in a reference list and flagged email don't block creates", async () => {
+    const h = await setup();
+    const done = sid(20);
+    const flagged = sid(21);
+    await h.core.applyStandalone({ op: "task.create", sid: done, list: LIST_A, fields: { title: "Old", status: "completed" }, order: "2026-12-01T00:00:00Z", now_ms: NOW.getTime() });
+    await h.core.applyStandalone({ op: "task.create", sid: flagged, list: LIST_B, fields: { title: "Flagged mail" }, order: "2026-12-01T00:00:00Z", now_ms: NOW.getTime() });
+    await h.core.updateListsConfig({ overrides: { [LIST_A]: "reference" } });
+    h.db.prepare("UPDATE lists SET wellknown = 'flaggedEmails' WHERE list_id = ?").run(LIST_B);
+    h.db.prepare("UPDATE tasks SET checklist_synced_at = NULL WHERE task_id IN (?, ?)").run(done, flagged);
+    expect(h.task(done)?.subresources_complete).toBe(false);
+    const r = await h.run([todo(1)]);
+    expect(r).toMatchObject({ created: 1, blocked_lists: [] });
+    await h.handler.drain();
+  });
+
+  it("only backfill the feed can't account for blocks every target", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    // The adapter's own task is waiting for the scan: backfill 1, and the feed shows it.
+    h.db.prepare("UPDATE tasks SET checklist_synced_at = NULL WHERE task_id = ?").run(createdFor(1));
+    await h.core.applyStandalone({ op: "task.update", task: createdFor(1), fields: { title: "To-do 1" }, now_ms: NOW.getTime() });
+    const r = await h.run([todo(1), todo(2)]);
+    expect(r).toMatchObject({ created: 1, blocked_lists: [] });
+    // Backfill the feed doesn't show: nothing can be trusted.
+    h.potem.info = async () => ({ sub_resources: true, backfill_remaining: 5 });
+    const blocked = await h.run([todo(1), todo(2), todo(3, { teamId: TEAM_B })]);
+    expect(blocked).toMatchObject({ created: 0, blocked_lists: [LIST_A, LIST_B] });
+    await h.handler.drain();
+  });
+
+  it("a create taken back after a crash still sends a completion made meanwhile", async () => {
+    const h = await setup();
+    h.potem.mutateHook = () => {
+      throw new Error("crash after the server answered");
+    };
+    await expect(h.run([todo(1)])).rejects.toThrow("crash");
+    h.potem.mutateHook = undefined;
+    await h.run([todo(1, { completed: true })]);
+    expect(h.task(createdFor(1))?.status).toBe("completed");
+    await h.handler.drain();
+  });
+
+  it("repairs a missing mark link only once the task's links are read", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    await h.core.applyStandalone({ op: "link.delete", link: h.task(createdFor(1))!.links[0].id });
+    h.db.prepare("UPDATE tasks SET checklist_synced_at = NULL WHERE task_id = ?").run(createdFor(1));
+    await h.core.applyStandalone({ op: "task.update", task: createdFor(1), fields: { title: "To-do 1" }, now_ms: NOW.getTime() });
+    expect((await h.run([todo(1)])).repaired).toBe(0);
+    expect(h.ops().some((m) => m.op === "link.create")).toBe(false);
+    await h.handler.drain();
+  });
+
+  it("a repair the server refuses waits like a refused create", async () => {
+    const h = await setup();
+    await h.run([todo(1)]);
+    const outside = sid(960);
+    await h.core.applyStandalone({ op: "list.create", sid: outside, name: "Outside" });
+    await h.core.applyStandalone({ op: "task.move", task: createdFor(1), list: outside });
+    await h.core.applyStandalone({ op: "link.delete", link: h.task(createdFor(1))!.links[0].id });
+    // Each attempt ends in the link.update that marks the link.
+    const repairs = () => h.ops().filter((m) => m.op === "link.update").length;
+    expect((await h.run([todo(1)])).errors).toEqual([`todo-${todoId(1)}: adapter_scope`]);
+    expect(repairs()).toBe(1);
+    const r = await h.run([todo(1)], [], new Date(NOW.getTime() + 9 * 60_000));
+    expect(r.errors).toEqual([`todo-${todoId(1)}: adapter_scope`]);
+    expect(repairs()).toBe(1);
+    await h.run([todo(1)], [], new Date(NOW.getTime() + 11 * 60_000));
+    expect(repairs()).toBe(2);
+    await h.handler.drain();
+  });
 });

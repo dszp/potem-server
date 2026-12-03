@@ -69,7 +69,11 @@ export function createPotemApi(o: PotemApiOptions): PotemApi {
 
   async function json<T>(res: Response): Promise<T> {
     if (!res.ok) return fail(res);
-    return (await res.json()) as T;
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new PotemError(res.status, "bad_json");
+    }
   }
 
   return {

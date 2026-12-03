@@ -36,6 +36,12 @@ describe("createPotemApi", () => {
     await expect(a.info()).rejects.toBeInstanceOf(CredentialRevoked);
   });
 
+  it("reads a 2xx that isn't JSON as bad_json", async () => {
+    const a = createPotemApi({ credential: "pad_x", send: async () => new Response("<html>", { status: 200 }) });
+    await expect(a.info()).rejects.toMatchObject({ name: "PotemError", status: 200, code: "bad_json" });
+    await expect(a.changes(null)).rejects.toMatchObject({ code: "bad_json" });
+  });
+
   it("reads a 410 from the feed as a reset", async () => {
     expect(await api(410, { error: "cursor_reset" }).changes("k.1")).toEqual({ reset: true });
   });
