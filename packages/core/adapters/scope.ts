@@ -1,8 +1,9 @@
 // What an adapter may change through POST /sync/mutations. The owner's
 // mutations pass through applyBatch unchecked; an adapter's each go through
 // checkAdapterMutation first (sync/mutations.ts CallerRules), inside the
-// batch's write lease. An adapter writes only into the lists the owner put in
-// its scope and only to tasks it owns; everything else is adapter_scope.
+// batch's write lease. An adapter creates, moves and adopts tasks only within
+// the lists the owner put in its scope, and edits or deletes only tasks it
+// owns, wherever they are; everything else is adapter_scope.
 // Every refusal is the same `adapter_scope` (but for a create of a sid the
 // adapter itself owns), decided before the batch resolves any sid, so the
 // answers never tell an adapter whether something outside its scope exists.

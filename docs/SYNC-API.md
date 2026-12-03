@@ -1127,8 +1127,8 @@ An adapter is a server-side client that keeps tasks in step with another service
 such as a ticket system. It sends the same mutations through its own entry point with
 a credential of its own, not the owner's token. It creates, moves and adopts tasks only
 within the lists the owner put in its scope, and edits or deletes only tasks it owns,
-wherever they are. Any other mutation is `rejected` with `adapter_scope`. The same answer is given whether or not the target exists outside the
-adapter's scope.
+wherever they are. Any other mutation is `rejected` with `adapter_scope`. The same
+answer is given whether or not the target exists outside the adapter's scope.
 
 A task is the adapter's when the server holds an ownership row for it. Only two
 mutations write that row: an adapter's `task.create` and an adapter's adoption
