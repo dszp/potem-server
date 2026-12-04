@@ -46,7 +46,7 @@ export function SourceCard({ source, timeZone }: { source: FeedSource; timeZone:
             return (
               <li key={i}>
                 <p className="comment-head small muted">
-                  {c.author}
+                  {c.author.trim() === "" ? "Unknown author" : c.author}
                   {at !== null && ` · ${at}`}
                   {c.edited_at !== null && " · edited"}
                 </p>

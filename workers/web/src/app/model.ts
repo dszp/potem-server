@@ -699,7 +699,10 @@ export function safeHref(url: string | null): string | null {
  */
 export function markLink(t: Pick<FeedTask, "links" | "source">): FeedLink | undefined {
   const s = t.source;
-  return s === null ? undefined : t.links.find((l) => l.external_id === `${s.adapter}:${s.external_id}`);
+  if (s === null) return undefined;
+  // Several links can share the mark; the one at the source's URL is the mark.
+  const marked = t.links.filter((l) => l.external_id === `${s.adapter}:${s.external_id}`);
+  return marked.find((l) => l.url === s.url) ?? marked[0];
 }
 
 /** The task's links without the mark link, which the source badge stands for. */

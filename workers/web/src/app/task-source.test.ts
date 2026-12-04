@@ -45,7 +45,7 @@ describe("source on a row", () => {
     const html = card(owned());
     expect(html).toContain("source-badge");
     expect(html).toContain("Ninety.io");
-    expect(html).not.toContain(">Ninety<");
+    expect(html).not.toMatch(/<\/svg> Ninety<\/span>/);
   });
 
   it("the badge replaces only the mark link: the other links stay visible", () => {
@@ -58,7 +58,7 @@ describe("source on a row", () => {
   it("a task whose link only looks like a mark keeps its chip", () => {
     const t = { id: "t2", ...taskData({ links: [MARK] }) };
     expect(card(t)).not.toContain("source-badge");
-    expect(card(t)).toContain("Ninety");
+    expect(card(t)).toMatch(/<\/svg> Ninety<\/span>/);
     expect(markLink(t)).toBeUndefined();
   });
 
@@ -77,7 +77,15 @@ describe("source on a row", () => {
     expect(card(s.task("t1")!)).toContain("source-badge");
     s.applyPage([change(null, 2)]);
     expect(card(s.task("t1")!)).not.toContain("source-badge");
-    expect(card(s.task("t1")!)).toContain("Ninety");
+    expect(card(s.task("t1")!)).toMatch(/<\/svg> Ninety<\/span>/);
+  });
+});
+
+describe("markLink", () => {
+  it("prefers the link whose url is the source's url, else the first", () => {
+    const dup = { ...MARK, id: "ln-dup", url: "https://elsewhere.example.com/x" };
+    expect(markLink({ links: [dup, MARK], source: source() })?.id).toBe("ln-mark");
+    expect(markLink({ links: [dup, MARK], source: source({ url: null }) })?.id).toBe("ln-dup");
   });
 });
 
@@ -106,7 +114,9 @@ describe("source in the detail", () => {
 
   it("never links a url that isn't http or https", () => {
     expect(sourceOpenUrl(source({ url: "javascript:alert(1)" }))).toBeNull();
-    expect(sourceOpenUrl(source({ url: "mailto:a@example.com" }))).toBeNull();
+    for (const url of ["mailto:a@example.com", " javascript:x", "JaVaScRiPt:x", "//evil.example", "data:text/html,x", "ftp://x"]) {
+      expect(sourceOpenUrl(source({ url })), url).toBeNull();
+    }
   });
 
   it("renders comments as text, never HTML, with only safe links", () => {
@@ -123,6 +133,11 @@ describe("source in the detail", () => {
     expect(html).toContain('href="https://example.com/a"');
     expect(html).toContain('href="mailto:a@example.com"');
     expect(html).not.toContain('href="javascript');
+  });
+
+  it("names a comment with no author as Unknown author", () => {
+    const html = detail(source({ comments: [{ author: "", at: "2026-12-01T10:00:00Z", edited_at: null, text: "Hi" }] }));
+    expect(html).toContain("Unknown author");
   });
 
   it("notes dropped comments and an unreadable note in one sentence each", () => {
