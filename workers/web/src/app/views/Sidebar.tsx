@@ -88,7 +88,7 @@ const MY_DAY: Route = { view: "smart", list: "my_day" };
  * that list's tasks.
  */
 export function openTaskListId(route: Route, store: Pick<MirrorStore, "task" | "baseTask">): string | null {
-  if (route.task === undefined) return null;
+  if (route.view === "adapter" || route.task === undefined) return null;
   return (store.task(route.task) ?? store.baseTask(route.task))?.list_id ?? null;
 }
 
@@ -101,7 +101,7 @@ export function openTaskListId(route: Route, store: Pick<MirrorStore, "task" | "
  */
 export function afterListDelete(route: Route, deletedSid: string, openTaskList: string | null): Route {
   if (route.view === "list" && route.id === deletedSid) return MY_DAY;
-  if (route.task === undefined || openTaskList !== deletedSid) return route;
+  if (route.view === "adapter" || route.task === undefined || openTaskList !== deletedSid) return route;
   const { task: _closed, ...rest } = route;
   return rest;
 }

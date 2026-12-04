@@ -1,0 +1,327 @@
+// The adapter settings form as data: the server's answer parsed once, the
+// schema turned into rows a view renders, and the small rules the view needs
+// (the writes mode, the typed-name check, the token warning). Nothing here
+// touches React, the BFF or the platform; adapter-api.ts makes the requests.
+//
+// The schema is the adapter's own (docs/SYNC-API.md 5.8); this file knows its
+// field types and nothing about any one adapter.
+
+export type FieldType = "secret" | "boolean" | "number" | "date" | "text" | "list_ref" | "choice" | "multi_choice" | "group";
+
+export interface Option {
+  value: string;
+  label: string;
+}
+
+export interface SchemaField {
+  id: string;
+  type: FieldType;
+  label: string;
+  help?: string;
+  default?: unknown;
+  min?: number;
+  max?: number;
+  options?: Option[];
+  /** multi_choice: values that stand alone instead of a list (writes' "off" and "dry_run"). */
+  exclusive?: Option[];
+  fields?: SchemaField[];
+  repeat?: boolean;
+}
+
+export interface ListChoice {
+  sid: string;
+  name: string;
+}
+
+export interface AdapterStatusInfo {
+  state: string;
+  writes: unknown;
+  dry_run_completed: boolean;
+  token_expires: string | null;
+  last_pass: { at: string; state: string; stopped: string | null; errors: number } | null;
+  removal: { done: number; total: number } | null;
+  /** The fields below are shown only when the adapter reports them. */
+  role: string | null;
+  blocked_lists: Array<{ list: string; reason: string | null }>;
+  planned_writes: Array<{ field: string | null; reason: string | null }> | null;
+  backfill_failing: number;
+  pending_deletions: number;
+}
+
+export interface SettingsAnswer {
+  schema: { fields: SchemaField[] };
+  values: Record<string, unknown>;
+  /** null while the adapter is removing: nothing can be sealed to it then. */
+  public_key: string | null;
+  rev: number;
+  status: AdapterStatusInfo;
+  list_choices: ListChoice[];
+}
+
+export interface AdapterEntry {
+  id: string;
+  name: string;
+  icon: string | null;
+  state: string;
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+
+const FIELD_TYPES: readonly string[] = ["secret", "boolean", "number", "date", "text", "list_ref", "choice", "multi_choice", "group"];
+
+function parseOptions(v: unknown): Option[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v.flatMap((o) => (isObject(o) && typeof o.value === "string" ? [{ value: o.value, label: str(o.label) ?? o.value }] : []));
+}
+
+function parseField(v: unknown): SchemaField | null {
+  if (!isObject(v) || typeof v.id !== "string" || typeof v.type !== "string" || !FIELD_TYPES.includes(v.type)) return null;
+  const fields = Array.isArray(v.fields) ? v.fields.map(parseField).filter((f): f is SchemaField => f !== null) : undefined;
+  return {
+    id: v.id,
+    type: v.type as FieldType,
+    label: str(v.label) ?? v.id,
+    ...(typeof v.help === "string" ? { help: v.help } : {}),
+    ...(v.default !== undefined ? { default: v.default } : {}),
+    ...(typeof v.min === "number" ? { min: v.min } : {}),
+    ...(typeof v.max === "number" ? { max: v.max } : {}),
+    ...(parseOptions(v.options) ? { options: parseOptions(v.options) } : {}),
+    ...(parseOptions(v.exclusive) ? { exclusive: parseOptions(v.exclusive) } : {}),
+    ...(fields ? { fields } : {}),
+    ...(v.repeat === true ? { repeat: true } : {}),
+  };
+}
+
+function parseStatus(v: unknown): AdapterStatusInfo {
+  const s = isObject(v) ? v : {};
+  const last = isObject(s.last_pass) && typeof s.last_pass.at === "string" ? s.last_pass : null;
+  const removal = isObject(s.removal) && typeof s.removal.done === "number" && typeof s.removal.total === "number" ? s.removal : null;
+  const blocked = Array.isArray(s.blocked_lists)
+    ? s.blocked_lists.flatMap((b) => {
+        if (typeof b === "string") return [{ list: b, reason: null }];
+        if (!isObject(b)) return [];
+        const list = str(b.list) ?? str(b.name) ?? str(b.sid);
+        return list === null ? [] : [{ list, reason: str(b.reason) }];
+      })
+    : [];
+  const planned = Array.isArray(s.planned_writes)
+    ? s.planned_writes.map((p) => (isObject(p) ? { field: str(p.field), reason: str(p.reason) } : { field: str(p), reason: null }))
+    : null;
+  const count = (n: unknown) => (typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0);
+  return {
+    state: str(s.state) ?? "off",
+    writes: s.writes ?? "off",
+    dry_run_completed: s.dry_run_completed === true,
+    token_expires: str(s.token_expires),
+    last_pass: last ? { at: last.at as string, state: str(last.state) ?? "", stopped: str(last.stopped), errors: count(last.errors) } : null,
+    removal: removal ? { done: removal.done as number, total: removal.total as number } : null,
+    role: str(s.role),
+    blocked_lists: blocked,
+    planned_writes: planned,
+    backfill_failing: count(s.backfill_failing),
+    pending_deletions: count(s.pending_deletions),
+  };
+}
+
+/** The settings answer, or null when it lacks a readable schema, values or rev. */
+export function parseSettingsAnswer(body: unknown): SettingsAnswer | null {
+  if (!isObject(body) || !isObject(body.schema) || !Array.isArray(body.schema.fields) || !isObject(body.values)) return null;
+  if (typeof body.rev !== "number" || !Number.isSafeInteger(body.rev)) return null;
+  const choices = Array.isArray(body.list_choices)
+    ? body.list_choices.flatMap((c) => (isObject(c) && typeof c.sid === "string" ? [{ sid: c.sid, name: str(c.name) ?? c.sid }] : []))
+    : [];
+  return {
+    schema: { fields: body.schema.fields.map(parseField).filter((f): f is SchemaField => f !== null) },
+    values: body.values,
+    public_key: typeof body.public_key === "string" ? body.public_key : null,
+    rev: body.rev,
+    status: parseStatus(body.status),
+    list_choices: choices,
+  };
+}
+
+/** The adapters the server lists, from GET adapters. */
+export function parseAdapters(body: unknown): AdapterEntry[] | null {
+  if (!Array.isArray(body)) return null;
+  return body.flatMap((a) =>
+    isObject(a) && typeof a.id === "string" ? [{ id: a.id, name: str(a.name) ?? a.id, icon: str(a.icon), state: str(a.state) ?? "off" }] : [],
+  );
+}
+
+// --- the rows ---------------------------------------------------------------------
+
+export type ListRefValue = null | string | { new: string };
+
+interface RowBase {
+  id: string;
+  /** The field's keys from the top of the values: where an edit is written. */
+  keys: string[];
+  /** The field's path in the values, joined with dots: the key of its error. */
+  path: string;
+  label: string;
+  help?: string;
+}
+
+export type WritesMode = "off" | "dry_run" | "fields";
+
+export type FormRow =
+  | (RowBase & { kind: "secret"; set: boolean; expires: string | null })
+  | (RowBase & { kind: "boolean"; value: boolean })
+  | (RowBase & { kind: "number"; value: number | null; min?: number; max?: number })
+  | (RowBase & { kind: "date"; value: string })
+  | (RowBase & { kind: "text"; value: string })
+  | (RowBase & { kind: "list_ref"; value: ListRefValue; choices: ListChoice[]; missing: string | null })
+  | (RowBase & { kind: "choice"; value: string; options: Option[] })
+  | (RowBase & {
+      kind: "multi_choice";
+      /** With `exclusive` options: the mode they and the field list make. Without, "fields". */
+      mode: WritesMode | string;
+      exclusive: Option[];
+      options: Option[];
+      selected: string[];
+    })
+  | (RowBase & { kind: "group"; rows: FormRow[] })
+  | (RowBase & { kind: "repeat"; field: SchemaField; rows: Array<{ key: string; keys: string[]; path: string; rows: FormRow[] }> });
+
+const join = (parent: string, id: string) => (parent === "" ? id : `${parent}.${id}`);
+
+/** The mode a writes-style value is in: "off" and "dry_run" stand alone, anything else is a field list. */
+export function writesMode(v: unknown): WritesMode {
+  return v === "off" || v === "dry_run" ? v : Array.isArray(v) ? "fields" : "off";
+}
+
+/** The rows for `fields`, over `values` (the object they sit in), at `parent`'s path. */
+export function formRows(
+  fields: SchemaField[],
+  values: Record<string, unknown>,
+  choices: ListChoice[],
+  parent = "",
+  parentKeys: string[] = [],
+): FormRow[] {
+  return fields.map((f): FormRow => {
+    const path = join(parent, f.id);
+    const keys = [...parentKeys, f.id];
+    const base: RowBase = { id: f.id, keys, path, label: f.label, ...(f.help !== undefined ? { help: f.help } : {}) };
+    const raw = values[f.id] !== undefined ? values[f.id] : f.default;
+    switch (f.type) {
+      case "secret": {
+        const o = isObject(raw) ? raw : {};
+        return { ...base, kind: "secret", set: o.set === true, expires: str(o.expires) };
+      }
+      case "boolean":
+        return { ...base, kind: "boolean", value: raw === true };
+      case "number":
+        return { ...base, kind: "number", value: typeof raw === "number" ? raw : null, ...(f.min !== undefined ? { min: f.min } : {}), ...(f.max !== undefined ? { max: f.max } : {}) };
+      case "date":
+        return { ...base, kind: "date", value: typeof raw === "string" ? raw : "" };
+      case "text":
+        return { ...base, kind: "text", value: typeof raw === "string" ? raw : "" };
+      case "list_ref": {
+        const value: ListRefValue = typeof raw === "string" ? raw : isObject(raw) && typeof raw.new === "string" ? { new: raw.new } : null;
+        // A saved list the server no longer offers (deleted or excluded) stays visible.
+        const missing = typeof value === "string" && !choices.some((c) => c.sid === value) ? value : null;
+        return { ...base, kind: "list_ref", value, choices, missing };
+      }
+      case "choice":
+        return { ...base, kind: "choice", value: typeof raw === "string" ? raw : (f.options?.[0]?.value ?? ""), options: f.options ?? [] };
+      case "multi_choice": {
+        const exclusive = f.exclusive ?? [];
+        const options = f.options ?? [];
+        const selected = Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : [];
+        let mode: string = "fields";
+        if (exclusive.length > 0) mode = typeof raw === "string" && exclusive.some((e) => e.value === raw) ? raw : Array.isArray(raw) ? "fields" : exclusive[0].value;
+        return { ...base, kind: "multi_choice", mode, exclusive, options, selected };
+      }
+      case "group": {
+        const inner = f.fields ?? [];
+        if (f.repeat) {
+          const map = isObject(raw) ? raw : {};
+          return {
+            ...base,
+            kind: "repeat",
+            field: f,
+            rows: Object.keys(map).map((key) => ({
+              key,
+              keys: [...keys, key],
+              path: join(path, key),
+              rows: formRows(inner, isObject(map[key]) ? (map[key] as Record<string, unknown>) : {}, choices, join(path, key), [...keys, key]),
+            })),
+          };
+        }
+        return { ...base, kind: "group", rows: formRows(inner, isObject(raw) ? raw : {}, choices, path, keys) };
+      }
+    }
+  });
+}
+
+// --- editing values ---------------------------------------------------------------
+
+/** `values` with the value at `path` (keys, not a dotted string) replaced; the input is not changed. */
+export function setAt(values: Record<string, unknown>, path: readonly string[], value: unknown): Record<string, unknown> {
+  const [head, ...rest] = path;
+  if (head === undefined) return values;
+  if (rest.length === 0) return { ...values, [head]: value };
+  const child = values[head];
+  return { ...values, [head]: setAt(isObject(child) ? child : {}, rest, value) };
+}
+
+/** `values` without the key at `path`. */
+export function removeAt(values: Record<string, unknown>, path: readonly string[]): Record<string, unknown> {
+  const [head, ...rest] = path;
+  if (head === undefined) return values;
+  if (rest.length === 0) {
+    const { [head]: _gone, ...others } = values;
+    return others;
+  }
+  const child = values[head];
+  return isObject(child) ? { ...values, [head]: removeAt(child, rest) } : values;
+}
+
+/** The values to send: the secret fields leave (a secret travels only sealed, beside them). */
+export function withoutSecrets(fields: SchemaField[], values: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...values };
+  for (const f of fields) if (f.type === "secret") delete out[f.id];
+  return out;
+}
+
+export const secretFieldIds = (fields: SchemaField[]): string[] => fields.filter((f) => f.type === "secret").map((f) => f.id);
+
+// --- small rules ------------------------------------------------------------------
+
+/** Whether `typed` is exactly the adapter's name: no trimming, no case folding. */
+export function removeConfirmed(typed: string, name: string): boolean {
+  return name !== "" && typed === name;
+}
+
+const DAY_MS = 86_400_000;
+const WARN_DAYS = 14;
+
+/** The warning for a token that expired or expires within 14 days, or null. Both dates are YYYY-MM-DD. */
+export function tokenWarning(expires: string | null, today: string): string | null {
+  if (expires === null || !/^\d{4}-\d{2}-\d{2}$/.test(expires)) return null;
+  const days = Math.round((Date.parse(`${expires}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / DAY_MS);
+  if (Number.isNaN(days)) return null;
+  if (days < 0) return `The token expired on ${expires}. Paste a new one.`;
+  if (days === 0) return "The token expires today. Paste a new one.";
+  if (days <= WARN_DAYS) return `The token expires in ${days} ${days === 1 ? "day" : "days"}. Paste a new one before then.`;
+  return null;
+}
+
+/** "2026-12-03 14:30" in `timeZone`. */
+export function formatWhen(iso: string, timeZone: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
+}
+
+export const STATE_LABELS: Record<string, string> = {
+  off: "Off",
+  enabling: "Starting",
+  active: "Active",
+  paused: "Paused",
+  error: "Needs attention",
+  removing: "Being removed",
+};

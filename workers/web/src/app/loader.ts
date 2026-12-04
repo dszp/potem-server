@@ -143,6 +143,11 @@ export function canUploadAttachments(info: ServerInfo | null): boolean {
   return info?.capabilities["attachment_upload"] === true;
 }
 
+/** Whether the server has adapters to set up: capabilities.adapters is true (SYNC-API 5.8). */
+export function adaptersOn(info: ServerInfo | null): boolean {
+  return info?.capabilities["adapters"] === true;
+}
+
 /** Whether steps can be reordered: on unless capabilities.step_order is false. */
 export function canReorderSteps(info: ServerInfo | null): boolean {
   return info?.capabilities["step_order"] !== false;

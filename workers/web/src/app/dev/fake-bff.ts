@@ -38,6 +38,7 @@ import { generateFeed, pageOf } from "../../../spike/fixture.ts";
 import type { FeedChange, FeedList, FeedTask } from "../../sync/feed.ts";
 import { todayIn } from "../loader.ts";
 import { orderedSteps } from "../model.ts";
+import { createFakeAdapter } from "./fake-adapter.ts";
 import { compareKeysDesc, orderBetween } from "../../sync/order-key.ts";
 
 const TIMEZONE = "America/New_York";
@@ -59,6 +60,7 @@ const CAPABILITIES = {
   html_body: true,
   push: "none",
   source: "graph",
+  adapters: true,
 };
 
 // The page CSP from workers/web/src/bff/headers.ts, with a made-up server
@@ -499,6 +501,34 @@ export function fakeBff(): Plugin {
     return cached!.everything.filter((c): c is Extract<FeedChange, { kind: "task" }> => c.kind === "task" && !c.deleted);
   };
 
+  const adapter = createFakeAdapter(() =>
+    (feed(), cached!.everything)
+      .filter((c): c is Extract<FeedChange, { kind: "list" }> => c.kind === "list" && !c.deleted)
+      .map((l) => ({ sid: l.id, name: l.data.name ?? "" })),
+  );
+
+  /** The adapter routes: GET adapters, GET/PUT adapters/<id>/settings, POST adapters/<id>/actions/<action>. */
+  async function adapterRoute(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
+    const method = req.method ?? "GET";
+    let body: unknown;
+    if (method !== "GET") {
+      // The BFF's own check, so a page that forgets the header fails here too.
+      if (req.headers["x-potem"] !== "1") return (send(res, 403, { error: "forbidden" }), true);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req as AsyncIterable<Buffer>) chunks.push(chunk);
+      const text = Buffer.concat(chunks).toString("utf8");
+      try {
+        body = text === "" ? undefined : JSON.parse(text);
+      } catch {
+        return (send(res, 400, { error: "bad_json" }), true);
+      }
+    }
+    const answer = adapter.handle(method, path, body);
+    if (answer === null) return false;
+    send(res, answer.status, answer.body);
+    return true;
+  }
+
   let seq = 3_000_000;
   /**
    * POST /bff/api/sync/mutations. Each applied edit appends the task's new
@@ -743,6 +773,14 @@ export function fakeBff(): Plugin {
     if (one) {
       const hit = everyTask().find((t) => t.id === one[1]);
       return hit ? send(res, 200, hit) : send(res, 404, { error: "not_found" });
+    }
+    if (url.pathname.startsWith("/bff/api/adapters")) {
+      adapterRoute(req, res, url.pathname.slice("/bff/api/".length))
+        .then((handled) => {
+          if (!handled) send(res, 404, { error: "not_found" });
+        })
+        .catch(() => send(res, 500, { error: "fake_bff_failed" }));
+      return;
     }
     if (url.pathname.startsWith("/bff/") || url.pathname.startsWith("/auth/")) {
       return send(res, 404, { error: "not_found" });

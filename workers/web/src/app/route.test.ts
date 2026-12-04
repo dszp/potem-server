@@ -93,3 +93,15 @@ describe("replaceRoute", () => {
     }
   });
 });
+
+describe("adapter settings route", () => {
+  it("parses /settings/adapters/<id> and formats it back", () => {
+    const route: Route = { view: "adapter", id: "ninety" };
+    expect(parse("/settings/adapters/ninety")).toEqual(route);
+    expect(formatRoute(route)).toBe("/settings/adapters/ninety");
+  });
+
+  it.each(["/settings", "/settings/adapters", "/settings/adapters/", "/settings/adapters/Bad.Id", "/settings/adapters/a/b", "/settings/adapters/ninety?task=t1"])("rejects %s", (path) => {
+    expect(parse(path)).toBeNull();
+  });
+});

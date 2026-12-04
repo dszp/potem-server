@@ -5,7 +5,7 @@ import type { MirrorStore } from "../../sync/store.ts";
 import type { ApiFetch } from "../host.ts";
 import type { Edits } from "../edits.ts";
 import { olderTasks, parseSearchResponse, searchDetailSource, parseTaskResponse, searchPath, searchText } from "../model.ts";
-import { type Route, replaceRoute } from "../route.ts";
+import { type TaskRoute as Route, replaceRoute } from "../route.ts";
 import type { Uploader } from "../uploads.ts";
 import { useRemote } from "../use-remote.ts";
 import { useStoreKey } from "../use-store.ts";

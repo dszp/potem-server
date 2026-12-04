@@ -9,7 +9,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { MirrorStore } from "../sync/store.ts";
-import { type Loader, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
+import { type Loader, adaptersOn, canArrangeLists, canReorderSteps, canUploadAttachments, myDayOn, watchFocus } from "./loader.ts";
 import { watchLive } from "./live.ts";
 import { type TaskView, signedOutLines } from "./model.ts";
 import { type Route, currentRoute, navigate, replaceRoute, subscribeRoute } from "./route.ts";
@@ -21,6 +21,7 @@ import { EditStatus, type UpdateWatch } from "./views/Notice.tsx";
 import { ImagePreview } from "./views/ImagePreview.tsx";
 import { SignInControls } from "./views/SignIn.tsx";
 import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx";
+import { AdapterLinks, AdapterSettings, useAdapters } from "./views/AdapterSettings.tsx";
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
@@ -259,6 +260,7 @@ function Ready() {
   const timeZone = loader.info()?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const myDay = myDayOn(loader.info());
   const uploads = canUploadAttachments(loader.info()) ? editing.uploads : undefined;
+  const adapters = useAdapters(transport.api, adaptersOn(loader.info()));
   const [sidebarShown, setSidebarShown] = useState(false);
   const [signOutFailed, setSignOutFailed] = useState(false);
 
@@ -269,7 +271,7 @@ function Ready() {
     () => (smart !== null ? { view: "smart", list: smart } : listId !== null ? { view: "list", id: listId } : null),
     [smart, listId],
   );
-  const task = route.task ?? null;
+  const task = route.view === "adapter" ? null : (route.task ?? null);
   const pane = task !== null ? "detail" : sidebarShown ? "sidebar" : "list";
 
   const [signingOut, setSigningOut] = useState(false);
@@ -329,7 +331,7 @@ function Ready() {
   };
   const closeTask = () => {
     // Replaced, not pushed: closing a task shouldn't grow the history stack.
-    replaceRoute({ ...route, task: undefined });
+    if (route.view !== "adapter") replaceRoute({ ...route, task: undefined });
   };
 
   return (
@@ -362,11 +364,22 @@ function Ready() {
               </button>
               <AppearanceSelect appearance={appearance} />
             </div>
+            <AdapterLinks adapters={adapters} current={route.view === "adapter" ? route.id : null} />
             {signOutFailed && <p className="small">Sign-out didn't finish. Try again.</p>}
           </>
         }
       />
-      {view !== null ? (
+      {route.view === "adapter" ? (
+        <AdapterSettings
+          key={route.id}
+          id={route.id}
+          api={transport.api}
+          sealSecret={(...a) => host.sealSecret(...a)}
+          today={today}
+          timeZone={timeZone}
+          onBack={() => navigate({ view: "smart", list: "my_day" })}
+        />
+      ) : view !== null ? (
         <TaskList
           key={view.view === "smart" ? view.list : view.id}
           store={store}
