@@ -119,6 +119,7 @@ export function TaskDetail({
 }) {
   useStoreKey(store, { task: id });
   const listsV = useStoreKey(store, "lists");
+  useStoreKey(store, "adapters");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmFile, setConfirmFile] = useState<{ id: string; name: string } | null>(null);
   const [dropping, setDropping] = useState(false);
@@ -126,7 +127,9 @@ export function TaskDetail({
   // uploader, so their rows are kept here, per task, until dismissed.
   const [refused, setRefused] = useState<readonly { key: number; taskId: string; name: string; reason: string }[]>([]);
   const refusedKey = useRef(0);
-  const allUploads = useSyncExternalStore(uploads?.subscribe ?? noSubscribe, uploads?.pending ?? noUploads);
+  // The pending list doubles as the server snapshot, which the view tests render with.
+  const pendingUploads = uploads?.pending ?? noUploads;
+  const allUploads = useSyncExternalStore(uploads?.subscribe ?? noSubscribe, pendingUploads, pendingUploads);
   // After a step is deleted, focus goes to the next step (else the previous),
   // or the add-step box: the deleted step's button is gone, and focus would
   // otherwise fall to the page.
@@ -160,6 +163,8 @@ export function TaskDetail({
     );
   }
 
+  // The task's adapter as /sync/info lists it; only an active one is shown (a paused or errored adapter isn't keeping anything in step).
+  const adapter = t.source === null ? undefined : store.adapters().find((a) => a.id === t.source!.adapter && a.state === "active");
   const done = t.status === "completed";
   const important = t.importance === "high";
   const steps = orderedSteps(t.steps);
@@ -336,7 +341,7 @@ export function TaskDetail({
           )}
         </section>
 
-        {t.source !== null && <SourceCard source={t.source} timeZone={timeZone} />}
+        {t.source !== null && <SourceCard source={t.source} timeZone={timeZone} synced={adapter && { name: adapter.name, fields: adapter.synced_fields }} />}
 
         <FilesCard
           attachmentUrl={attachmentUrl}

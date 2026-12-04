@@ -5,7 +5,7 @@
 import { type FetchPage, pullAll } from "../sync/pull.ts";
 import type { SyncStorage } from "../sync/storage.ts";
 import type { FeedChange, FeedPage } from "../sync/feed.ts";
-import type { MirrorStore } from "../sync/store.ts";
+import type { AdapterSummary, MirrorStore } from "../sync/store.ts";
 import type { PullResult } from "./offline.ts";
 import { isServerId } from "./server-id.ts";
 import { throttle } from "./throttle.ts";
@@ -57,6 +57,21 @@ export interface ServerInfo {
   /** The IANA zone the feed's bare dates are in and "today" is computed in. */
   timezone: string;
   capabilities: Record<string, unknown>;
+  /** /sync/info's `adapters` (SYNC-API 5.8); empty when the server sends none. */
+  adapters: readonly AdapterSummary[];
+}
+
+/** The adapters in /sync/info's answer that carry a string id and name; synced_fields keeps only strings. Anything else is dropped. */
+export function adaptersOf(v: unknown): AdapterSummary[] {
+  if (!Array.isArray(v)) return [];
+  const out: AdapterSummary[] = [];
+  for (const a of v as unknown[]) {
+    if (typeof a !== "object" || a === null) continue;
+    const { id, name, state, synced_fields } = a as Record<string, unknown>;
+    if (typeof id !== "string" || typeof name !== "string") continue;
+    out.push({ id, name, state: typeof state === "string" ? state : "off", synced_fields: Array.isArray(synced_fields) ? synced_fields.filter((f): f is string => typeof f === "string") : [] });
+  }
+  return out;
 }
 
 /** What storage saved for the loader: StoredAccount's rows, cursor and complete flag, and the server info. */
@@ -100,6 +115,8 @@ export interface Loader {
   pullAfter(): Promise<void>;
   /** Runs `fn` after each pull that succeeds: load, reload or pullAfter, whoever started it. Returns a function that stops it. */
   onPulled(fn: () => void): () => void;
+  /** Re-reads /sync/info: replaces the info, the store's adapters and the saved copy. No feed pull. Throws when the read fails. */
+  refreshInfo(): Promise<void>;
   /** What /sync/info said: the saved read until a load reads it live. */
   info(): ServerInfo | null;
   /** Today in the server's zone, as YYYY-MM-DD. */
@@ -186,10 +203,10 @@ export function parseSavedInfo(text: string | null): ServerInfo | null {
     return null;
   }
   if (typeof v !== "object" || v === null) return null;
-  const { serverId, timezone, capabilities } = v as Record<string, unknown>;
+  const { serverId, timezone, capabilities, adapters } = v as Record<string, unknown>;
   if (!isServerId(serverId) || typeof timezone !== "string" || !isZone(timezone)) return null;
   if (typeof capabilities !== "object" || capabilities === null || Array.isArray(capabilities)) return null;
-  return { serverId, timezone, capabilities: capabilities as Record<string, unknown> };
+  return { serverId, timezone, capabilities: capabilities as Record<string, unknown>, adapters: adaptersOf(adapters) };
 }
 
 /**
@@ -212,6 +229,7 @@ export function createLoader(
   let cursor: string | null = null;
   // The cursor the first load resumes from; null once used or discarded.
   let resume = saved?.complete ? saved.cursor : null;
+  store.setAdapters(info?.adapters ?? []);
   let hydrated = saved?.complete === true && saved.rows.length > 0 && store.applyPage(saved.rows);
   let reloading: Promise<void> | null = null;
   // The load in flight, until it ends.
@@ -231,7 +249,7 @@ export function createLoader(
   async function readInfo(): Promise<ServerInfo> {
     const res = await ask(api, "sync/info");
     if (!res.ok) throw new HttpAnswerError("/sync/info", res.status);
-    const body = (await readBody(res)) as { server_id?: unknown; timezone?: unknown; capabilities?: unknown };
+    const body = (await readBody(res)) as { server_id?: unknown; timezone?: unknown; capabilities?: unknown; adapters?: unknown };
     const serverId = serverIdOf(body);
     if (serverId === null) throw new Error("/sync/info has no valid server_id");
     let timezone = typeof body.timezone === "string" && isZone(body.timezone) ? body.timezone : null;
@@ -243,7 +261,7 @@ export function createLoader(
       warnedZone = true;
     }
     const capabilities = typeof body.capabilities === "object" && body.capabilities !== null ? body.capabilities : {};
-    return { serverId, timezone, capabilities: capabilities as Record<string, unknown> };
+    return { serverId, timezone, capabilities: capabilities as Record<string, unknown>, adapters: adaptersOf(body.adapters) };
   }
 
   // A pull that fails once the session has ended failed because of it: sign-out
@@ -275,13 +293,23 @@ export function createLoader(
     return reloading;
   }
 
+  async function refreshInfo(): Promise<void> {
+    info = await readInfo();
+    store.setAdapters(info.adapters);
+    await storage.setMeta(INFO_META, JSON.stringify(info)).catch((e: unknown) => {
+      if (!session.signedOut) console.warn("could not save the server info", e);
+    });
+  }
+
   return {
+    refreshInfo,
     load() {
       const run = (async () => {
         info = await readInfo().catch((e: unknown) => {
           if (!session.signedOut && !(e instanceof SignedOutError)) report?.(neverAnswered(e) ? "network" : "server");
           throw e;
         });
+        store.setAdapters(info.adapters);
         // Kept for an offline start's zone and capabilities; a failure only costs that.
         storage.setMeta(INFO_META, JSON.stringify(info)).catch((e: unknown) => {
           if (!session.signedOut) console.warn("could not save the server info", e);
