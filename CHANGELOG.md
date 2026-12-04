@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it writes and reports its state. `/sync/info` gains `capabilities.adapters` and an `adapters`
   list. See SYNC-API section 5.8.
 - Sync API: when the adapter can't answer a `remove`, the owner can remove it from the server
-  alone by sending the adapter's name as `confirm`. Tasks and lists stay.
+  alone by sending `{ "confirm": "<name>", "server_only": true }`. Tasks and lists stay.
 - Index migrations v15 to v18: adapter credentials, scope and state; task ownership and
   comments; the owning adapter on each change-log row; the enable in progress.
 - The Ninety adapter (`packages/ninety`, `packages/adapters`): syncs your Ninety to-dos, rocks and
@@ -72,6 +72,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the server alone; tasks and lists stay.
 
 ### Fixed
+- Adapters, fixes from the final review of the Ninety adapter:
+  - Removing an adapter is explicit. Sending the adapter's name as `confirm` only forwards the
+    removal; it never falls back to removing the server's side alone, whatever the adapter
+    answers. The server-only removal needs `{ "confirm": "<name>", "server_only": true }`, and the
+    web offers it only after `adapter_unavailable` or `adapter_bad_response`. A remove's preview
+    and confirm have a deadline inside the server's, and a confirm that arrives after the server
+    gave up answers `busy` and starts nothing.
+  - Removing and enabling again now creates the to-dos again: created sids and fixed mutation ids
+    carry an install id made at a fresh enable.
+  - `revoke_all_connections` sets every adapter that isn't off to `error`; enabling again needs a
+    fresh Ninety token (otherwise 422 `token_missing`).
+  - One incomplete task blocks creates and adoptions only for its own list. `backfill_failing`
+    from `GET /adapter/self` is reported as a pass error.
+  - Signing in as a different account tells every adapter to forget what it stored (its Ninety
+    token included). The server keeps a forget-pending mark per adapter until the adapter
+    confirms, refuses the owner's enable, actions and settings for it meanwhile (409
+    `invalid_state`, reason `forget_pending`; 503 when the mark can't be read), and retries on
+    both hosts' heartbeat.
+  - A stored secret that can't be opened (another `ADAPTER_SEAL_KEY`) no longer crashes: the
+    settings answer 200 with the token unset and `secrets_unreadable`, remove works, and the sync
+    stops in `error`.
+  - A tick spends at most 28 server calls, 2 for its report and 18 Ninety requests (inside the
+    free plan's 50 subrequests); a big first import finishes over several ticks. The Node host
+    allows 1000 of each.
+  - The credential header is `X-Potem-Adapter-Token` (was `X-Potem-Adapter-Credential`;
+    Cloudflare's tail redacts header names containing "token").
+  - The Ninety client refuses redirects on requests that carry the token. A broken `ADAPTERS`
+    value refuses only link values shaped like an adapter prefix, not every value with a colon.
+  - Node shutdown ends the adapter's ticks first and closes its database after the server's
+    in-flight requests; Compose's `stop_grace_period` is 40 s (shutdown takes at most 29 s).
+  - The web classifies adapter failures by error code, not HTTP status.
 - A change of a task's owner (an adapter claiming it, letting go of it, or being removed) is now logged in the change feed, so the apps and adapters see the task's new `source` without waiting for another edit (migration v21, a trigger on `task_source`).
 - Adapter settings: the owner's scope changes no longer depend on what the adapter answers. A removal the owner saves applies at once, whatever the adapter answers; an addition applies when the adapter saves (200 or 204) and only if no newer owner save came first, so saves finishing out of order can't leave an older scope. A settings `GET` after a timed-out save adds only lists the owner submitted and the adapter's values report. The adapter's own `rev` and values never choose a list (migration v20).
 - Server: a task whose steps, links and attachments Graph keeps refusing no longer holds the

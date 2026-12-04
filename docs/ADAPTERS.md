@@ -77,8 +77,10 @@ its end) as the template:
 - `server_service` is the server Worker's name. It becomes the binding `SERVER`, to the server's
   `AdapterApi` entrypoint.
 - Its one secret is `ADAPTER_SEAL_KEY`, at least 32 characters, in `.dev.vars` (a literal or an
-  `op://` reference). Rotating it means removing the adapter and setting it up again, because
-  the adapter can no longer open what it stored.
+  `op://` reference). Rotating it means removing the adapter and setting it up again: the
+  adapter can no longer open what it stored. It doesn't fail: the settings form answers as usual
+  with the token shown as not set and `secrets_unreadable: true`, the sync stops in `error`, and you
+  can paste the token again or remove the adapter (removing treats the unreadable secrets as absent).
 
 **Server deployment file.** Add `vars.ADAPTERS` and an `adapters` list, for example
 `[{ "id": "ninety", "service": "<adapter worker name>" }]`. Each entry becomes a service binding
@@ -129,7 +131,9 @@ sidebar; another app calls the routes in [SYNC-API.md](SYNC-API.md) section 5.8.
 3. Map your Ninety lists (personal to-dos, each team's to-dos and rocks, other teams' to-dos) to
    your Potem lists, or choose "New list…". Leave a list unmapped to leave it out. The lists you
    map are the adapter's scope; nothing else changes it.
-4. Save your settings, then choose Enable.
+4. Save your settings, then choose Enable. Enable needs a saved token: without one the adapter
+   answers 422 `token_missing`. After the server revokes the adapter's credential (see "Remove the
+   adapter" and the revocation note below), paste a fresh token before enabling again.
 
 The adapter checks Ninety every `poll_minutes` (5 to 1440, default 5). It imports completed
 to-dos from the last `import_completed_days` days (0 to 365, default 0).
@@ -171,14 +175,44 @@ so and stops that pass. Test token answers 422 `token_refused` in the same case.
 
 ## Remove the adapter
 
-Remove asks you to type the adapter's `name`. It first shows what it will delete, then deletes
-the tasks the adapter owns and the lists it created, in batches, and never calls Ninety. It
-keeps a task it does not own and any list it did not create or that still holds a task.
+Remove has three steps, and the app sends them in order:
 
-If the adapter cannot answer (503 `adapter_unavailable` or 502 `adapter_bad_response`), you can
-remove it from the server alone by sending the same name as `confirm`. The server then deletes
-its credential, scope, ownership rows, remembered form and state. Tasks and lists stay, and the
-adapter's own copy of its settings is not touched. The credential no longer opens anything.
+1. **Preview.** The app asks with no `confirm` and shows what removing deletes: the tasks the
+   adapter owns and the lists it created. Nothing changes.
+2. **Remove.** You type the adapter's `name`, and the app sends it as `confirm`. The adapter then
+   deletes those tasks and lists in batches and never calls Ninety. It keeps a task it does not
+   own and any list it did not create or that still holds a task. If the server had already
+   refused the adapter's credential, the answers say `credential_revoked: true` and the counts
+   are 0: the server forgot the adapter or holds it under a newer credential.
+3. **Remove from the server only.** Offered only when step 2 answered `adapter_unavailable` or
+   `adapter_bad_response`, because the adapter can't answer. The app sends `confirm` with
+   `server_only: true`, and the server alone deletes the adapter's credential, scope, ownership
+   rows, remembered form and state. Tasks and lists stay, and the adapter's own copy of its
+   settings and token is not touched. The credential no longer opens anything, and enabling
+   again needs a fresh token. A plain `confirm` is only forwarded: the server never falls back to
+   step 3 by itself, so a refusal, a `busy` answer or a wrong name can't delete the server's
+   side of an adapter that is still there.
+
+Each action has a time budget of 8 seconds on the adapter's side, inside the server's 10: a
+`confirm` that arrives after the server has given up answers `busy` and starts nothing.
+
+**Revoking every connection** (the `revoke_all_connections` tool) ends each adapter's credential
+too: adapters that aren't `off` become `error`, the credential is deleted, and settings and
+scope stay. Paste a fresh Ninety token, then enable again.
+
+**Signing in as a different Microsoft account** wipes the server's state and tells each adapter to
+forget everything it stored, its Ninety token included. The server keeps a "forget pending" mark
+per adapter until the adapter confirms, retries it before each owner request and on its heartbeat,
+and refuses every settings route and action for that adapter (409 `invalid_state`, reason
+`forget_pending`) until it has. An adapter missing from `ADAPTERS` keeps the mark.
+
+## One tick's budget
+
+A Worker has a limit on subrequests per invocation (50 on the free plan). Each tick of the Ninety
+adapter spends at most 28 calls to the server, 2 more for its closing report, and 18 requests to
+Ninety. A big first import (hundreds of to-dos) finishes over several ticks: a pass that runs out
+records `budget_exhausted`, stays `enabling` (or goes on at the next tick when `active`), and
+the next tick continues from what it saved. The Node host has no such limit and allows 1000 of each.
 
 ## What the adapter owns
 
