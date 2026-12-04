@@ -42,6 +42,8 @@ export interface AdapterStatusInfo {
   last_pass: { at: string; state: string; stopped: string | null; errors: number; blocked_lists: string[] } | null;
   removal: { done: number; total: number } | null;
   role: "admin" | "member" | null;
+  /** A stored secret couldn't be opened (another seal key, damage): paste the token again or remove the adapter. */
+  secrets_unreadable: boolean;
   /** Deletions held for the owner's confirmation; 0 when none. */
   pending_deletions: number;
   /** The dry run's records, oldest first; null unless writes is dry_run. */
@@ -130,6 +132,7 @@ function parseStatus(v: unknown): AdapterStatusInfo {
       : null,
     removal: removal ? { done: removal.done as number, total: removal.total as number } : null,
     role: s.role === "admin" || s.role === "member" ? s.role : null,
+    secrets_unreadable: s.secrets_unreadable === true,
     pending_deletions: count(s.pending_deletions),
     planned_writes: parsePlanned(s.planned_writes),
   };
