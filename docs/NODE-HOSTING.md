@@ -192,8 +192,8 @@ proxy; setting `HOST=0.0.0.0` exposes plain-HTTP OAuth and MCP traffic to your n
 
 Run it under a service manager such as systemd so that it restarts after a failure. On `SIGTERM`
 or `SIGINT`, the server stops taking requests, finishes in-flight work, and closes the database,
-within about 25 seconds. Give the service manager a stop timeout of at least 30 seconds; the
-Compose file sets `stop_grace_period: 30s`.
+within 29 seconds at the most. Give the service manager a stop timeout of at least 35 seconds;
+the Compose file sets `stop_grace_period: 40s`.
 
 ## Connect an MCP client
 

@@ -272,6 +272,34 @@ describe("adapter host", () => {
     expect(() => w.host!.db.prepare("SELECT 1").get()).toThrow();
   });
 
+  it("quiesce() ends the ticks but keeps the database open for requests still in flight; close() closes it", async () => {
+    vi.useFakeTimers();
+    const ticks: Date[] = [];
+    const w = await world(undefined, {
+      createAdapter: (d) => ({
+        // An owner's action that is still running when shutdown begins reads the store.
+        relay: async () => {
+          await d.store.getMeta("k");
+          return new Response(null, { status: 204 });
+        },
+        tick: async (now) => void ticks.push(now),
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ticks).toHaveLength(1);
+    await w.host!.quiesce();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(ticks).toHaveLength(1);
+    expect(() => w.host!.db.prepare("SELECT 1").get()).not.toThrow();
+    const r = await w.handler.adapterApi(new Request(`${ORIGIN}/api/v1/adapter/self`));
+    expect(r).toBeDefined();
+    await w.host!.close();
+    expect(() => w.host!.db.prepare("SELECT 1").get()).toThrow();
+    // Closing again, or stopping afterwards, is harmless.
+    await w.host!.close();
+    await w.host!.stop();
+  });
+
   it("the adapter database is copied by the daily backup beside the server's, under its own name and clock", async () => {
     const w = await world();
     const bdir = join(dir, "backups");

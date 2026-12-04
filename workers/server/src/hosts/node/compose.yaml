@@ -7,6 +7,6 @@ services:
     volumes: [ "mstodo-data:/data" ]
     ports: [ "127.0.0.1:8787:8787" ]   # put a TLS reverse proxy in front for anything but localhost testing
     restart: unless-stopped
-    stop_grace_period: 30s  # shutdown finishes in under 25 s; the default 10 s would SIGKILL a running sync
+    stop_grace_period: 40s  # shutdown finishes within 29 s at worst; the default 10 s would SIGKILL a running sync
     deploy: { replicas: 1 }  # one process per database; a second one refuses to start
 volumes: { mstodo-data: {} }

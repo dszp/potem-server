@@ -50,9 +50,14 @@ export interface AdapterHost {
   // The adapter's database and file, for the daily backup (db-backup.ts).
   db: DatabaseSync;
   dbPath: string;
-  // Stops the timer, cuts off a tick in progress (its Ninety requests abort
-  // and it makes no further call to the server), waits for it to settle and
-  // closes the adapter's database.
+  // Stops the timer and cuts off a tick in progress (its Ninety requests abort
+  // and it makes no further call to the server), and waits for it to settle.
+  // The database stays open: an owner's request still in flight needs it.
+  quiesce(): Promise<void>;
+  // Closes the adapter's database. After quiesce(), and after the server has
+  // finished its in-flight requests.
+  close(): Promise<void>;
+  // quiesce(), then close().
   stop(): Promise<void>;
 }
 
@@ -138,17 +143,27 @@ export function startAdapterHost(o: AdapterHostOptions): AdapterHost | null {
   (timer as { unref?: () => void }).unref?.();
   log("adapter_started", { adapter: ADAPTER_ID, db: dbPath });
 
-  let stopped = false;
-  return {
-    db,
-    dbPath,
-    async stop() {
-      if (stopped) return;
-      stopped = true;
+  let quiesced: Promise<void> | null = null;
+  let closed = false;
+  const quiesce = () =>
+    (quiesced ??= (async () => {
       clear(timer);
       stopping.abort();
       await running;
-      db.close();
+    })());
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    db.close();
+  };
+  return {
+    db,
+    dbPath,
+    quiesce,
+    close,
+    async stop() {
+      await quiesce();
+      await close();
     },
   };
 }
