@@ -289,6 +289,26 @@ describe("PUT /settings", () => {
       await h.handler.drain();
     });
 
+    it("the total deadline aborts the check's signal, so no later request starts", async () => {
+      const { n } = await world();
+      const d = n.deps();
+      let signal: AbortSignal | undefined;
+      const hang = createNinetyAdapter(
+        {
+          ...d,
+          ninety: (t, o) => {
+            signal = o?.signal;
+            return { ...d.ninety(t, o), usersByEmail: () => new Promise(() => {}) };
+          },
+        },
+        { tokenCheckTotalMs: 30 },
+      );
+      expect(signal).toBeUndefined();
+      await hang.relay(await tokenPut(hang));
+      expect(signal).toBeDefined();
+      expect(signal?.aborted).toBe(true);
+    });
+
     it("hands each Ninety request the short timeout", async () => {
       const { h, n } = await world();
       const d = n.deps();

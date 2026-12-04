@@ -25,6 +25,9 @@ export interface NinetyClientOptions {
   // included). A request that runs past it is aborted and reported as
   // network, like an unreachable server.
   timeoutMs?: number;
+  // An outside abort: every request in flight is cut off when it fires, and
+  // none starts after (reported as network, like a deadline).
+  signal?: AbortSignal;
 }
 
 export interface NinetyClient {
@@ -166,9 +169,11 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
   async function call(method: string, path: string, opts: { query?: Record<string, string>; body?: unknown; notFoundNull?: boolean } = {}): Promise<unknown> {
     // Raced as well as passed to fetch: a fetch that ignores its signal, or
     // a body read the signal doesn't reach, still ends at the deadline.
-    const signal = AbortSignal.timeout(timeoutMs);
+    if (o.signal?.aborted) throw new NinetyError("network", `Ninety ${method} ${path} was cancelled`);
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const signal = o.signal ? AbortSignal.any([deadline, o.signal]) : deadline;
     const late = new Promise<never>((_, reject) =>
-      signal.addEventListener("abort", () => reject(new NinetyError("network", `Ninety ${method} ${path} took over ${timeoutMs} ms`)), { once: true }),
+      signal.addEventListener("abort", () => reject(new NinetyError("network", `Ninety ${method} ${path} took over ${timeoutMs} ms or was cancelled`)), { once: true }),
     );
     late.catch(() => undefined);
     const res = await Promise.race([send(method, path, signal, opts.query, opts.body), late]);

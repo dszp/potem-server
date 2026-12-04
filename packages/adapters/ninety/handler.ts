@@ -250,9 +250,15 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       // The whole check, not only each request, has a deadline.
       let timer: ReturnType<typeof setTimeout> | undefined;
       const late = new Promise<{ error: "identity_unavailable" }>((r) => (timer = setTimeout(() => r({ error: "identity_unavailable" }), tokenCheckTotalMs)));
-      const checking = acceptToken(deps.ninety(token, { timeoutMs: tokenCheckTimeoutMs }), store, settings.ninety_email);
+      // The same abort goes to the client: a check that loses the race stops
+      // paging Ninety instead of running on in the background.
+      const cancel = new AbortController();
+      const checking = acceptToken(deps.ninety(token, { timeoutMs: tokenCheckTimeoutMs, signal: cancel.signal }), store, settings.ninety_email);
       checking.catch(() => undefined);
-      const found = await Promise.race([checking, late]).finally(() => clearTimeout(timer));
+      const found = await Promise.race([checking, late]).finally(() => {
+        clearTimeout(timer);
+        cancel.abort();
+      });
       if ("error" in found) {
         const e = TOKEN_ERRORS[found.error];
         return invalid([settings.ninety_email === "" && e.field === "ninety_email" ? { field: "ninety_email", message: "Enter the email you sign in to Ninety with." } : e]);

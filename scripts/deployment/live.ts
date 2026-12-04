@@ -233,6 +233,23 @@ export async function inspectLiveWorker(
         );
       }
     }
+    // Custom domains attached to it are public too. The account's domains
+    // list is what this reads; it does not see zone routes (a route on a
+    // zone that points at the Worker), which only the dashboard shows.
+    let attached: Awaited<ReturnType<CloudflareApi["listCustomDomains"]>>;
+    try {
+      attached = await api.listCustomDomains(dep.account_id);
+    } catch (e) {
+      throw couldNotVerify(dep, "domains", e);
+    }
+    const mine = attached.filter((d) => d.service === dep.worker_name).map((d) => d.hostname);
+    if (mine.length > 0) {
+      throw new DeploymentRefusal(
+        file,
+        "custom_domains",
+        `the live Worker ${dep.worker_name} has custom domains attached (${mine.join(", ")}), and an adapter has no public address; detach them in the Cloudflare dashboard, then run this again. This check lists custom domains only: it can't see zone routes, so check Domains & Routes for those too`,
+      );
+    }
   }
   if (live.found && !opts.adopt && dep.kind === "server") {
     const entries = Object.entries(dep.kv);

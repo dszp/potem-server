@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { checkSealKey } from "../at-rest";
 import { guardRelay } from "./relay-guard";
 
 const SECRET_TEXT = "tok-made-up-secret-in-an-error-message";
@@ -43,5 +44,20 @@ describe("guardRelay", () => {
     );
     expect((await guarded(new Request("https://adapter.internal/x"))).status).toBe(500);
     expect(lines).toEqual([{ event: "relay_failed", fields: { error: "unknown" } }]);
+  });
+});
+
+describe("a bad seal key", () => {
+  it("is logged as SealKeyError", async () => {
+    const lines: unknown[] = [];
+    const guarded = guardRelay(
+      async () => {
+        checkSealKey("too-short");
+        return new Response("{}");
+      },
+      (event, fields) => lines.push({ event, fields }),
+    );
+    expect((await guarded(new Request("https://adapter.internal/settings"))).status).toBe(500);
+    expect(lines).toEqual([{ event: "relay_failed", fields: { error: "SealKeyError" } }]);
   });
 });

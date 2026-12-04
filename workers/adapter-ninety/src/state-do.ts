@@ -103,14 +103,6 @@ export class DoAdapterStore implements AdapterStore {
   async wipe(): Promise<void> {
     for (const t of ["settings", "secrets", "snapshots", "meta"]) this.#sql.exec(`DELETE FROM ${t}`);
   }
-
-  // Everything held in the tables, as text, for the store contract's
-  // clear-text check.
-  dump(): string {
-    const out: Record<string, Row[]> = {};
-    for (const t of ["settings", "secrets", "snapshots", "meta"]) out[t] = this.#sql.exec<Row>(`SELECT * FROM ${t}`).toArray();
-    return JSON.stringify(out);
-  }
 }
 
 export class NinetyAdapterState extends DurableObject<AdapterEnv> {
@@ -126,7 +118,7 @@ export class NinetyAdapterState extends DurableObject<AdapterEnv> {
       store,
       potem: (credential) => createPotemApi({ send: (req) => env.SERVER.fetch(req), credential }),
       // The host never sets allowWrites; outbound.ts asks for the writing client.
-      ninety: (token, o): NinetyClient => createNinetyClient({ token, fetch: (url, init) => fetch(url, init), allowWrites: o?.allowWrites === true, ...(o?.timeoutMs ? { timeoutMs: o.timeoutMs } : {}) }),
+      ninety: (token, o): NinetyClient => createNinetyClient({ token, fetch: (url, init) => fetch(url, init), allowWrites: o?.allowWrites === true, ...(o?.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(o?.signal ? { signal: o.signal } : {}) }),
       now: () => new Date(),
       log,
     });

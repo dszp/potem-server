@@ -17,5 +17,14 @@ storeContract("Durable Object", async () => {
   const store = Object.fromEntries(
     METHODS.map((m) => [m, (...args: unknown[]) => inside((s) => (s[m] as (...a: unknown[]) => unknown)(...args))]),
   ) as unknown as AdapterStore;
-  return { store, dump: () => inside((s) => s.dump()) };
+  // Everything in the tables, as text, for the contract's clear-text check.
+  const dump = async () => {
+    await inside(() => undefined); // makes the tables
+    return runInDurableObject(stub, (_i, state) => {
+      const out: Record<string, unknown[]> = {};
+      for (const t of ["settings", "secrets", "snapshots", "meta"]) out[t] = state.storage.sql.exec(`SELECT * FROM ${t}`).toArray();
+      return JSON.stringify(out);
+    });
+  };
+  return { store, dump };
 });

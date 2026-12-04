@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { openAtRest, sealAtRest } from "./at-rest";
+import { checkSealKey, openAtRest, sealAtRest, SealKeyError } from "./at-rest";
 
 const KEY = "test-seal-key-not-real-0123456789abcdef";
 const OTHER_KEY = "test-seal-key-not-real-fedcba9876543210";
@@ -50,5 +50,21 @@ describe("sealing at rest", () => {
     for (const bad of ["v1:A", "v1:AAAAA", "v1:****", "v1:" + "A".repeat(41)]) {
       await expect(openAtRest(KEY, "ninety", "token", bad), bad).rejects.toThrow("sealed_value_unreadable");
     }
+  });
+});
+
+describe("checkSealKey", () => {
+  it("refuses a short key with a SealKeyError, so a log of the error's name says why", () => {
+    for (const bad of ["", "short", undefined as unknown as string]) {
+      try {
+        checkSealKey(bad);
+        throw new Error("expected a refusal");
+      } catch (e) {
+        expect(e).toBeInstanceOf(SealKeyError);
+        expect((e as Error).name).toBe("SealKeyError");
+        expect((e as Error).message).toBe("adapter_seal_key_invalid");
+      }
+    }
+    expect(() => checkSealKey(KEY)).not.toThrow();
   });
 });

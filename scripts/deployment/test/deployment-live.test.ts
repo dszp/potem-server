@@ -124,6 +124,27 @@ describe("checkLiveWorker", () => {
       expect(r.field).toBe("workers_dev");
     });
 
+    it("refuses a live adapter with a custom domain attached, and says zone routes aren't seen", async () => {
+      const api = stubApi({
+        getWorkerKv: async () => ({ found: true, kv: {} }),
+        getSubdomain: async () => ({ enabled: false, previews_enabled: false }),
+        listCustomDomains: async () => [{ hostname: "adapter.example.com", service: "example-alpha" }],
+      });
+      const r = await refusalOf(checkLiveWorker(api, adapter(), { adopt: false }));
+      expect(r.field).toBe("custom_domains");
+      expect(r.message).toContain("adapter.example.com");
+      expect(r.message).toMatch(/zone routes/);
+    });
+
+    it("ignores a custom domain attached to another Worker", async () => {
+      const api = stubApi({
+        getWorkerKv: async () => ({ found: true, kv: {} }),
+        getSubdomain: async () => ({ enabled: false, previews_enabled: false }),
+        listCustomDomains: async () => [{ hostname: "x.example.com", service: "other" }],
+      });
+      await expect(checkLiveWorker(api, adapter(), { adopt: false })).resolves.toBeUndefined();
+    });
+
     it("reads no subdomain for a Worker that doesn't exist yet", async () => {
       const api = stubApi({
         getSubdomain: async () => {
