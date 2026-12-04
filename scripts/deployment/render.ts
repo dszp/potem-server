@@ -18,7 +18,10 @@ export const SERVER_EXAMPLE = "workers/server/wrangler.example.jsonc";
 // The web client Worker's example, laid out the same way.
 export const WEB_EXAMPLE = "workers/web/wrangler.example.jsonc";
 
-export const exampleFor = (kind: DeploymentKind): string => (kind === "web" ? WEB_EXAMPLE : SERVER_EXAMPLE);
+// The Ninety adapter Worker's example.
+export const ADAPTER_EXAMPLE = "workers/adapter-ninety/wrangler.example.jsonc";
+
+export const exampleFor = (kind: DeploymentKind): string => (kind === "web" ? WEB_EXAMPLE : kind === "adapter" ? ADAPTER_EXAMPLE : SERVER_EXAMPLE);
 
 export function renderConfig(example: WranglerConfig, dep: DeploymentFile, opts: Opts): WranglerConfig {
   const refuse = (field: string, reason: string): never => {
@@ -29,6 +32,13 @@ export function renderConfig(example: WranglerConfig, dep: DeploymentFile, opts:
 
   out.name = dep.worker_name;
   out.account_id = dep.account_id;
+  // An adapter's two are always false (the schema refuses anything else). They
+  // are written explicitly because wrangler's default for an absent workers_dev
+  // is on when there are no routes (cli.js:167285-167292, getSubdomainValues),
+  // which would put a Worker with no routes on a public workers.dev address;
+  // an explicit false is kept (`??` doesn't replace it), and deploy then sends
+  // enabled and previews_enabled as configured (cli.js:167367-167393,
+  // subdomainDeploy).
   out.workers_dev = dep.workers_dev;
   out.preview_urls = dep.preview_urls;
 
@@ -48,10 +58,11 @@ export function renderConfig(example: WranglerConfig, dep: DeploymentFile, opts:
 
   // The deployment file is the only source of routes; one the example carries
   // would attach this Worker to somebody else's hostname.
-  if (dep.custom_domains.length > 0) {
+  if (dep.custom_domains.length > 0 && dep.kind !== "adapter") {
     out.routes = dep.custom_domains.map((pattern) => ({ pattern, custom_domain: true }));
   } else {
     delete out.routes;
+    delete out.route;
   }
 
   const kv = (out.kv_namespaces ?? []) as Binding[];
@@ -87,13 +98,21 @@ export function renderConfig(example: WranglerConfig, dep: DeploymentFile, opts:
     vars[key] = value;
   }
   if (dep.kind === "web") vars.WEB_ORIGIN = dep.base_url;
-  else vars.SERVICE_BASE_URL = dep.base_url;
-  out.vars = vars;
+  else if (dep.kind === "server") vars.SERVICE_BASE_URL = dep.base_url;
+  // An adapter has no address to publish and the example may declare no vars.
+  if (dep.kind !== "adapter" || Object.keys(vars).length > 0) out.vars = vars;
 
   // The web Worker reaches the server through a service binding when the file names one.
   if (dep.kind === "web") {
     if (dep.server_service !== undefined) out.services = [{ binding: "SERVER", service: dep.server_service }];
     else delete out.services;
+  }
+  // An adapter reaches the server's AdapterApi entrypoint (the server's second
+  // door, which takes adapter credentials) through the SERVER binding; the
+  // deployment file names the server Worker.
+  if (dep.kind === "adapter") {
+    if (dep.server_service === undefined) refuse("server_service", "required: the server Worker this adapter calls");
+    else out.services = [{ binding: "SERVER", service: dep.server_service, entrypoint: "AdapterApi" }];
   }
   // The server reaches each adapter's relay entrypoint through a service
   // binding; the deployment file is the only source of them.

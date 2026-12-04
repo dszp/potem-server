@@ -18,14 +18,16 @@ export class DeploymentRefusal extends Error {
 }
 
 // "server" is the MCP and sync server Worker; "web" is the web client Worker in
-// workers/web. A file without `kind` is a server.
-export type DeploymentKind = "server" | "web";
+// workers/web; "adapter" is an adapter Worker (workers/adapter-ninety), which has
+// no public address at all. A file without `kind` is a server.
+export type DeploymentKind = "server" | "web" | "adapter";
 
 export type DeploymentFile = {
   name: string;
   kind: DeploymentKind;
   account_id: string;
   worker_name: string;
+  // "" for an adapter, which has none.
   base_url: string;
   workers_dev: boolean;
   preview_urls: boolean;
@@ -34,7 +36,8 @@ export type DeploymentFile = {
   r2: Record<string, string | null>;
   vars: Record<string, string>;
   op_account?: string;
-  // web only: the server Worker the web Worker reaches through a service binding.
+  // web and adapter only: the server Worker this Worker reaches through a
+  // service binding (SERVER). Required for an adapter.
   server_service?: string;
   // server only: the adapter Workers this server relays settings to, each
   // through a service binding (render.ts).
@@ -131,25 +134,36 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
 
   let kind: DeploymentKind = "server";
   if ("kind" in raw) {
-    if (raw.kind !== "server" && raw.kind !== "web") refuse("kind", 'must be "server" or "web"');
+    if (raw.kind !== "server" && raw.kind !== "web" && raw.kind !== "adapter") refuse("kind", 'must be "server", "web" or "adapter"');
     kind = raw.kind as DeploymentKind;
   }
-  if (kind === "server" && "server_service" in raw) refuse("server_service", 'only valid when kind is "web"');
+  if (kind === "server" && "server_service" in raw) refuse("server_service", 'only valid when kind is "web" or "adapter"');
   if (kind !== "server" && "adapters" in raw) refuse("adapters", 'only valid when kind is "server"');
 
   const account_id = requiredString("account_id");
   if (!ACCOUNT_ID.test(account_id)) refuse("account_id", "must be 32 lowercase hex characters");
   const worker_name = requiredString("worker_name");
-  const base_url = requiredString("base_url");
-  if (!base_url.startsWith("https://")) refuse("base_url", "must be an https origin");
+  // An adapter is reached only through the server's service binding: it has no
+  // address, so none of the fields that make one is allowed.
+  let base_url = "";
+  if (kind === "adapter") {
+    if ("base_url" in raw) refuse("base_url", "an adapter has no public address; leave it out");
+  } else {
+    base_url = requiredString("base_url");
+    if (!base_url.startsWith("https://")) refuse("base_url", "must be an https origin");
+  }
   const workers_dev = requiredBoolean("workers_dev");
   const preview_urls = requiredBoolean("preview_urls");
-  // A web Worker has no KV or R2 bindings; the keys may be left out or empty.
+  if (kind === "adapter") {
+    if (workers_dev) refuse("workers_dev", "an adapter must not be public: set it to false");
+    if (preview_urls) refuse("preview_urls", "an adapter must not be public: set it to false");
+  }
+  // A web or adapter Worker has no KV or R2 bindings; the keys may be left out or empty.
   const bindingMap = <T extends string | null>(key: string, allowNull: boolean): Record<string, T> => {
     if (kind === "server") return stringMap<T>(key, required(key), allowNull);
     if (!(key in raw)) return {};
     const v = stringMap<T>(key, raw[key], allowNull);
-    if (Object.keys(v).length > 0) refuse(key, 'a web deployment has no bindings of this kind; leave it out or empty');
+    if (Object.keys(v).length > 0) refuse(key, `a ${kind} deployment has no bindings of this kind; leave it out or empty`);
     return {};
   };
   const kv = bindingMap<string>("kv", false);
@@ -162,6 +176,7 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
       refuse("custom_domains", "must be an array of non-empty hostnames");
     }
     custom_domains = v as string[];
+    if (kind === "adapter" && custom_domains.length > 0) refuse("custom_domains", "an adapter has no public address; leave it out or empty");
   }
 
   let vars: Record<string, string> = {};
@@ -200,10 +215,12 @@ export function parseDeploymentFile(text: string, file: string, name: string): D
     if (typeof v !== "string" || !DEPLOYMENT_NAME.test(v)) {
       refuse("server_service", `must be a Worker name matching ${DEPLOYMENT_NAME}`);
     }
-    // The service binding would point the web Worker at itself.
-    if (v === worker_name) refuse("server_service", "must name the server Worker, not this web Worker's worker_name");
+    // The service binding would point the Worker at itself.
+    if (v === worker_name) refuse("server_service", `must name the server Worker, not this ${kind} Worker's worker_name`);
     out.server_service = v as string;
   }
+  // The adapter calls the server only through this binding.
+  if (kind === "adapter" && !("server_service" in raw)) refuse("server_service", "required: the server Worker this adapter calls through a service binding");
   if ("adapters" in raw) {
     const v = raw.adapters;
     if (!Array.isArray(v)) return refuse("adapters", "must be an array of { id, service }");

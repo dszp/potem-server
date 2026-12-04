@@ -15,7 +15,12 @@ export const SECRET_NAMES: readonly string[] = [
 // The web client Worker has one secret: the key its session cookies are sealed with.
 const WEB_SECRET_NAMES: readonly string[] = ["WEB_SESSION_SECRET"];
 
-export const secretNames = (kind: DeploymentKind): readonly string[] => (kind === "web" ? WEB_SECRET_NAMES : SECRET_NAMES);
+// The adapter Worker has one secret: the key its stored secrets (the Ninety
+// token, the Potem credential, the sealing private key) are sealed with.
+const ADAPTER_SECRET_NAMES: readonly string[] = ["ADAPTER_SEAL_KEY"];
+
+export const secretNames = (kind: DeploymentKind): readonly string[] =>
+  kind === "web" ? WEB_SECRET_NAMES : kind === "adapter" ? ADAPTER_SECRET_NAMES : SECRET_NAMES;
 
 // Value after the first `=` on the first line that starts with `NAME=`. CRLF is
 // tolerated and one pair of matching surrounding quotes is stripped, matching

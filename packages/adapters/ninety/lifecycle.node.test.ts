@@ -403,7 +403,7 @@ describe("token warnings", () => {
     await syncPass(n.deps());
     await h.core.applyStandalone({ op: "task.update", task: createdFor(1), fields: { title: "Owner title" }, now_ms: Date.now() });
     const factory = n.factory;
-    const refusing = { ...n.deps(), ninety: (t: string, o?: { allowWrites: boolean }) => {
+    const refusing = { ...n.deps(), ninety: (t: string, o?: { allowWrites?: boolean }) => {
       const c = factory(t, o);
       return o?.allowWrites ? { ...c, updateTodo: async () => { throw new NinetyError("unauthorized", "refused", 401); } } : c;
     } };

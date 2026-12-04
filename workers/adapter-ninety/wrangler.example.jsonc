@@ -1,0 +1,46 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "potem-adapter-ninety",
+
+  // The template the Ninety adapter Worker is rendered from: a deployment with
+  // "kind": "adapter" in deployments/<name>/deployment.jsonc (gitignored) fills
+  // the account-specific values into .wrangler/deployments/<name>/rendered.json.
+  // Leave the placeholders as they are. The Worker's one secret, ADAPTER_SEAL_KEY,
+  // is pushed with `pnpm run secrets <name>`.
+  "account_id": "<your-cloudflare-account-id>",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-05-01",
+
+  // Lets the relay see the server's abort: with it, an aborted request's
+  // signal (request.signal) fires in the NinetyRelay entrypoint and in the
+  // object it forwards to, and handler.ts then doesn't start an owner's
+  // action whose request the server gave up on. Without it the signal never
+  // fires (checked with workerd 1.20261104, test/relay.test.ts). Its date
+  // isn't default at the compatibility date above.
+  "compatibility_flags": ["enable_request_signal"],
+
+  // Not reachable from the internet, on purpose: no workers.dev address, no
+  // preview URLs, no routes, and no public fetch handler (src/worker.ts). The
+  // server reaches the relay through its service binding to the NinetyRelay
+  // entrypoint, and that binding is the only way in. The deployment tool
+  // refuses an adapter file that turns any of these on.
+  "workers_dev": false,
+  "preview_urls": false,
+
+  // All adapter work runs in the one NinetyAdapterState object (its SQLite
+  // holds settings, sealed secrets and snapshots), so a tick and the owner's
+  // actions never run on two instances.
+  "durable_objects": {
+    "bindings": [{ "name": "NINETY_STATE", "class_name": "NinetyAdapterState" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["NinetyAdapterState"] }],
+
+  // The server's adapter entrypoint (workers/server/src/hosts/cloudflare/adapter-api.ts).
+  // The service name comes from the deployment file's server_service.
+  "services": [{ "binding": "SERVER", "service": "<your-server-worker-name>", "entrypoint": "AdapterApi" }],
+
+  // One tick a minute; the adapter itself honours the owner's poll_minutes.
+  "triggers": { "crons": ["* * * * *"] },
+
+  "observability": { "enabled": true }
+}

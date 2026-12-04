@@ -58,6 +58,13 @@ describe("normalizeHost", () => {
   });
 });
 
+describe("checkBaseUrl for an adapter", () => {
+  it("skips the host check: an adapter has no public host", () => {
+    const adapter = dep({ kind: "adapter", base_url: "", workers_dev: false, preview_urls: false, custom_domains: [], kv: {}, r2: {}, server_service: "example-alpha" });
+    expect(() => checkBaseUrl(adapter, "deployments/alpha/deployment.jsonc")).not.toThrow();
+  });
+});
+
 describe("checkBaseUrl", () => {
   const f = "deployments/alpha/deployment.jsonc";
   it("accepts the workers.dev host of this Worker when workers_dev is on", () => {
@@ -129,6 +136,13 @@ describe("checkBaseUrl", () => {
 describe("checkCrossFiles", () => {
   it("passes for two distinct deployments", () => {
     expect(() => checkCrossFiles(dep(), others(beta()))).not.toThrow();
+  });
+
+  it("lets two adapter deployments coexist: neither has a base_url to collide on", () => {
+    const adapter = (over: Partial<DeploymentFile>) => dep({ kind: "adapter", base_url: "", kv: {}, r2: {}, workers_dev: false, preview_urls: false, server_service: "example-alpha", ...over });
+    expect(() =>
+      checkCrossFiles(adapter({ worker_name: "example-adapter-a" }), others(adapter({ name: "beta", worker_name: "example-adapter-b" }))),
+    ).not.toThrow();
   });
 
   it("refuses a web deployment that shares a base_url with a server deployment", () => {

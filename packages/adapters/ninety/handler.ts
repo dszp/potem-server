@@ -17,7 +17,11 @@
 // start within ACTION_WAIT_MS answers 409 busy, and one whose request was
 // given up while it waited doesn't run: the server stops waiting after 10
 // seconds, and an enable or a save applied after that would hold a
-// credential or settings the server never committed.
+// credential or settings the server never committed. A save that carries a
+// token checks again after Ninety has answered, just before it commits. This
+// relies on the host handing relay the server's own abort as req.signal: the
+// Cloudflare host does through a service binding and its Durable Object when
+// the Worker sets enable_request_signal (workers/adapter-ninety).
 
 import { toBase64Url } from "../base64url";
 import { openSecret, type KeyPair, type SealedSecret } from "../seal";
@@ -46,11 +50,26 @@ export interface NinetyAdapter {
 export interface NinetyAdapterOptions {
   // How long an owner's request waits for a tick in progress; tests shorten it.
   actionWaitMs?: number;
+  // The shorter wait for a PUT /settings that carries a token, and the
+  // deadline of each Ninety request it makes; tests shorten both.
+  tokenWaitMs?: number;
+  tokenCheckTimeoutMs?: number;
+  tokenCheckTotalMs?: number;
 }
 
 // Below the server's 10 s relay deadline (core api/adapters.ts RELAY_TIMEOUT_MS),
 // leaving the action itself a few seconds.
 const ACTION_WAIT_MS = 5_000;
+// A PUT /settings that carries a token is bounded without the request's abort
+// signal, which only the Cloudflare host is known to carry. Worst case against
+// the server's 10 s deadline: 1 s waiting for the chain + opening the token
+// (local crypto, under 0.1 s) + the whole Ninety check capped at 5 s (it makes
+// several requests, a list may take several pages, so each request is also
+// capped at 3 s and a 429 retry's sleep falls inside that) + the commit (local
+// storage, under 0.1 s) = about 6.2 s, leaving nearly 4 s of margin.
+const TOKEN_WAIT_MS = 1_000;
+const TOKEN_CHECK_TIMEOUT_MS = 3_000;
+const TOKEN_CHECK_TOTAL_MS = 5_000;
 // The longest one tick spends on removal; the next tick goes on from there.
 const REMOVE_BUDGET_MS = 20_000;
 // A tick a little early still runs a due pass, so a 5-minute poll on a
@@ -68,6 +87,16 @@ interface LastPass {
   state: string;
   stopped: string | null;
   errors: number;
+}
+
+// Whether a PUT /settings body holds a sealed token; unreadable counts as no.
+function carriesToken(text: string): boolean {
+  try {
+    const b = JSON.parse(text) as { sealed_secrets?: { token?: unknown } | null };
+    return b?.sealed_secrets?.token !== undefined && b.sealed_secrets.token !== null;
+  } catch {
+    return false;
+  }
 }
 
 const answer = (status: number, body: unknown) =>
@@ -88,6 +117,9 @@ const TOKEN_ERRORS: Record<IdentityError | "token_other_user", FieldError> = {
 export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions = {}): NinetyAdapter {
   const { store } = deps;
   const actionWaitMs = o.actionWaitMs ?? ACTION_WAIT_MS;
+  const tokenWaitMs = Math.min(o.tokenWaitMs ?? TOKEN_WAIT_MS, actionWaitMs);
+  const tokenCheckTimeoutMs = o.tokenCheckTimeoutMs ?? TOKEN_CHECK_TIMEOUT_MS;
+  const tokenCheckTotalMs = o.tokenCheckTotalMs ?? TOKEN_CHECK_TOTAL_MS;
 
   // --- one thing at a time ------------------------------------------------------
 
@@ -181,7 +213,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     });
   }
 
-  async function saveForm(body: unknown): Promise<Response> {
+  async function saveForm(body: unknown, signal?: AbortSignal): Promise<Response> {
     if (!isObject(body)) return invalid([{ field: "", message: "Settings must be an object." }]);
     if ((await localState(store)) === "removing") return answer(409, { error: "invalid_state", state: "removing" });
     const { rev } = await store.getSettings();
@@ -215,12 +247,27 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     if (token !== null) {
       if (token.trim() === "") return invalid([{ field: "token", message: "Paste a Ninety API token." }]);
       // A new token must be the owner's, by the email these settings give.
-      const found = await acceptToken(deps.ninety(token), store, settings.ninety_email);
+      // The whole check, not only each request, has a deadline.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<{ error: "identity_unavailable" }>((r) => (timer = setTimeout(() => r({ error: "identity_unavailable" }), tokenCheckTotalMs)));
+      // The same abort goes to the client: a check that loses the race stops
+      // paging Ninety instead of running on in the background.
+      const cancel = new AbortController();
+      const checking = acceptToken(deps.ninety(token, { timeoutMs: tokenCheckTimeoutMs, signal: cancel.signal }), store, settings.ninety_email);
+      checking.catch(() => undefined);
+      const found = await Promise.race([checking, late]).finally(() => {
+        clearTimeout(timer);
+        cancel.abort();
+      });
       if ("error" in found) {
         const e = TOKEN_ERRORS[found.error];
         return invalid([settings.ninety_email === "" && e.field === "ninety_email" ? { field: "ninety_email", message: "Enter the email you sign in to Ninety with." } : e]);
       }
       identity = found.identity;
+      // Ninety's answer can take seconds, and the server gives up after 10:
+      // a save applied after that would leave the adapter holding settings
+      // and a token the server never committed.
+      if (signal?.aborted) return busy();
     }
     let next: number;
     try {
@@ -300,6 +347,8 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       const owner = path === "/settings" && req.method === "PUT" ? "settings" : path.startsWith("/actions/") && req.method === "POST" ? "action" : null;
       if (!owner) return answer(404, { error: "not_found" });
       const text = await req.text();
+      // A save that carries a token waits less (see TOKEN_WAIT_MS).
+      const waitMs = owner === "settings" && carriesToken(text) ? tokenWaitMs : actionWaitMs;
       const r = await exclusive(
         async () => {
           if (owner === "action") return action(path.slice("/actions/".length), req, text);
@@ -309,9 +358,9 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
           } catch {
             return invalid([{ field: "", message: "Settings must be JSON." }]);
           }
-          return saveForm(body);
+          return saveForm(body, req.signal);
         },
-        { ms: actionWaitMs, signal: req.signal },
+        { ms: waitMs, signal: req.signal },
       );
       return r ?? busy();
     },

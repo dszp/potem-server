@@ -17,8 +17,19 @@ const PREFIX = "v1:";
 // A seal key shorter than this is refused rather than used.
 export const SEAL_KEY_MIN_LENGTH = 32;
 
+// Named so a log of the error's name says why the adapter refused to work.
+export class SealKeyError extends Error {
+  constructor() {
+    super("adapter_seal_key_invalid");
+    this.name = "SealKeyError";
+  }
+}
+
+// Recovery for a rotated key: everything stored was sealed under the old one
+// and can't be opened with the new one, so remove the adapter (its stored
+// state goes with it) and set it up again.
 export function checkSealKey(sealKey: string): void {
-  if (typeof sealKey !== "string" || sealKey.length < SEAL_KEY_MIN_LENGTH) throw new Error("adapter_seal_key_invalid");
+  if (typeof sealKey !== "string" || sealKey.length < SEAL_KEY_MIN_LENGTH) throw new SealKeyError();
 }
 
 // "|" separates the parts, so neither part may hold one.

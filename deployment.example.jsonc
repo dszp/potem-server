@@ -4,7 +4,8 @@
   // Optional. "server" (the default) is the MCP and sync server; "web" is the web client Worker
   // (workers/web), which renders from workers/web/wrangler.example.jsonc instead. A web file has no
   // "kv" or "r2", sets vars.SERVER_ORIGIN (the server's https origin), and becomes vars.WEB_ORIGIN
-  // instead of vars.SERVICE_BASE_URL. Its one secret is WEB_SESSION_SECRET.
+  // instead of vars.SERVICE_BASE_URL. Its one secret is WEB_SESSION_SECRET. "adapter" is an adapter
+  // Worker with no public address at all; see the example at the end of this file.
   "kind": "server",
   // Cloudflare account ID: 32 lowercase hex characters.
   "account_id": "00000000000000000000000000000000",
@@ -33,7 +34,7 @@
     // "SYNC_SOURCE": "standalone" keeps tasks in the server's own index instead of Microsoft To Do. It takes effect
     // only on an empty index; a stored source is never changed, and a different value stops sync (/health: 503).
   },
-  // Optional, "web" only. The server Worker's name; the web Worker reaches it through a service binding named SERVER.
+  // Optional, "web" only (required for "adapter"). The server Worker's name; the web Worker reaches it through a service binding named SERVER.
   // "server_service": "potem-example",
   // Optional, "server" only. Adapter Workers this server relays the owner's adapter settings to. Each becomes a
   // service binding ADAPTER_<ID> to that Worker's entrypoint <Id>Relay (ninety → NinetyRelay). The id must also be
@@ -42,3 +43,22 @@
   // Optional. 1Password account for resolving op:// references in .dev.vars.
   "op_account": "example.1password.com"
 }
+
+// An adapter deployment (the Ninety adapter, workers/adapter-ninety) is its own file, in its own
+// deployments/<name>/ folder. It has no base_url, custom_domains, kv or r2: it is reached only
+// through the server's service binding, so workers_dev and preview_urls must both be false and the
+// tool refuses a live adapter that has either on. server_service names the server Worker it calls
+// (the server's AdapterApi entrypoint). Its one secret is ADAPTER_SEAL_KEY (at least 32 characters).
+// The server file lists it under "adapters" with the same id as in vars.ADAPTERS. First-deploy order:
+// the server without any adapter, then this Worker, then the server again with "adapters" set.
+//
+// {
+//   "kind": "adapter",
+//   "account_id": "00000000000000000000000000000000",
+//   "worker_name": "potem-example-adapter-ninety",
+//   "workers_dev": false,
+//   "preview_urls": false,
+//   "server_service": "potem-example",
+//   "op_account": "example.1password.com"
+// }
+

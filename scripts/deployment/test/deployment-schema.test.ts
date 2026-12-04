@@ -258,6 +258,63 @@ describe("parseDeploymentFile", () => {
     }
   });
 
+  describe("kind: adapter", () => {
+    // An adapter Worker has no public address: no base_url, no routes or
+    // domains, and no workers.dev or preview URL. It reaches the server through
+    // a service binding, so server_service is required.
+    const adapter = {
+      kind: "adapter",
+      account_id: ACCOUNT,
+      worker_name: "potem-adapter-ninety-test",
+      workers_dev: false,
+      preview_urls: false,
+      server_service: "potem-test",
+    };
+
+    it("accepts kind adapter, with no base_url, kv, r2 or custom domains", () => {
+      const d = parse(adapter);
+      expect(d.kind).toBe("adapter");
+      expect(d.server_service).toBe("potem-test");
+      expect(d.base_url).toBe("");
+      expect(d.custom_domains).toEqual([]);
+      expect(d.kv).toEqual({});
+      expect(d.r2).toEqual({});
+    });
+
+    it("refuses an unknown kind", () => {
+      for (const kind of ["adaptor", "Adapter", "worker", ""]) {
+        expect(refusal(() => parse({ ...adapter, kind })).field).toBe("kind");
+      }
+    });
+
+    const refusals: [string, object, string][] = [
+      ["workers_dev true", { ...adapter, workers_dev: true }, "workers_dev"],
+      ["preview_urls true", { ...adapter, preview_urls: true }, "preview_urls"],
+      ["custom_domains", { ...adapter, custom_domains: ["adapter.example.com"] }, "custom_domains"],
+      ["a base_url", { ...adapter, base_url: "https://adapter.example.com" }, "base_url"],
+      ["a missing workers_dev", { ...adapter, workers_dev: undefined }, "workers_dev"],
+      ["a missing preview_urls", { ...adapter, preview_urls: undefined }, "preview_urls"],
+      ["a missing server_service", { ...adapter, server_service: undefined }, "server_service"],
+      ["a server_service equal to worker_name", { ...adapter, server_service: "potem-adapter-ninety-test" }, "server_service"],
+      ["a server_service that is not a Worker name", { ...adapter, server_service: "Not A Name" }, "server_service"],
+      ["a kv entry", { ...adapter, kv: { OAUTH_KV: "kv-id" } }, "kv"],
+      ["an r2 entry", { ...adapter, r2: { BLOBS: null } }, "r2"],
+      ["adapters", { ...adapter, adapters: [] }, "adapters"],
+      ["SERVICE_BASE_URL in vars", { ...adapter, vars: { SERVICE_BASE_URL: "https://x.example.com" } }, "vars.SERVICE_BASE_URL"],
+    ];
+    for (const [label, input, field] of refusals) {
+      it(`refuses a public adapter: ${label}`, () => {
+        const r = refusal(() => parse(input));
+        expect(r.field).toBe(field);
+        expect(r.message).toContain(field);
+      });
+    }
+
+    it("still allows server_service on a web file and refuses it on a server file", () => {
+      expect(refusal(() => parse({ ...valid, server_service: "potem-server" })).field).toBe("server_service");
+    });
+  });
+
   it("refuses a file that is not an object", () => {
     expect(refusal(() => parseDeploymentFile("[]", "f", "t")).field).toBe("(root)");
   });

@@ -410,3 +410,24 @@ describe("request deadline", () => {
     await expect(c.teams()).rejects.toMatchObject({ name: "NinetyError", code: "network" });
   });
 });
+
+describe("an outside abort signal", () => {
+  it("aborts a request in flight and starts no later one", async () => {
+    const ac = new AbortController();
+    let fetches = 0;
+    const c = createNinetyClient({
+      token: TOKEN,
+      signal: ac.signal,
+      fetch: () => {
+        fetches++;
+        return new Promise<Response>(() => {});
+      },
+    });
+    const first = c.teams();
+    await new Promise((r) => setTimeout(r, 10));
+    ac.abort();
+    await expect(first).rejects.toMatchObject({ name: "NinetyError", code: "network" });
+    await expect(c.teams()).rejects.toMatchObject({ code: "network" });
+    expect(fetches).toBe(1);
+  });
+});

@@ -199,15 +199,57 @@ export async function inspectLiveWorker(
   // A binding the live Worker lacks is a new binding (a template addition), so it
   // is not a mismatch by itself; but at least one file binding must match live
   // exactly, otherwise this is a different Worker that happens to share the name.
-  // A web Worker has no KV bindings, so a live Worker with any is a server
-  // Worker: deploying the web client over it would replace the server. --adopt
+  // A web or adapter Worker has no KV bindings, so a live Worker with any is a
+  // server Worker: deploying one over it would replace the server. --adopt
   // doesn't override this; it exists to rebind a server's KV, not to swap kinds.
-  if (live.found && dep.kind === "web" && Object.keys(live.kv).length > 0) {
+  if (live.found && dep.kind !== "server" && Object.keys(live.kv).length > 0) {
     throw new DeploymentRefusal(
       file,
       "worker_name",
-      `the live Worker ${dep.worker_name} has KV bindings, so it is a server Worker; give the web deployment its own worker_name`,
+      `the live Worker ${dep.worker_name} has KV bindings, so it is a server Worker; give the ${dep.kind} deployment its own worker_name`,
     );
+  }
+  // An adapter has no public address. A live one on workers.dev or with
+  // preview URLs on is reachable from the internet, so every command that
+  // touches it stops here (check, dry-run, deploy and secrets all come
+  // through this function); the owner turns them off, then retries. The
+  // subdomain endpoint needs an uploaded script, hence only when found.
+  if (live.found && dep.kind === "adapter") {
+    let sub: Awaited<ReturnType<CloudflareApi["getSubdomain"]>>;
+    try {
+      sub = await api.getSubdomain(dep.account_id, dep.worker_name);
+    } catch (e) {
+      throw couldNotVerify(dep, "subdomain", e);
+    }
+    for (const [field, on, what] of [
+      ["workers_dev", sub.enabled, "its workers.dev address is on"],
+      ["preview_urls", sub.previews_enabled, "its preview URLs are on"],
+    ] as const) {
+      if (on) {
+        throw new DeploymentRefusal(
+          file,
+          field,
+          `the live Worker ${dep.worker_name} is reachable from the internet: ${what}, and an adapter has no public address; turn it off in the Cloudflare dashboard (Settings, Domains & Routes), then run this again`,
+        );
+      }
+    }
+    // Custom domains attached to it are public too. The account's domains
+    // list is what this reads; it does not see zone routes (a route on a
+    // zone that points at the Worker), which only the dashboard shows.
+    let attached: Awaited<ReturnType<CloudflareApi["listCustomDomains"]>>;
+    try {
+      attached = await api.listCustomDomains(dep.account_id);
+    } catch (e) {
+      throw couldNotVerify(dep, "domains", e);
+    }
+    const mine = attached.filter((d) => d.service === dep.worker_name).map((d) => d.hostname);
+    if (mine.length > 0) {
+      throw new DeploymentRefusal(
+        file,
+        "custom_domains",
+        `the live Worker ${dep.worker_name} has custom domains attached (${mine.join(", ")}), and an adapter has no public address; detach them in the Cloudflare dashboard, then run this again. This check lists custom domains only: it can't see zone routes, so check Domains & Routes for those too`,
+      );
+    }
   }
   if (live.found && !opts.adopt && dep.kind === "server") {
     const entries = Object.entries(dep.kv);

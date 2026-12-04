@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { defineConfig } from "vitest/config";
 import { cloudflarePool, cloudflareTest } from "@cloudflare/vitest-plugin";
 
@@ -28,6 +29,22 @@ const poolOptions = {
   },
 };
 
+// The Ninety adapter Worker (workers/adapter-ninety), on the same pool. Its
+// example config binds SERVER to a server Worker that isn't in the pool, so the
+// tests bind it to a stand-in that has an AdapterApi entrypoint and records
+// what it is sent (read back through SERVER at /__log; see
+// workers/adapter-ninety/test/_stand-in-server.ts).
+const standInServer = readFileSync(new URL("./workers/adapter-ninety/test/_stand-in-server.js", import.meta.url), "utf8");
+const adapterPoolOptions = {
+  main: "workers/adapter-ninety/src/worker.ts",
+  wrangler: { configPath: "./workers/adapter-ninety/wrangler.example.jsonc" },
+  miniflare: {
+    workers: [{ name: "stand-in-server", modules: true, script: standInServer, compatibilityDate: "2026-05-01" }],
+    serviceBindings: { SERVER: { name: "stand-in-server", entrypoint: "AdapterApi" } },
+    bindings: { ADAPTER_SEAL_KEY: "test-seal-key-not-real-0123456789abcdef-padding" },
+  },
+};
+
 const coreAlias = { "@potem/core": new URL("./packages/core", import.meta.url).pathname };
 const packageAliases = {
   ...coreAlias,
@@ -45,6 +62,15 @@ export default defineConfig({
           name: "workers",
           include: ["workers/server/test/**/*.test.ts"],
           pool: cloudflarePool(poolOptions),
+        },
+      },
+      {
+        plugins: [cloudflareTest(adapterPoolOptions)],
+        resolve: { alias: packageAliases },
+        test: {
+          name: "adapter",
+          include: ["workers/adapter-ninety/test/**/*.test.ts"],
+          pool: cloudflarePool(adapterPoolOptions),
         },
       },
       {

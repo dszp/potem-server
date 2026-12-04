@@ -98,6 +98,80 @@ describe("checkLiveWorker", () => {
     }
   });
 
+  describe("an adapter deployment", () => {
+    const adapter = (over: Partial<DeploymentFile> = {}) =>
+      dep({ kind: "adapter", base_url: "", workers_dev: false, preview_urls: false, kv: {}, r2: {}, server_service: "example-server", ...over });
+    const live = (sub: { enabled: boolean; previews_enabled: boolean }, kv: Record<string, string> = {}) =>
+      stubApi({ getWorkerKv: async () => ({ found: true, kv }), getSubdomain: async () => sub });
+
+    it("passes a live Worker with workers.dev and previews off", async () => {
+      await expect(checkLiveWorker(live({ enabled: false, previews_enabled: false }), adapter(), { adopt: false })).resolves.toBeUndefined();
+    });
+
+    it("refuses a live Worker whose workers.dev address is on", async () => {
+      const r = await refusalOf(checkLiveWorker(live({ enabled: true, previews_enabled: false }), adapter(), { adopt: false }));
+      expect(r.field).toBe("workers_dev");
+      expect(r.message).toContain("example-alpha");
+    });
+
+    it("refuses a live Worker whose preview URLs are on", async () => {
+      const r = await refusalOf(checkLiveWorker(live({ enabled: false, previews_enabled: true }), adapter(), { adopt: false }));
+      expect(r.field).toBe("preview_urls");
+    });
+
+    it("refuses with adopt as well", async () => {
+      const r = await refusalOf(checkLiveWorker(live({ enabled: true, previews_enabled: true }), adapter(), { adopt: true }));
+      expect(r.field).toBe("workers_dev");
+    });
+
+    it("refuses a live adapter with a custom domain attached, and says zone routes aren't seen", async () => {
+      const api = stubApi({
+        getWorkerKv: async () => ({ found: true, kv: {} }),
+        getSubdomain: async () => ({ enabled: false, previews_enabled: false }),
+        listCustomDomains: async () => [{ hostname: "adapter.example.com", service: "example-alpha" }],
+      });
+      const r = await refusalOf(checkLiveWorker(api, adapter(), { adopt: false }));
+      expect(r.field).toBe("custom_domains");
+      expect(r.message).toContain("adapter.example.com");
+      expect(r.message).toMatch(/zone routes/);
+    });
+
+    it("ignores a custom domain attached to another Worker", async () => {
+      const api = stubApi({
+        getWorkerKv: async () => ({ found: true, kv: {} }),
+        getSubdomain: async () => ({ enabled: false, previews_enabled: false }),
+        listCustomDomains: async () => [{ hostname: "x.example.com", service: "other" }],
+      });
+      await expect(checkLiveWorker(api, adapter(), { adopt: false })).resolves.toBeUndefined();
+    });
+
+    it("reads no subdomain for a Worker that doesn't exist yet", async () => {
+      const api = stubApi({
+        getSubdomain: async () => {
+          throw new Error("no script yet");
+        },
+      });
+      await expect(checkLiveWorker(api, adapter(), { adopt: false })).resolves.toBeUndefined();
+    });
+
+    it("refuses a live Worker with KV bindings: it is a server Worker", async () => {
+      const r = await refusalOf(checkLiveWorker(live({ enabled: false, previews_enabled: false }, { OAUTH_KV: KV_OTHER }), adapter(), { adopt: false }));
+      expect(r.field).toBe("worker_name");
+      expect(r.message).toContain("server Worker");
+    });
+
+    it("says it could not verify when the subdomain read fails", async () => {
+      const api = stubApi({
+        getWorkerKv: async () => ({ found: true, kv: {} }),
+        getSubdomain: async () => {
+          throw new Error("HTTP 500");
+        },
+      });
+      const r = await refusalOf(checkLiveWorker(api, adapter(), { adopt: false }));
+      expect(r.field).toBe("(live Worker)");
+    });
+  });
+
   it("does not refuse a binding the live Worker does not have yet", async () => {
     const api = stubApi({ getWorkerKv: async () => ({ found: true, kv: { OAUTH_KV: KV_A } }) });
     await expect(checkLiveWorker(api, dep(), { adopt: false })).resolves.toBeUndefined();
