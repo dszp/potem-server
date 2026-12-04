@@ -675,9 +675,19 @@ The design that case implies:
 The first adapter planned is the email adapter of section 5, which owns one inbox list
 and has no upstream to write back to.
 
-Open questions: whether adapter writes go through `POST /api/v1/sync/mutations` or a
-separate ingest route, and how a change the owner makes in the app reaches the source
-(two-way, or read-only into the server).
+**Status (December 2026).** Built: the first adapter, Ninety, in the repository as designed
+above except that it is not a client of the public API. Adapter writes go through
+`POST /api/v1/sync/mutations`, with an adapter credential on a second entry
+(`AdapterApi` on Cloudflare, an in-process call on Node) that the internet can't reach; the
+public `/api/v1` refuses that credential. The server owns the rules the first bullet leaves to
+the adapter: a task is the adapter's only through an ownership row, and its scope is the lists
+the owner names in the settings. An adapter runs as its own Worker (`workers/adapter-ninety`,
+deployment kind `adapter`) in the server's Cloudflare account, because the server reaches it
+through a service binding, or inside the Node process. A change the owner makes reaches Ninety
+only through the staged `writes` setting (off, dry run, chosen fields). Still open: a second
+adapter, and an adapter in another Cloudflare account or tenant, which needs an HTTP interface
+in place of the service binding. See `docs/ADAPTERS.md`.
+
 
 ## 14. Microsoft To Do as an optional, removable backend
 

@@ -306,7 +306,7 @@ Treat backups as secrets. They contain sealed Microsoft tokens and the MCP clien
 
 ## Adapters
 
-When `ADAPTERS` names `ninety`, the Ninety adapter runs inside the server process. It calls the server in process, never over the network, and syncs once a minute on its own timer. Its settings, sealed secrets and snapshots live in `ADAPTER_DB`, separate from the server's database.
+The setup, settings and staged writes are in [ADAPTERS.md](ADAPTERS.md). When `ADAPTERS` names `ninety`, the Ninety adapter runs inside the server process. It calls the server in process, never over the network, and syncs once a minute on its own timer. Its settings, sealed secrets and snapshots live in `ADAPTER_DB`, separate from the server's database.
 
 Set `ADAPTER_SEAL_KEY` to a random string of at least 32 characters and keep it with your other secrets. If you change it, the adapter can no longer open what it stored: remove the adapter from the app and set it up again. The daily database copy (see [Back up the database](#back-up-the-database)) includes `ADAPTER_DB` whenever the adapter runs and backups are on.
 

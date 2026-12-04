@@ -46,6 +46,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alone by sending the adapter's name as `confirm`. Tasks and lists stay.
 - Index migrations v15 to v18: adapter credentials, scope and state; task ownership and
   comments; the owning adapter on each change-log row; the enable in progress.
+- The Ninety adapter (`packages/ninety`, `packages/adapters`): syncs your Ninety to-dos, rocks and
+  milestones into the lists you choose, and sends edits back only when you allow it (`writes`: off,
+  dry run, or chosen fields). It runs as its own Worker (`workers/adapter-ninety`, no public
+  address, reached through service bindings) or inside the Node server process (`ADAPTER_DB`,
+  `ADAPTER_SEAL_KEY`, 60-second timer). Secrets are sealed to the adapter in the app and at rest
+  under `ADAPTER_SEAL_KEY`; `packages/adapters/seal-vector.json` is the shared test vector.
+- Deployment: `kind: "adapter"` (no `base_url`, domains, KV or R2; `workers_dev` and `preview_urls`
+  must be `false`), `adapters` on a server deployment (service bindings `ADAPTER_<ID>`), and a
+  check that the two match `ADAPTERS`.
+- Web: a source badge, "Open in <adapter>" and a comments list on a task an adapter owns; the
+  backend-for-frontend routes for adapter settings and actions; `Host.sealSecret`, which seals a
+  secret to an adapter's public key. The settings screen follows in a later release.
+- Node host: the adapter's database is copied into `BACKUP_DIR` with the server's.
+- Docs: `docs/ADAPTERS.md`, the operator guide.
+
+### Changed
+- Adapters: `revoke_all_connections` deletes adapter credentials but keeps their scope and state, so
+  re-enabling needs no new mapping.
+- Adapters: when an adapter can't answer `remove`, the owner's `confirm` with its name removes it
+  from the server alone; tasks and lists stay.
 
 ### Fixed
 - A change of a task's owner (an adapter claiming it, letting go of it, or being removed) is now logged in the change feed, so the apps and adapters see the task's new `source` without waiting for another edit (migration v21, a trigger on `task_source`).
