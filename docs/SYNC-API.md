@@ -1243,6 +1243,19 @@ only the tasks its feed carries. `GET /tasks/{sid}` answers an adapter by the sa
 is `404 not_found` for any other task. A task that isn't the adapter's and leaves its scope gets no
 deletion record in its feed.
 
+**A change of a task's owner is a change to the task.** When a task gains an owner (the
+adapter's `task.create`, or its adoption `link.update`), loses one (the adapter lets go of
+it) or changes owner, the server logs the task like any other change, so `source` in its
+feed record is current for every reader: the apps' feed shows the new `source` (an object,
+or `null` once the task has no owner) without anything else about the task changing. The
+same holds when an adapter is removed: each of its tasks is logged with `source: null`.
+Nothing is logged when nothing changed (a retried claim of the same owner). An adapter's
+feed applies its usual rules to that record: it carries the task when the task is in a
+scope list or the adapter owns it. An adapter that loses a task outside its scope lists
+therefore sees nothing further of it, which is correct because it no longer owns it; the
+record of a task still in a scope list arrives with `source: null`. A deleted task isn't
+logged again.
+
 **`list.delete`.** An adapter may delete only a list it created, and only while the
 list is synced and holds no task on the server. Otherwise the result is
 `adapter_scope`.
@@ -1307,6 +1320,16 @@ owner gets 502 `adapter_bad_response`. A field of type `list_ref` names one of t
 owner's lists. The server remembers where the form's `list_ref` fields are, to check
 the next `PUT`.
 
+The adapter's answer also carries `values` (the settings it holds). When an earlier `PUT`
+of the owner's never finished (the relay timed out, 503, after the adapter had saved), the
+server settles it here: the lists in `values` that the owner's `PUT` named join the scope.
+The unfinished `PUT` stays open, and each later `GET` adds what the adapter then reports of
+it, until every list it named is in scope, a newer `PUT` of the owner's replaces it, or the
+adapter refuses it. A list deleted or excluded since the `PUT` is dropped from it. The
+adapter's `values` can confirm lists the owner chose and can never add another.
+The app reloads the form with this `GET` after any 503, so the scope is right by the time
+the owner sees it. A `GET` with no unfinished `PUT` changes nothing.
+
 #### `PUT /api/v1/adapters/{id}/settings`
 
 The body is `{ "values": … }`, laid out as the form. Each `list_ref` value is a list
@@ -1319,10 +1342,25 @@ The body is `{ "values": … }`, laid out as the form. Each `list_ref` value is 
 | 409 | `stale_settings` | The server has no form for this adapter. The app reloads the settings with `GET` and tries again. |
 | 422 | `invalid_settings` | A `list_ref` value isn't one of the three forms, or names a list not in `list_choices`. `errors` lists `{ "field", "message" }`, with the field's path, such as `teams.42.todos`. |
 
-When the adapter saves the settings (200 or 204), the server sets the adapter's scope
-to the lists the owner's `values` name. A list the adapter created itself stays in
-scope. A change of scope answers the adapter's next pull with 410 `cursor_reset`
-(section 5.7).
+**How the scope follows the owner's save.** The scope is set by the lists the owner's
+`values` name, never by anything the adapter answers (its `rev` and `values` included).
+The server keeps its own count of the owner's saves per adapter:
+
+- **Removals take effect at once.** Before the adapter is called, every scope list that
+  the owner put there and this `PUT` doesn't name leaves the scope, whatever the adapter
+  then answers: 200, 204, 409, 422, 503 or a timeout. The app shows a removed list as
+  removed immediately.
+- **Additions take effect when the adapter saves.** A list this `PUT` names that isn't in
+  scope yet joins when the adapter answers 200 or 204 (a 204 confirms like a 200), and only
+  while this is still the owner's latest `PUT`. A newer `PUT` supersedes it, and a late
+  answer to the older one adds nothing. If the adapter refuses (409, 422, or any other
+  answer, even an unreadable one), the additions are dropped for good and no later `GET`
+  adds them. If it can't be reached or times out (503), the outcome is unknown: the additions
+  don't happen yet, and the next `GET` adds the ones the adapter's `values` report. The app shows an added list once the save answers 200 or 204,
+  or after the next `GET` following a 503.
+- A list the adapter created itself stays in scope throughout.
+- A change of scope answers the adapter's next pull with 410 `cursor_reset` (section 5.7);
+  a save that leaves the scope as it is does not.
 
 #### `POST /api/v1/adapters/{id}/actions/{action}`
 

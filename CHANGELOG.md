@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comments; the owning adapter on each change-log row; the enable in progress.
 
 ### Fixed
+- A change of a task's owner (an adapter claiming it, letting go of it, or being removed) is now logged in the change feed, so the apps and adapters see the task's new `source` without waiting for another edit (migration v21, a trigger on `task_source`).
+- Adapter settings: the owner's scope changes no longer depend on what the adapter answers. A removal the owner saves applies at once, whatever the adapter answers; an addition applies when the adapter saves (200 or 204) and only if no newer owner save came first, so saves finishing out of order can't leave an older scope. A settings `GET` after a timed-out save adds only lists the owner submitted and the adapter's values report. The adapter's own `rev` and values never choose a list (migration v20).
 - Server: a task whose steps, links and attachments Graph keeps refusing no longer holds the
   sub-resource backfill open for good. After 3 fetches in a row that Graph refuses as the task's
   own fault (a 4xx other than 401, 404, 408 and 429, such as 400, 403, 409 or 410) the scan stops

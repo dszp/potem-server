@@ -4,6 +4,7 @@ import { NinetyError } from "@potem/ninety/client";
 import type { NinetyComment, NinetyUser } from "@potem/ninety/types";
 import { MISSING_RELEASE_PASSES, syncInbound } from "./inbound";
 import { confirmDeletions } from "./gone";
+import { hashPotem } from "./snapshot";
 import type { Mutation } from "./ports";
 import { COMPANY, LIST_A, LIST_B, ME, NOW, TEAM_A, TEAM_B, createdFor, setup, settingsWith, sid, stubNinety, todo, todoId, urlOf, type Gone } from "./node-harness.test-support";
 
@@ -413,6 +414,10 @@ describe("syncInbound against the Node handler", () => {
     const after = await h.store.snapshot(`todo-${todoId(1)}`);
     expect(after).toMatchObject({ task_sid: before!.task_sid, state: "live", missing: false });
     expect(after!.counter).toBeGreaterThan(before!.counter);
+    // The settle read the adopted task itself, so the snapshot's baseline is the task as adopted
+    // even though this run's pull held the pre-adoption copy.
+    expect(after!.potem).toEqual(hashPotem(h.task(createdFor(1))!));
+    expect(after).not.toHaveProperty("missing_passes");
     await h.handler.drain();
   });
 

@@ -220,10 +220,10 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
 
     answer = () => new Response(JSON.stringify({ errors: [{ field: "poll_minutes", message: "too low" }] }), { status: 422 });
     const refused = await put({ personal: { todos: L2 } });
-    out["an adapter's 422 is relayed and changes no scope"] =
+    out["an adapter's 422 is relayed; the owner's removals apply and nothing is added"] =
       refused.status === 422 &&
       JSON.stringify((await body(refused))?.errors) === JSON.stringify([{ field: "poll_minutes", message: "too low" }]) &&
-      JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L3));
+      JSON.stringify(await scope()) === JSON.stringify(sorted(L3));
 
     seen.length = 0;
     const excluded = await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: LX } } });
@@ -235,7 +235,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     const named = await put({ unmapped_teams: { new: "" } });
     out["a list_ref that is not one of the owner's lists, or not a sid or { new }, is 422"] =
       [unknown, shape, named].every((r) => r.status === 422) && seen.length === 0;
-    out["refused PUTs change no scope"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L3));
+    out["PUTs the server refuses change no scope"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L3));
 
     // Two saves at once naming different lists, neither in scope yet: the
     // scope ends as one of them, never both.
@@ -245,7 +245,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     const putGate = new Promise<void>((r) => (releasePuts = r));
     answer = async () => {
       await putGate;
-      return Response.json({ rev: 5 });
+      return Response.json({ rev: 6 + seen.length });
     };
     // A read of the scope waits (up to 200 ms) for the other save's read, so
     // a scope update made of separate read and write calls interleaves.
@@ -287,6 +287,158 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     const stale = await put({ personal: { todos: L1 } });
     out["a PUT before any GET settings is 409 stale_settings, not forwarded"] =
       stale.status === 409 && (await errorOf(stale)) === "stale_settings" && seen.length === 0 && (await scope()).length === 0;
+  }
+
+  // -- Scope: the owner's set, never the adapter's ------------------------------------------
+  // Removals the owner asks for apply at once; additions wait for the adapter
+  // to save; nothing the adapter reports can add a list the owner didn't submit.
+  {
+    await index.deleteAdapter("example");
+    const cred = await index.mintAdapterCredential("example");
+    await index.commitAdapterCredential("example", cred.pendingHash);
+    const pull = (cursor: string | null) =>
+      h.adapterFetch(on, new Request(`${API_ORIGIN}/api/v1/sync/changes${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`, {
+        headers: { authorization: `Bearer ${cred.token}` },
+      }));
+    const cursorNow = async () => ((await (await pull(null)).json()) as { cursor: string }).cursor;
+    const getForm = (values: unknown, rev?: unknown) => {
+      answer = () => Response.json({ schema: SCHEMA, values, ...(rev === undefined ? {} : { rev }) });
+      return call("/adapters/example/settings");
+    };
+    const save = (todos: string | null, reply: () => Response | Promise<Response>, e: AppEnv = on) => {
+      answer = reply;
+      return put({ personal: { todos } }, e);
+    };
+    const is = async (...sids: string[]) => JSON.stringify(await scope()) === JSON.stringify(sorted(...sids));
+    const saved = () => Response.json({ rev: 1 });
+    const down = () => {
+      throw new Error("adapter unreachable");
+    };
+    // The adapter itself made L3: it stays whatever the owner submits.
+    await getForm({});
+    await save(L1, saved);
+    await index.markListCreatedByAdapter("example", L3);
+
+    out["a save the adapter confirms adds the owner's lists"] = await is(L1, L3);
+    await save(L2, () => new Response(null, { status: 204 }));
+    out["a 204 confirms the save like a 200"] = await is(L2, L3);
+
+    // The adapter can't widen the scope.
+    const c0 = await cursorNow();
+    await getForm({ personal: { todos: L2 }, teams: { [TEAM_A]: { todos: L1, rocks: L3 } } }, 99);
+    out["a GET naming lists the owner didn't submit doesn't widen the scope"] = (await is(L2, L3)) && (await pull(c0)).status === 200;
+    await save(L1, () => Response.json({ rev: Number.MAX_SAFE_INTEGER }));
+    await save(L2, () => Response.json({ rev: 1 }));
+    out["an adapter's huge rev can't block a later owner save"] = await is(L2, L3);
+    await getForm({ personal: { todos: L1 } }, Number.MAX_SAFE_INTEGER);
+    out["an adapter's huge rev on a GET adds nothing"] = await is(L2, L3);
+
+    // Removals apply whatever the adapter answers; additions need its 2xx.
+    for (const [name, reply] of [
+      ["a 503 from the relay", () => new Response("down", { status: 503 })],
+      ["a timeout or a refused connection", down],
+      ["a 409", () => new Response(JSON.stringify({ error: "invalid_state" }), { status: 409 })],
+      ["a 422", () => new Response(JSON.stringify({ errors: [] }), { status: 422 })],
+    ] as const) {
+      await save(L1, saved);
+      await save(L2, saved);
+      await save(L1, saved);
+      const before = await cursorNow();
+      await save(L2, reply);
+      out[`the owner's removal applies even when the adapter answers ${name}, and its addition doesn't`] =
+        (await is(L3)) && (await pull(before)).status === 410;
+    }
+
+    // A newer save supersedes an earlier one still waiting on the adapter.
+    await save(L1, saved);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    seen.length = 0;
+    const slow = save(L2, async () => {
+      await gate;
+      return Response.json({ rev: 7 });
+    });
+    for (let i = 0; i < 200 && seen.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+    const mid = await is(L3);
+    const newer = await save(null, saved);
+    const c1 = await cursorNow();
+    release();
+    await slow;
+    out["a removal applies before the adapter answers"] = mid;
+    out["a late confirmation of a superseded save adds nothing, and moves no feed"] =
+      newer.status === 200 && (await is(L3)) && (await pull(c1)).status === 200;
+
+    // The relay timed out: the next GET adds only what the owner submitted and the adapter reports.
+    await save(L1, saved);
+    await save(L2, down);
+    await getForm({ personal: { todos: L1 } });
+    out["a GET after a timed-out save adds the owner's lists the adapter reports, and only those"] = await is(L3);
+    await save(L1, saved);
+    await save(L1, down);
+    await save(L2, down);
+    const c2 = await cursorNow();
+    await getForm({ personal: { todos: L2 }, teams: { [TEAM_A]: { todos: L1 } } });
+    out["a GET after a timed-out save adds the intersection, never a list outside the owner's set"] =
+      (await is(L2, L3)) && (await pull(c2)).status === 410;
+    const c3 = await cursorNow();
+    await getForm({ personal: { todos: L2 }, teams: { [TEAM_A]: { todos: L1 } } });
+    await getForm({ personal: { todos: L2 } });
+    out["a GET with no unconfirmed save changes nothing, and moves no feed"] = (await is(L2, L3)) && (await pull(c3)).status === 200;
+
+    // A save the adapter refused stays closed: no later GET adds its lists.
+    for (const [name, reply] of [
+      ["a 422", () => new Response(JSON.stringify({ errors: [] }), { status: 422 })],
+      ["a 409", () => new Response(JSON.stringify({ error: "invalid_state" }), { status: 409 })],
+      ["an unreadable answer", () => new Response("<html>", { status: 200, headers: { "set-cookie": "a=b" } })],
+      ["a status the relay doesn't allow", () => new Response("{}", { status: 500 })],
+    ] as const) {
+      await save(L1, saved);
+      answer = reply;
+      await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+      const c = await cursorNow();
+      await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+      out[`a save the adapter refused with ${name} adds nothing on a later GET`] = (await is(L1, L3)) && (await pull(c)).status === 200;
+    }
+
+    // Lists that no longer exist or are excluded drop out of the pending set.
+    await save(L1, saved);
+    answer = down;
+    await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    await index.updateListsConfig({ overrides: { RLX: "excluded", RL2: "excluded" } } as never);
+    const c7 = await cursorNow();
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    out["a GET adds no scope row for a list excluded since the save, and moves no feed"] = (await is(L1, L3)) && (await pull(c7)).status === 200;
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    await index.updateListsConfig({ overrides: { RLX: "excluded", RL2: "todo" } } as never);
+    out["a pending set whose only missing list is dead closes"] = await is(L1, L3);
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    out["a closed set isn't revived when the list returns"] = await is(L1, L3);
+
+    // The pending set stays open while part of it is missing.
+    await save(L1, saved);
+    answer = down;
+    await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    await getForm({ personal: { todos: L1 } });
+    const partial = await is(L1, L3);
+    const c5 = await cursorNow();
+    await getForm({ personal: { todos: L1 } });
+    const repeated = (await is(L1, L3)) && (await pull(c5)).status === 200;
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2, rocks: LX } } });
+    out["a GET reporting part of the pending set adds that part and leaves the rest open"] = partial;
+    out["a repeated GET that changes nothing doesn't move the adapter's feed"] = repeated;
+    out["a later GET reporting the rest adds it, and only it"] = (await is(L1, L2, L3)) && (await pull(c5)).status === 410;
+    const c6 = await cursorNow();
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    out["once the pending set is in scope a GET changes nothing"] = (await is(L1, L2, L3)) && (await pull(c6)).status === 200;
+
+    // An owner save naming what the scope already holds changes nothing.
+    await save(L2, saved);
+    const c4 = await cursorNow();
+    await save(L2, saved);
+    out["a save that changes no scope doesn't move the adapter's feed"] = (await is(L2, L3)) && (await pull(c4)).status === 200;
+
+    await index.deleteAdapter("example");
+    out["removing the adapter forgets the pending save"] = (await index.adapterScope("example")).length === 0;
   }
 
   // -- enable -----------------------------------------------------------------------------

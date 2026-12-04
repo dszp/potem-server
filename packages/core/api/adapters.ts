@@ -256,7 +256,18 @@ export async function getAdapterSettings(env: AppEnv, caller: Caller, id: string
   }
   const index = ownerIndex(env);
   await index.rememberAdapterListRefPaths(adapter.id, paths);
-  return json({ ...body, list_choices: await index.adapterListChoices() });
+  const choices = await index.adapterListChoices();
+  // A save of the owner's that never finished (the relay timed out after the
+  // adapter saved) is settled here: the lists the form reports confirm the
+  // owner's pending set, and add nothing outside it (the server never takes
+  // its scope from the adapter).
+  const reported = new Set<string>();
+  for (const { value } of listRefValues((body as { values?: unknown }).values, paths)) {
+    const ref = readListRef(value);
+    if (ref?.kind === "sid") reported.add(ref.sid);
+  }
+  await index.repairAdapterScope(adapter.id, [...reported]);
+  return json({ ...body, list_choices: choices });
 }
 
 // PUT /api/v1/adapters/{id}/settings.
@@ -292,13 +303,18 @@ export async function putAdapterSettings(req: Request, env: AppEnv, caller: Call
   }
   if (errors.length) return json({ error: "invalid_settings", errors }, 422);
 
+  // The owner's removals apply before the adapter is asked, and stay whatever
+  // it answers. Additions wait for the adapter to save (200 or 204) and are
+  // dropped if a newer save of the owner's came first. Nothing the adapter
+  // answers, rev included, chooses a list. A list the adapter created itself
+  // stays in scope until the adapter deletes it.
+  const save = await index.beginAdapterScopeUpdate(id, [...refs]);
   const result = await callAdapter(env.adapterTransport, id, adapterRequest("/settings", req, bytes));
-  if (saved(result)) {
-    // The adapter saved the settings. Its answer carries no scope; the
-    // owner's body is the only source. A list the adapter created itself
-    // stays in scope until the adapter deletes it.
-    await index.replaceAdapterScope(id, [...refs]);
-  }
+  if (saved(result)) await index.confirmAdapterScopeUpdate(id, save);
+  // The adapter answered but refused (409, 422, an unreadable answer): its
+  // additions are dead. Only a 503 (unreachable or timed out) leaves the
+  // outcome unknown, so only that keeps the set open for the next GET.
+  else if (result.kind === "answer" || result.response.status !== 503) await index.refuseAdapterScopeUpdate(id, save);
   return answer(result);
 }
 

@@ -557,40 +557,106 @@ export class IndexCore implements TokenProvider {
     });
   }
 
-  // The owner's settings name exactly these lists (lowercased): every one
-  // joins the scope, and every scope list the owner put there that isn't
-  // named leaves it. Lists the adapter created itself stay. One transaction,
-  // so two saves at once leave one save's set, never both.
-  async replaceAdapterScope(id: string, listSids: string[]): Promise<void> {
+  // The owner's settings save, in two steps, so the adapter never chooses its
+  // own scope. The owner's list set S (lowercased) is stored with a counter the
+  // server keeps (the adapter's revision orders nothing).
+  //
+  // beginAdapterScopeUpdate runs before the adapter is called: every scope
+  // list the owner put there that S doesn't name leaves at once, whatever the
+  // adapter answers. Lists the adapter created itself stay. S then waits as
+  // the pending set, and the call returns this save's number.
+  //
+  // confirmAdapterScopeUpdate runs when the adapter saved (200 or 204): S joins
+  // the scope, but only when `rev` is still the latest save. A newer save
+  // supersedes it, its own removals having applied already.
+  //
+  // repairAdapterScope settles a save whose answer never arrived (the relay
+  // timed out): given the lists the adapter's form reports, it adds the pending
+  // set's intersection with them, and keeps the set open until all of it is in scope. What the adapter reports can only
+  // confirm owner-approved lists, never add another.
+  //
+  // Each step is one transaction; a scope change moves the adapter's feed
+  // generation (its next pull answers 410), and no change leaves it.
+  async beginAdapterScopeUpdate(id: string, listSids: string[]): Promise<number> {
     requireAdapterId(id);
     const keep = [...new Set(listSids.map((s) => s.toLowerCase()))];
-    this.#transact(() => {
+    return this.#transact(() => {
+      const prior = this.#sql.exec<{ rev: number }>("SELECT rev FROM adapter_scope_owner WHERE adapter_id = ?", id).toArray()[0]?.rev ?? 0;
+      // Time-seeded, so a number can't come back after deleteAdapter forgets the row.
+      const rev = Math.max(prior + 1, Date.now());
+      this.#sql.exec(
+        `INSERT INTO adapter_scope_owner (adapter_id, rev, pending, confirmed) VALUES (?, ?, ?, 0)
+           ON CONFLICT (adapter_id) DO UPDATE SET rev = excluded.rev, pending = excluded.pending, confirmed = 0`,
+        id,
+        rev,
+        JSON.stringify(keep),
+      );
       const before = JSON.stringify(this.#adapterScopeRows(id));
-      for (const sid of keep) {
-        this.#sql.exec(
-          "INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 0)",
-          id,
-          sid,
-        );
-      }
       const named = new Set(keep);
       for (const row of this.#adapterScopeRows(id)) {
         if (!row.created_by_adapter && !named.has(row.list_sid)) {
           this.#sql.exec("DELETE FROM adapter_scopes WHERE adapter_id = ? AND list_sid = ? AND created_by_adapter = 0", id, row.list_sid);
         }
       }
-      if (JSON.stringify(this.#adapterScopeRows(id)) !== before) this.#bumpScopeGeneration(id);
+      this.#bumpIfScopeChanged(id, before);
+      return rev;
     });
   }
 
-  async removeAdapterScope(id: string, listSids: string[]): Promise<void> {
-    this.#transact(() => {
-      const before = this.#scopeSize(id);
-      for (const sid of listSids) {
-        this.#sql.exec("DELETE FROM adapter_scopes WHERE adapter_id = ? AND list_sid = ?", id, sid.toLowerCase());
-      }
-      if (this.#scopeSize(id) !== before) this.#bumpScopeGeneration(id);
+  async confirmAdapterScopeUpdate(id: string, rev: number): Promise<boolean> {
+    return this.#transact(() => {
+      const row = this.#pendingScope(id);
+      if (!row || row.rev !== rev) return false;
+      this.#addToScope(id, row.pending);
+      this.#sql.exec("UPDATE adapter_scope_owner SET confirmed = 1 WHERE adapter_id = ?", id);
+      return true;
     });
+  }
+
+  async repairAdapterScope(id: string, reported: string[]): Promise<boolean> {
+    return this.#transact(() => {
+      const row = this.#pendingScope(id);
+      if (!row || row.confirmed) return false;
+      const seen = new Set(reported.map((s) => s.toLowerCase()));
+      // A list deleted or excluded since the save is dropped from the set: it
+      // gets no scope row, and it doesn't hold the set open.
+      const live = new Set(this.adapterListChoices().map((c) => c.sid));
+      const target = row.pending.filter((sid) => live.has(sid));
+      this.#addToScope(id, target.filter((sid) => seen.has(sid)));
+      // The set stays open until every list in it is in scope, a newer owner
+      // save replaces it, or the adapter refuses it.
+      const inScope = new Set(this.#adapterScopeRows(id).map((r) => r.list_sid));
+      if (target.every((sid) => inScope.has(sid))) {
+        this.#sql.exec("UPDATE adapter_scope_owner SET confirmed = 1 WHERE adapter_id = ?", id);
+      }
+      return true;
+    });
+  }
+
+  // The adapter answered this save with a refusal (or garbage): its additions
+  // are dead, and no later GET may revive them. Only the latest save closes.
+  async refuseAdapterScopeUpdate(id: string, rev: number): Promise<boolean> {
+    this.#sql.exec("UPDATE adapter_scope_owner SET confirmed = 1 WHERE adapter_id = ? AND rev = ?", id, rev);
+    return true;
+  }
+
+  #pendingScope(id: string): { rev: number; pending: string[]; confirmed: boolean } | null {
+    const r = this.#sql
+      .exec<{ rev: number; pending: string; confirmed: number }>("SELECT rev, pending, confirmed FROM adapter_scope_owner WHERE adapter_id = ?", id)
+      .toArray()[0];
+    return r ? { rev: r.rev, pending: JSON.parse(r.pending) as string[], confirmed: r.confirmed === 1 } : null;
+  }
+
+  #addToScope(id: string, sids: string[]): void {
+    const before = JSON.stringify(this.#adapterScopeRows(id));
+    for (const sid of sids) {
+      this.#sql.exec("INSERT OR IGNORE INTO adapter_scopes (adapter_id, list_sid, created_by_adapter) VALUES (?, ?, 0)", id, sid);
+    }
+    this.#bumpIfScopeChanged(id, before);
+  }
+
+  #bumpIfScopeChanged(id: string, before: string): void {
+    if (JSON.stringify(this.#adapterScopeRows(id)) !== before) this.#bumpScopeGeneration(id);
   }
 
   #scopeSize(id: string): number {
@@ -836,7 +902,7 @@ export class IndexCore implements TokenProvider {
   async deleteAdapter(id: string): Promise<void> {
     await this.#state.delete(`${ADAPTER_LIST_REFS_KEY}${id}`);
     this.#transact(() => {
-      for (const table of ["adapter_credentials", "adapter_scopes", "adapter_state", "task_source"]) {
+      for (const table of ["adapter_credentials", "adapter_scopes", "adapter_scope_owner", "adapter_state", "task_source"]) {
         this.#sql.exec(`DELETE FROM ${table} WHERE adapter_id = ?`, id);
       }
       // Its deletion records stop naming it, so an adapter enabled again
@@ -934,6 +1000,9 @@ export class IndexCore implements TokenProvider {
       if (mine) return mine.adapter_id === adapterId && mine.external_id === externalId ? "ok" : "owned";
       if (this.#externalIdTaken(adapterId, externalId)) return "duplicate";
       this.#sql.exec("INSERT INTO task_source (task_sid, adapter_id, external_id) VALUES (?, ?, ?)", sid, adapterId, externalId);
+      // The v21 trigger has just logged the task, stamped with this adapter.
+      // The retag stays for the rows it doesn't write: a task with no `tasks`
+      // row (a logged deletion) is skipped by the trigger.
       // A row logged before the claim (an adopted task) belongs to it now.
       this.#sql.exec("UPDATE sync_log SET adapter_id = ? WHERE kind = 'task' AND sid = ?", adapterId, sid);
       return "ok";

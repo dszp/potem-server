@@ -859,6 +859,49 @@ const MIGRATIONS: Migration[] = [
       if (!cols.includes("checklist_fail_count")) sql.exec("ALTER TABLE tasks ADD COLUMN checklist_fail_count INTEGER NOT NULL DEFAULT 0");
     },
   },
+  {
+    version: 20,
+    apply: (sql) => {
+      // The owner's latest settings save for an adapter: a counter the server
+      // keeps (the adapter's own revision is never used to order anything), and
+      // the lists that save named, which join the scope only once the adapter
+      // confirms it (IndexCore.beginAdapterScopeUpdate). `confirmed` is 1 once
+      // they have joined. No row means no save yet.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS adapter_scope_owner (
+          adapter_id TEXT PRIMARY KEY,
+          rev        INTEGER NOT NULL,
+          pending    TEXT NOT NULL,
+          confirmed  INTEGER NOT NULL DEFAULT 0
+        )
+      `);
+    },
+  },
+  {
+    version: 21,
+    apply: (sql) => {
+      // A change to a task's task_source row is a change to the task: its feed
+      // record carries `source`. The same statement shape as the other task
+      // triggers (delete the task's log row, insert a new one). sync_log's own
+      // trigger (v17) stamps adapter_id from task_source, so after a delete the
+      // log row names no adapter. Only a live task is logged; a deleted task
+      // stays as logged. comments, prior_status and body_unreadable are not part of
+      // the ownership change (comments log through setTaskSourceComments).
+      const NOW = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+      const live = (r: string) => `(SELECT m.sid FROM entity_map m JOIN tasks t ON t.task_id = m.graph_id
+          WHERE m.kind = 'task' AND m.sid = ${r}.task_sid)`;
+      const listSid = (r: string) => `(SELECT sid FROM entity_map WHERE kind = 'list' AND graph_id =
+          (SELECT t.list_id FROM entity_map m JOIN tasks t ON t.task_id = m.graph_id WHERE m.kind = 'task' AND m.sid = ${r}.task_sid))`;
+      const log = (r: string) => `
+        DELETE FROM sync_log WHERE kind = 'task' AND sid = ${live(r)};
+        INSERT INTO sync_log (kind, sid, deleted, list_sid, at_ms)
+          SELECT 'task', ${live(r)}, 0, ${listSid(r)}, ${NOW} WHERE ${live(r)} IS NOT NULL;`;
+      sql.exec(`CREATE TRIGGER IF NOT EXISTS task_source_sync_ai AFTER INSERT ON task_source BEGIN ${log("new")} END`);
+      sql.exec(`CREATE TRIGGER IF NOT EXISTS task_source_sync_ad AFTER DELETE ON task_source BEGIN ${log("old")} END`);
+      sql.exec(`CREATE TRIGGER IF NOT EXISTS task_source_sync_au AFTER UPDATE OF adapter_id, external_id ON task_source
+        WHEN old.adapter_id IS NOT new.adapter_id OR old.external_id IS NOT new.external_id BEGIN ${log("new")} END`);
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in
