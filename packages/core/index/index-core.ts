@@ -572,7 +572,7 @@ export class IndexCore implements TokenProvider {
   //
   // repairAdapterScope settles a save whose answer never arrived (the relay
   // timed out): given the lists the adapter's form reports, it adds the pending
-  // set's intersection with them, once. What the adapter reports can only
+  // set's intersection with them, and keeps the set open until all of it is in scope. What the adapter reports can only
   // confirm owner-approved lists, never add another.
   //
   // Each step is one transaction; a scope change moves the adapter's feed
@@ -619,7 +619,12 @@ export class IndexCore implements TokenProvider {
       if (!row || row.confirmed) return false;
       const seen = new Set(reported.map((s) => s.toLowerCase()));
       this.#addToScope(id, row.pending.filter((sid) => seen.has(sid)));
-      this.#sql.exec("UPDATE adapter_scope_owner SET confirmed = 1 WHERE adapter_id = ?", id);
+      // The set stays open until every list in it is in scope (or a newer
+      // owner save replaces it), so a later GET can still add the rest.
+      const inScope = new Set(this.#adapterScopeRows(id).map((r) => r.list_sid));
+      if (row.pending.every((sid) => inScope.has(sid))) {
+        this.#sql.exec("UPDATE adapter_scope_owner SET confirmed = 1 WHERE adapter_id = ?", id);
+      }
       return true;
     });
   }

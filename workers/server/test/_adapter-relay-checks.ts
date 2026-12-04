@@ -385,7 +385,25 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     await getForm({ personal: { todos: L2 } });
     out["a GET with no unconfirmed save changes nothing, and moves no feed"] = (await is(L2, L3)) && (await pull(c3)).status === 200;
 
+    // The pending set stays open while part of it is missing.
+    await save(L1, saved);
+    answer = down;
+    await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    await getForm({ personal: { todos: L1 } });
+    const partial = await is(L1, L3);
+    const c5 = await cursorNow();
+    await getForm({ personal: { todos: L1 } });
+    const repeated = (await is(L1, L3)) && (await pull(c5)).status === 200;
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2, rocks: LX } } });
+    out["a GET reporting part of the pending set adds that part and leaves the rest open"] = partial;
+    out["a repeated GET that changes nothing doesn't move the adapter's feed"] = repeated;
+    out["a later GET reporting the rest adds it, and only it"] = (await is(L1, L2, L3)) && (await pull(c5)).status === 410;
+    const c6 = await cursorNow();
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    out["once the pending set is in scope a GET changes nothing"] = (await is(L1, L2, L3)) && (await pull(c6)).status === 200;
+
     // An owner save naming what the scope already holds changes nothing.
+    await save(L2, saved);
     const c4 = await cursorNow();
     await save(L2, saved);
     out["a save that changes no scope doesn't move the adapter's feed"] = (await is(L2, L3)) && (await pull(c4)).status === 200;
