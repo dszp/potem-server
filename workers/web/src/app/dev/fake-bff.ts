@@ -117,6 +117,22 @@ function showcase(today: string): FeedChange[] {
       links: [{ id: "ln-1", url: "https://example.com/ticket/42", title: "Ticket 42", app: "Example Desk", external_id: null }],
       attachments: [{ id: "att-1", name: "agenda.txt", size: 325, content_type: "text/plain" }],
     }),
+    task("showcase-owned", `${today}T00:01:00.0000000Z`, {
+      title: "Review the example quarterly goals",
+      due: day(2),
+      links: [
+        { id: "ln-own", url: "https://ninety.example.com/todos/1001", title: "Ninety to-do", app: "Ninety", external_id: "ninety:1001" },
+        { id: "ln-own-2", url: "https://example.com/ticket/9", title: "Ticket 9", app: "Example Desk", external_id: null },
+      ],
+      source: {
+        adapter: "ninety", external_id: "1001", url: "https://ninety.example.com/todos/1001", name: "Ninety.io",
+        comments: [
+          { author: "Sam Example", at: `${day(-2)}T14:00:00Z`, edited_at: null, text: "Numbers are in https://example.com/goals. Please check." },
+          { author: "Alex Example", at: `${day(-1)}T09:30:00Z`, edited_at: `${day(-1)}T09:45:00Z`, text: "<b>Looks right</b> to me." },
+        ],
+        comments_dropped: 0, body_unreadable: false,
+      },
+    }),
     task("showcase-2", key(58), {
       title: "A note that tries to run script",
       due: day(-1),

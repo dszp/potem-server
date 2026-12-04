@@ -2,7 +2,7 @@ import { type ReactNode, memo } from "react";
 import { bodyText } from "../../sync/plain-text.ts";
 import type { MirrorStore, MirrorTask } from "../../sync/store.ts";
 import type { Edits } from "../edits.ts";
-import { dateLabel, instantLabel, splitListName } from "../model.ts";
+import { dateLabel, instantLabel, plainLinks, splitListName } from "../model.ts";
 import type { Route } from "../route.ts";
 import { useStoreKey } from "../use-store.ts";
 import {
@@ -18,6 +18,7 @@ import {
   SunIcon,
 } from "./icons.tsx";
 import { RouteLink } from "./RouteLink.tsx";
+import { SourceBadge } from "./SourceCard.tsx";
 
 /** What a row's circle and star do. The app passes its one Edits, so the prop never changes. */
 export type RowEdits = Pick<Edits, "setCompleted" | "setImportant">;
@@ -155,10 +156,13 @@ export function TaskCard({
       </span>,
     );
   }
-  if (t.links.length > 0) {
+  // An owned task's badge stands for its mark link only; any other link keeps its chip.
+  if (t.source !== null) parts.push(<SourceBadge key="source" source={t.source} />);
+  const link = plainLinks(t)[0];
+  if (link !== undefined) {
     parts.push(
       <span key="link">
-        <LinkIcon /> {t.links[0]!.app ?? "Link"}
+        <LinkIcon /> {link.app ?? "Link"}
       </span>,
     );
   }

@@ -6,7 +6,7 @@
 // CompletedGrouping.swift, Recurrence.swift, ListName.swift) and
 // docs/SYNC-API.md sections 4.2, 4.10 and 10.4.
 
-import type { FeedTask, SmartList } from "../sync/feed.ts";
+import type { FeedLink, FeedSource, FeedTask, SmartList } from "../sync/feed.ts";
 import type { Op } from "../sync/mutation.ts";
 import { compareSidebarOrder as sidebarOrder, orderedSteps } from "../sync/order-key.ts";
 import { bodyText } from "../sync/plain-text.ts";
@@ -690,6 +690,31 @@ export function safeHref(url: string | null): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The link that carries the task's adapter mark (`<adapter>:<external_id>`),
+ * or undefined: only a task the server says an adapter owns has one, so a
+ * link that merely looks like a mark stays an ordinary link.
+ */
+export function markLink(t: Pick<FeedTask, "links" | "source">): FeedLink | undefined {
+  const s = t.source;
+  if (s === null) return undefined;
+  // Several links can share the mark; the one at the source's URL is the mark.
+  const marked = t.links.filter((l) => l.external_id === `${s.adapter}:${s.external_id}`);
+  return marked.find((l) => l.url === s.url) ?? marked[0];
+}
+
+/** The task's links without the mark link, which the source badge stands for. */
+export function plainLinks(t: Pick<FeedTask, "links" | "source">): FeedLink[] {
+  const mark = markLink(t);
+  return mark === undefined ? t.links : t.links.filter((l) => l !== mark);
+}
+
+/** Where "Open in <adapter>" goes: the source's URL when it is http or https, else null. */
+export function sourceOpenUrl(source: Pick<FeedSource, "url">): string | null {
+  const href = safeHref(source.url);
+  return href !== null && !href.startsWith("mailto:") ? href : null;
 }
 
 export type TextPart = { text: string; href?: string };

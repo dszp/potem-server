@@ -951,3 +951,9 @@ dialog.name-prompt .confirm-buttons { margin-top: 16px; }
 
 /* The line under a disabled file control or the files: why it can't be used now. */
 .hint { margin: 4px 0 0; color: var(--text-2); }
+
+.source-badge { display: inline-flex; align-items: center; gap: 4px; max-width: 16ch; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-comments { list-style: none; margin: 0; padding: 0; }
+.source-comments li { padding: 8px 0; border-top: 1px solid var(--separator); }
+.comment-head { margin: 0 0 2px; }
+.comment-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

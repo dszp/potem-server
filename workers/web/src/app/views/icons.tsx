@@ -191,3 +191,20 @@ export const GripIcon = (p: P) => (
     <circle cx="15" cy="18" r="1.5" stroke="none" />
   </Svg>
 );
+
+/** The icon for a task source with no icon of its own. */
+export const PlugIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4" />
+  </Svg>
+);
+export const NinetyIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M6.5 19V5l11 14V5" />
+  </Svg>
+);
+
+const ADAPTER_ICONS = new Map<string, (p: P) => ReactNode>([["ninety", NinetyIcon]]);
+
+/** The icon for an adapter's id (`source.adapter`): its own when the app has one, else PlugIcon. */
+export const adapterIcon = (key: string): ((p: P) => ReactNode) => ADAPTER_ICONS.get(key) ?? PlugIcon;
