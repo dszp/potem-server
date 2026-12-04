@@ -25,6 +25,9 @@ export interface NinetyClientOptions {
   // included). A request that runs past it is aborted and reported as
   // network, like an unreachable server.
   timeoutMs?: number;
+  // Called before every request, the 429 retry included; a throw from it
+  // ends the request before fetch is reached (a host's call budget).
+  beforeRequest?: () => void;
   // An outside abort: every request in flight is cut off when it fires, and
   // none starts after (reported as network, like a deadline).
   signal?: AbortSignal;
@@ -151,6 +154,7 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
     }
     const url = `${base}${path}${qs}`;
     if (new URL(url).origin !== origin) throw new NinetyError("bad_request", `Ninety ${method} ${path} resolves outside the pinned origin`);
+    o.beforeRequest?.();
     let res: Response;
     try {
       res = await o.fetch(url, init);

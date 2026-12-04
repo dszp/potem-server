@@ -472,6 +472,20 @@ describe("POST /actions", () => {
   });
 });
 
+describe("the tick and a pass cut short by its budget", () => {
+  it("an active adapter whose last pass ran out of budget goes on at the next tick, not at the poll time", async () => {
+    const { h, n } = await world(Array.from({ length: 40 }, (_, i) => todo(i + 1)));
+    await n.enabled("active");
+    const a = createNinetyAdapter({ ...n.deps(), budget: { potem: 4, ninety: 1000, reserve: 2 } });
+    await a.tick(NOW);
+    expect(JSON.parse((await h.store.getMeta("last_pass"))!).errors).toBeGreaterThan(0);
+    const before = h.requests.length;
+    await a.tick(at(MIN));
+    expect(h.requests.length).toBeGreaterThan(before);
+    await h.handler.drain();
+  });
+});
+
 describe("the tick", () => {
   it("tick moves enabling to active", async () => {
     const { h, n } = await world();

@@ -1,6 +1,7 @@
 // The Ninety adapter inside the Node process (hosts/node/adapter-host.ts):
 // started only when ADAPTERS names it, reached by the server's relay in
 // process, calling Potem through the adapter door and never the network.
+import { DEFAULT_BUDGET } from "@potem/adapters/ninety/budget";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,6 +114,25 @@ describe("adapter host", () => {
     expect(self).toBeDefined();
     // A credential the server doesn't know is refused by the same door.
     await expect(deps.potem("pad_not-a-real-credential").info()).rejects.toBeInstanceOf(Error);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("passes a larger call budget than the free-plan default, and the client's request hook", async () => {
+    const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchSpy);
+    let deps!: AdapterDeps;
+    await world(undefined, {
+      createAdapter: (d) => {
+        deps = d;
+        return { relay: async () => new Response(null, { status: 204 }), tick: async () => {} } satisfies NinetyAdapter;
+      },
+    });
+    expect(deps.budget).toBeDefined();
+    expect(deps.budget!.potem).toBeGreaterThan(DEFAULT_BUDGET.potem);
+    expect(deps.budget!.ninety).toBeGreaterThan(DEFAULT_BUDGET.ninety);
+    // The hook reaches the real client: a throw from it ends the request before fetch.
+    const client = deps.ninety("tok", { beforeRequest: () => { throw new Error("budget"); } });
+    await expect(client.teams()).rejects.toThrow("budget");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 

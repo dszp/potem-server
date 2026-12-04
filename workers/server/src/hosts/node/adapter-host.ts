@@ -4,6 +4,7 @@
 // socket reaches), the server's settings relay reaches it through the
 // in-process transport, and its own 60-second timer drives the sync tick (the
 // 15-minute heartbeat is the server's, not this).
+import type { BudgetLimits } from "@potem/adapters/ninety/budget";
 import { parseAdapters, AdaptersConfigError } from "@potem/core/adapters/registry";
 import { log as hostLog } from "@potem/core/log";
 import type { NinetyClient } from "@potem/ninety/client";
@@ -21,6 +22,8 @@ import type { AdapterRelay } from "./adapter-transport";
 
 export const ADAPTER_ID = "ninety";
 export const TICK_MS = 60_000;
+// What one tick may spend (adapters/ninety/budget.ts); not limited by a platform here, only bounded.
+export const NODE_BUDGET: BudgetLimits = { potem: 1000, ninety: 1000, reserve: 2 };
 
 // Beside the server's database and named after it, so two servers in one
 // directory don't share an adapter database.
@@ -101,10 +104,13 @@ export function startAdapterHost(o: AdapterHostOptions): AdapterHost | null {
         fetch: (url, init) => fetch(url, init),
         allowWrites: opts?.allowWrites === true,
         ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts?.beforeRequest ? { beforeRequest: opts.beforeRequest } : {}),
         signal: opts?.signal ? AbortSignal.any([opts.signal, stopping.signal]) : stopping.signal,
       }),
     now: o.now ?? (() => new Date()),
     log,
+    // A process has no subrequest limit: a big import finishes in few ticks.
+    budget: NODE_BUDGET,
     name: entry.name,
   });
 

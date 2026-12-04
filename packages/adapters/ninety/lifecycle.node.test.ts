@@ -413,6 +413,63 @@ describe("remove, then enable again", () => {
   });
 });
 
+describe("a tick's call budget", () => {
+  const counted = (h: Awaited<ReturnType<typeof setup>>, n: ReturnType<typeof ninetyWorld>, budget: { potem: number; ninety: number; reserve: number }) => {
+    const calls = { n: 0 };
+    const deps = {
+      ...n.deps(),
+      budget,
+      potem: (credential: string) =>
+        createPotemApi({ origin: ORIGIN, credential, send: (req: Request) => ((calls.n += new URL(req.url).pathname === "/api/v1/adapter/self" && req.method === "POST" ? 0 : 1), h.handler.adapterApi(req)) }),
+    };
+    return { deps, calls };
+  };
+
+  it("a big first import finishes over several passes, none past its share, with no duplicates", async () => {
+    const h = await setup({ scope: [LIST_A, LIST_B] });
+    const todos = Array.from({ length: 60 }, (_, i) => todo(i + 1));
+    const n = ninetyWorld(h, todos);
+    await n.enabled("enabling");
+    const { deps, calls } = counted(h, n, { potem: 4, ninety: 1000, reserve: 2 });
+    const stopped: string[][] = [];
+    for (let pass = 0; pass < 40; pass++) {
+      calls.n = 0;
+      const r = await syncPass(deps);
+      // The pass's own calls, the closing report excluded, stay inside the share.
+      expect(calls.n, `pass ${pass}`).toBeLessThanOrEqual(4 + 2);
+      stopped.push(r.inbound?.errors ?? []);
+      if (r.state === "active") break;
+    }
+    expect(await localState(h.store)).toBe("active");
+    expect(stopped.length).toBeGreaterThan(2);
+    expect(stopped[0]).toContain("budget_exhausted");
+    expect(stopped.at(-1)).not.toContain("budget_exhausted");
+    const feed = await h.core.syncChanges({ scope: "all" });
+    if (!feed.ok) throw new Error("feed");
+    const titles = feed.page.changes.flatMap((c) => (c.kind === "task" && !c.deleted ? [(c.data as { title: string }).title] : []));
+    expect(titles).toHaveLength(60);
+    expect(new Set(titles).size).toBe(60);
+    await h.handler.drain();
+  });
+
+  it("the Ninety side is cut off by the same budget, through the client's hook", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, [todo(1)]);
+    await n.enabled("enabling");
+    const seen: (() => void)[] = [];
+    const deps = { ...n.deps(), budget: { potem: 50, ninety: 3, reserve: 0 }, ninety: ((t: string, o?: { beforeRequest?: () => void }) => (o?.beforeRequest && seen.push(o.beforeRequest), n.factory(t, o))) as typeof n.factory };
+    await syncPass(deps);
+    const spend = seen[0];
+    expect(spend).toBeTypeOf("function");
+    // Three requests, then the fourth is refused.
+    spend();
+    spend();
+    spend();
+    expect(spend).toThrow("budget_exhausted_ninety");
+    await h.handler.drain();
+  });
+});
+
 describe("the state report", () => {
   it("a re-enable after a server-only removal reports active again", async () => {
     const { h, n } = await active();

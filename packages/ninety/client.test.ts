@@ -431,3 +431,27 @@ describe("an outside abort signal", () => {
     expect(fetches).toBe(1);
   });
 });
+
+describe("beforeRequest", () => {
+  it("runs before every fetch, the 429 retry included, and a throw from it stops the request", async () => {
+    let calls = 0;
+    let fetched = 0;
+    const c = createNinetyClient({
+      token: "tok",
+      baseUrl: "https://api.public.ninety.io/v1",
+      sleep: async () => undefined,
+      beforeRequest: () => {
+        if (++calls > 2) throw new Error("budget");
+      },
+      fetch: async () => {
+        fetched++;
+        return fetched === 1 ? json({}, 429) : json({ items: [] });
+      },
+    });
+    await c.teams().catch(() => undefined);
+    expect(calls).toBe(2);
+    expect(fetched).toBe(2);
+    await expect(c.teams()).rejects.toThrow("budget");
+    expect(fetched).toBe(2);
+  });
+});

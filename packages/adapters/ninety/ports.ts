@@ -2,6 +2,7 @@
 // adapter Worker, the Node process) implements these; the adapter's own code
 // reaches Potem and its storage only through them.
 
+import type { BudgetLimits } from "./budget";
 import type { NinetyClient } from "@potem/ninety/client";
 import type { AdapterStateName } from "@potem/core/adapters/registry";
 import type { FeedComment, FeedList, FeedPage, FeedStep, FeedTask } from "@potem/core/index/feed-types";
@@ -66,7 +67,9 @@ export interface Snapshot {
 // (allowWrites set); the hosts pass the option through and never set it.
 // timeoutMs is each request's deadline (the client's default when absent);
 // signal cancels every request, in flight or later.
-export type NinetyFactory = (token: string, o?: { allowWrites?: boolean; timeoutMs?: number; signal?: AbortSignal }) => NinetyClient;
+// beforeRequest runs before each request the client makes (the host passes it
+// to createNinetyClient): the tick's call budget (budget.ts).
+export type NinetyFactory = (token: string, o?: { allowWrites?: boolean; timeoutMs?: number; signal?: AbortSignal; beforeRequest?: () => void }) => NinetyClient;
 
 // Structured log lines: ids, counts and codes, never titles or text.
 export type Logger = (event: string, fields: Record<string, unknown>) => void;
@@ -79,6 +82,8 @@ export interface AdapterDeps {
   ninety: NinetyFactory;
   now: () => Date;
   log: Logger;
+  // What one tick may spend (budget.ts); DEFAULT_BUDGET when the host passes none.
+  budget?: BudgetLimits;
   // The adapter's name as ADAPTERS gives it, which remove's confirm must
   // equal; "Ninety.io" when the host doesn't pass one.
   name?: string;

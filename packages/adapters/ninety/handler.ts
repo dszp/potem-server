@@ -88,6 +88,9 @@ const REMOVE_BUDGET_MS = 20_000;
 // 1-minute tick isn't pushed to 6 by the tick's own jitter.
 const DUE_SLACK_MS = 10_000;
 const LAST_PASS_META = "last_pass";
+// "1" while the last pass ran out of its call budget (budget.ts): the next
+// tick goes on at once instead of waiting out poll_minutes.
+const MORE_META = "pass_more";
 // Named for Cloudflare, whose tail redaction covers header names that contain "token".
 const CREDENTIAL_HEADER = "x-potem-adapter-token";
 const ACTIONS: readonly LifecycleAction[] = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"];
@@ -366,17 +369,20 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
 
   async function pass(d: AdapterDeps, now: Date): Promise<void> {
     let last: LastPass = { at: now.toISOString(), state: "error", stopped: "exception", errors: 0, blocked_lists: [] };
+    let more = false;
     try {
       const r = await syncPass(d);
       last = { at: now.toISOString(), state: r.state, stopped: r.stopped ?? null, errors: (r.inbound?.errors.length ?? 0) + (r.outbound?.errors.length ?? 0), blocked_lists: r.inbound?.blocked_lists ?? [] };
+      more = [...(r.inbound?.errors ?? []), ...(r.outbound?.errors ?? [])].includes("budget_exhausted");
     } finally {
       await store.putMeta(LAST_PASS_META, JSON.stringify(last));
+      await store.putMeta(MORE_META, more ? "1" : "");
     }
   }
 
   async function due(now: Date): Promise<boolean> {
     const raw = await store.getMeta(LAST_PASS_META);
-    if (!raw) return true;
+    if (!raw || (await store.getMeta(MORE_META)) === "1") return true;
     const { poll_minutes } = (await store.getSettings()).settings;
     return now.getTime() - Date.parse((JSON.parse(raw) as LastPass).at) >= poll_minutes * 60_000 - DUE_SLACK_MS;
   }

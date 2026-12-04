@@ -44,6 +44,7 @@ import type { NinetyComment, NinetyUser } from "@potem/ninety/types";
 import { Feed, type MirrorTask } from "./feed";
 import { deleteGone } from "./gone";
 import { checkTickIdentity, readOwnTodos } from "./identity";
+import { BudgetExhausted } from "./budget";
 import { ADAPTER, adoptId, createId, createdSid, installSalt, pendingKey, rejectionsKey, snapMutationId, uuidFrom } from "./ids";
 import { todoUpstream, type Upstream } from "./mapping";
 import { htmlToText } from "./markdown";
@@ -1020,7 +1021,10 @@ export async function syncInbound(d: InboundDeps): Promise<InboundReport> {
     await run.run();
   } catch (e) {
     // The credential no longer opens anything: stop here, never retry in a loop.
-    if (e instanceof CredentialRevoked) {
+    if (e instanceof BudgetExhausted) {
+      // The tick's share of calls is spent (budget.ts): the rest waits for the next tick.
+      run.report.errors.push("budget_exhausted");
+    } else if (e instanceof CredentialRevoked) {
       run.report.errors.push("credential_revoked");
       run.report.stopped = "credential_revoked";
     } else if (e instanceof PotemError) {

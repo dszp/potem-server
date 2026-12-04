@@ -33,7 +33,8 @@ import { IDENTITY_META } from "./identity";
 import { ADAPTER, INSTALL_ID_META, STATE_META } from "./ids";
 import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
 import { DRY_RUN_DONE_META, syncOutbound, WRITES_GEN_META, writesGen, type OutboundResult } from "./outbound";
-import { UnreadableSecret, type AdapterDeps, type AdapterStateName, type AdapterStore, type ListRef, type Mutation, type NinetySettings, type PotemApi, type SecretName, type Writes } from "./ports";
+import { BudgetExhausted, budgetedPotem, CallBudget, DEFAULT_BUDGET } from "./budget";
+import { UnreadableSecret, type NinetyFactory, type AdapterDeps, type AdapterStateName, type AdapterStore, type ListRef, type Mutation, type NinetySettings, type PotemApi, type SecretName, type Writes } from "./ports";
 import { CredentialRevoked, PotemError } from "./potem-api";
 import { errorCode, outcome } from "./results";
 
@@ -256,7 +257,12 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   }
   const potem = d.potem(credential);
   const now = d.now();
-  const inbound = await syncInbound({ potem, ninety: d.ninety(token), store, now });
+  // One tick's share of calls (budget.ts). The pass works on `capped`;
+  // the closing report and warning use the plain `potem`, kept in reserve.
+  const budget = new CallBudget(d.budget ?? DEFAULT_BUDGET);
+  const capped = budgetedPotem(potem, budget);
+  const ninety: NinetyFactory = (t, o) => d.ninety(t, { ...o, beforeRequest: () => budget.spendNinety() });
+  const inbound = await syncInbound({ potem: capped, ninety: ninety(token), store, now });
   for (const o of inbound.overwritten) {
     const [snapshot, field] = o.split(":");
     d.log("inbound_overwrote_owner_edit", { snapshot, field });
@@ -265,7 +271,7 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   // Inbound runs first, so a field both sides changed takes Ninety's value
   // there (reported as overwritten); outbound sees a conflict only when
   // Ninety changed between the two reads.
-  const outbound = await syncOutbound({ store, potem, ninety: d.ninety, token, now, log: d.log });
+  const outbound = await syncOutbound({ store, potem: capped, ninety, token, now, log: d.log });
   if (outbound.stopped) return stop(d, potem, token, outbound.stopped, { inbound, outbound });
   // The first clean pass after an enable makes the adapter active: the
   // server's enable leaves it enabling until this report. A pass with any
