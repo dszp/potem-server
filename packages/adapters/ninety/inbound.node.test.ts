@@ -87,8 +87,36 @@ describe("syncInbound against the Node handler", () => {
     expect(h.task(stray)?.subresources_complete).toBe(false);
     const r = await h.run([todo(1), todo(2, { teamId: TEAM_B })]);
     expect(r.blocked_lists).toEqual([LIST_A]);
-    expect(r.created).toBe(0);
-    expect(h.ops().filter((m) => m.op === "task.create" || m.op === "link.update")).toEqual([]);
+    // Only the blocked list waits: the other list's to-do is created.
+    expect(r.created).toBe(1);
+    const creates = h.ops().filter((m) => m.op === "task.create" || m.op === "link.update");
+    expect(creates.map((m) => (m.fields as { list_id?: string }).list_id)).toEqual([LIST_B]);
+    expect(await h.tasksIn(LIST_A)).toHaveLength(1);
+    await h.handler.drain();
+  });
+
+  it("one incomplete task blocks only its own list, and a later run creates the rest once it is read", async () => {
+    const h = await setup();
+    const stray = sid(10);
+    await h.core.applyStandalone({ op: "task.create", sid: stray, list: LIST_A, fields: { title: "Links not read yet" }, order: "2026-12-01T00:00:00Z", now_ms: NOW.getTime() });
+    h.db.prepare("UPDATE tasks SET checklist_synced_at = NULL WHERE task_id = ?").run(stray);
+    const todos = [todo(1), todo(2), todo(3, { teamId: TEAM_B }), todo(4, { teamId: TEAM_B })];
+    expect((await h.run(todos)).created).toBe(2);
+    h.db.prepare("UPDATE tasks SET checklist_synced_at = 1 WHERE task_id = ?").run(stray);
+    const again = await h.run(todos);
+    expect(again.created).toBe(2);
+    expect(again.blocked_lists).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("names a backfill the server keeps failing, without holding anything back", async () => {
+    const h = await setup();
+    h.potem.info = async () => ({ sub_resources: true, backfill_remaining: 0, backfill_failing: 2 });
+    const r = await h.run([todo(1)]);
+    expect(r.created).toBe(1);
+    expect(r.errors).toContain("backfill_failing");
+    h.potem.info = async () => ({ sub_resources: true, backfill_remaining: 0, backfill_failing: 0 });
+    expect((await h.run([todo(1)])).errors).not.toContain("backfill_failing");
     await h.handler.drain();
   });
 

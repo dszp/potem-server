@@ -250,6 +250,12 @@ describe("saving", () => {
     }
   });
 
+  it("words a forget_pending refusal", () => {
+    const f = failureOf(409, { error: "invalid_state", reason: "forget_pending", state: "error" });
+    expect(f).toMatchObject({ reason: "invalid_state" });
+    expect(f.message).toMatch(/account change/);
+  });
+
   it("classifies a failure by the adapter's code, not the status", () => {
     expect(failureOf(503, { error: "adapter_unavailable", retry: true })).toMatchObject({ reason: "unavailable" });
     expect(failureOf(502, { error: "adapter_bad_response" })).toMatchObject({ reason: "bad_answer" });

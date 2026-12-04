@@ -205,7 +205,7 @@ export async function settingsContext(store: AdapterStore): Promise<{ dryRunComp
 
 // Inbound errors that don't keep an enable from finishing: each describes the
 // server, not the pass, and can last for good.
-const NON_BLOCKING: ReadonlySet<string> = new Set(["sub_resources_unavailable"]);
+const NON_BLOCKING: ReadonlySet<string> = new Set(["sub_resources_unavailable", "backfill_failing"]);
 
 // ran false: the state doesn't sync (paused, error, off, removing).
 export interface SyncPassResult {

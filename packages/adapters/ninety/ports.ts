@@ -18,7 +18,7 @@ export interface PotemApi {
   mutate(batch: Mutation[]): Promise<MutationResult[]>;
   task(sid: string): Promise<FeedTask | null>;
   // From GET /adapter/self.
-  info(): Promise<{ sub_resources: boolean; backfill_remaining: number }>;
+  info(): Promise<{ sub_resources: boolean; backfill_remaining: number; backfill_failing?: number }>;
   reportSelf(s: { state: AdapterStateName; synced_fields: string[]; removed?: boolean }): Promise<void>;
 }
 

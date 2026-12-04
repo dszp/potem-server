@@ -179,8 +179,12 @@ class InboundRun {
   private done = new Set<string>();
   private newLists = new Map<string, string>();
   private names: Map<string, string> | null = null;
-  // No creates or adoptions this run (blockLists).
-  private createsBlocked = true;
+  // The scope lists whose creates and adoptions wait this run (blockLists); a
+  // to-do bound for any other list goes on.
+  private blocked = new Set<string>();
+  // No creates or adoptions anywhere: the server reads no sub-resources, or
+  // has backfill the feed doesn't show (any list could hold such a task).
+  private globalBlock = true;
   private settings!: NinetySettings;
   private settingsRev = 0;
   // The install id (ids.ts): salts every sid and fixed mutation id.
@@ -469,7 +473,7 @@ class InboundRun {
   // #runChecklistScanBatch; the same filter as backfillRemaining in
   // core index/change-feed.ts). A task waiting there would block its list
   // for good.
-  private blockLists(prepared: Prepared[], info: { sub_resources: boolean; backfill_remaining: number }): void {
+  private blockLists(prepared: Prepared[], info: { sub_resources: boolean; backfill_remaining: number; backfill_failing?: number }): void {
     const blocked = new Set<string>();
     let waiting = 0;
     for (const t of Object.values(this.mirror.tasks)) {
@@ -483,11 +487,15 @@ class InboundRun {
     // sight, and any list could hold it.
     const unseen = info.backfill_remaining > waiting;
     if (!info.sub_resources) this.report.errors.push("sub_resources_unavailable");
+    // Tasks Graph keeps refusing: they hold nothing back (the server counts
+    // them out of the backfill), but the owner should be able to see them.
+    if ((info.backfill_failing ?? 0) > 0) this.report.errors.push("backfill_failing");
     if (unseen) this.report.errors.push("backfill_pending");
     if (!info.sub_resources || unseen) {
       for (const p of prepared) if (typeof p.target === "string") blocked.add(p.target);
     }
-    this.createsBlocked = blocked.size > 0 || !info.sub_resources || unseen;
+    this.blocked = blocked;
+    this.globalBlock = !info.sub_resources || unseen;
     this.report.blocked_lists = [...blocked].sort();
   }
 
@@ -706,7 +714,7 @@ class InboundRun {
 
   private async planNew(p: Prepared): Promise<Item | null> {
     if (p.archived || typeof p.target !== "string") return null;
-    if (this.createsBlocked) return null;
+    if (this.globalBlock || this.blocked.has(p.target)) return null;
     if (p.step) return this.planNewStep(p);
     const candidates = p.url ? (this.byUrl.get(p.url) ?? []) : [];
     if (candidates.length > 1) return this.leave(p.snapId, "ambiguous_adoption");

@@ -44,6 +44,15 @@ describe("ids", () => {
   });
 });
 
+describe("createPotemApi info", () => {
+  const info = (b: unknown) => createPotemApi({ credential: "pad_x", send: async () => Response.json(b) }).info();
+  it("reads backfill_failing, and takes a missing or malformed count as none", async () => {
+    expect(await info({ sub_resources: true, backfill_remaining: 0, backfill_failing: 3 })).toEqual({ sub_resources: true, backfill_remaining: 0, backfill_failing: 3 });
+    expect((await info({ sub_resources: true, backfill_remaining: 0 })).backfill_failing).toBe(0);
+    expect((await info({ sub_resources: true, backfill_remaining: 0, backfill_failing: "x" })).backfill_failing).toBe(0);
+  });
+});
+
 describe("createPotemApi", () => {
   const api = (status: number, body: unknown = {}) =>
     createPotemApi({ credential: "pad_x", send: async () => new Response(JSON.stringify(body), { status }) });
@@ -66,7 +75,7 @@ describe("createPotemApi", () => {
   });
 
   it("reads a malformed backfill count as work left", async () => {
-    expect(await api(200, { sub_resources: true }).info()).toEqual({ sub_resources: true, backfill_remaining: 1 });
+    expect(await api(200, { sub_resources: true }).info()).toEqual({ sub_resources: true, backfill_remaining: 1, backfill_failing: 0 });
   });
 
   it("sends the credential and asks for every task", async () => {

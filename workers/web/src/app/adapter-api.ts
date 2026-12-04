@@ -54,6 +54,9 @@ export function failureOf(status: number, body: unknown): Failure {
   const error = isObject(body) && typeof body.error === "string" ? body.error : null;
   const fail = (reason: FailureReason, message: string): Failure => ({ ok: false, reason, message, status, body });
   if (status === 409 && error === "busy") return fail("busy", BUSY);
+  if (status === 409 && error === "invalid_state" && isObject(body) && body.reason === "forget_pending") {
+    return fail("invalid_state", "The adapter is still being cleared after an account change. Try again shortly.");
+  }
   if (status === 409 && error === "invalid_state") {
     const state = isObject(body) && typeof body.state === "string" ? body.state : null;
     if (state === "enabling") return fail("invalid_state", "The adapter is still starting. Try again shortly.");
