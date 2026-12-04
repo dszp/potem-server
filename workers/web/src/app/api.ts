@@ -20,14 +20,14 @@ import type { SessionClient } from "./session.ts";
  */
 export type BffFetch = (
   path: string,
-  init?: { signal?: AbortSignal; method?: "POST"; body?: string | Blob; contentType?: string },
+  init?: { signal?: AbortSignal; method?: "POST" | "PUT"; body?: string | Blob; contentType?: string },
 ) => Promise<Response>;
 
 function requestInit(init: Parameters<BffFetch>[1]): RequestInit | undefined {
   const out: RequestInit = {};
   if (init?.signal) out.signal = init.signal;
-  if (init?.method === "POST") {
-    out.method = "POST";
+  if (init?.method === "POST" || init?.method === "PUT") {
+    out.method = init.method;
     out.headers = { "x-potem": "1", "content-type": init.contentType ?? "application/json" };
     if (init.body !== undefined) out.body = init.body;
   }

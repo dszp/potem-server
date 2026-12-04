@@ -52,7 +52,7 @@ export function noAnswer(e: unknown): unknown {
  */
 export type ApiFetch = (
   path: string,
-  init?: { signal?: AbortSignal; method?: "POST"; body?: string },
+  init?: { signal?: AbortSignal; method?: "POST" | "PUT"; body?: string },
 ) => Promise<Response>;
 
 export interface Transport {

@@ -65,6 +65,15 @@ const MUTATIONS_PATH = "sync/mutations";
  * server would refuse is refused here before it is read in full.
  */
 const MUTATIONS_MAX_BYTES = 256 * 1024;
+/**
+ * The owner-side adapter routes (SYNC-API §5.8), after /api/v1/. The id is an
+ * adapter id as ADAPTERS spells it; the actions are the six the server names
+ * (any other it answers 404). A body past ADAPTERS_MAX_BYTES is refused here
+ * before it is read, as the server's own limit would.
+ */
+const ADAPTER_ID = /^[a-z][a-z0-9_]{1,31}$/;
+const ADAPTER_ACTIONS = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"];
+const ADAPTERS_MAX_BYTES = 64 * 1024;
 /** The upload path, after /api/v1/. Its GET sibling, attachments/{id}, is a read. */
 const UPLOAD_PATH = "attachments";
 /**
@@ -112,7 +121,8 @@ async function sessionCookie(s: Sealer, session: Session, cfg: BffConfig): Promi
  */
 export type ApiRoute =
   | { path: string; method: "GET"; kind: "read" }
-  | { path: string; method: "POST"; kind: "mutations" | "upload" };
+  | { path: string; method: "POST"; kind: "mutations" | "upload" }
+  | { path: string; methods: readonly ("GET" | "PUT" | "POST")[]; kind: "adapters"; badName?: true };
 
 /**
  * The /api/v1 path for the part of a /bff/api/ path after the prefix, still
@@ -126,6 +136,16 @@ export function apiRoute(raw: string): ApiRoute | null {
   if (raw.split("/").some((segment) => segment === "")) return null;
   if (raw === MUTATIONS_PATH) return { path: `/api/v1/${raw}`, method: "POST", kind: "mutations" };
   if (raw === UPLOAD_PATH) return { path: `/api/v1/${raw}`, method: "POST", kind: "upload" };
+  const path = `/api/v1/${raw}`;
+  if (raw === "adapters") return { path, methods: ["GET"], kind: "adapters" };
+  // The shape decides the route; a malformed id or action in it is a 400
+  // (badName), not an unknown path.
+  const adapter = /^adapters\/([^/]+)\/(settings|actions\/([^/]+))$/.exec(raw);
+  if (adapter) {
+    const methods = adapter[2] === "settings" ? (["GET", "PUT"] as const) : (["POST"] as const);
+    const ok = ADAPTER_ID.test(adapter[1]) && (adapter[3] === undefined || ADAPTER_ACTIONS.includes(adapter[3]));
+    return { path, methods, kind: "adapters", ...(ok ? {} : { badName: true as const }) };
+  }
   return READ_PATHS.some((re) => re.test(raw)) ? { path: `/api/v1/${raw}`, method: "GET", kind: "read" } : null;
 }
 
@@ -257,7 +277,9 @@ export async function handleApi(req: Request, cfg: BffConfig): Promise<Response>
   const url = new URL(req.url);
   const route = url.pathname.startsWith(API_PREFIX) ? apiRoute(url.pathname.slice(API_PREFIX.length)) : null;
   if (!route) return jsonResponse({ error: "not_found" }, 404);
-  if (req.method !== route.method) return jsonResponse({ error: "method_not_allowed" }, 405, [], { allow: route.method });
+  if (route.kind === "adapters" && route.badName) return badRequest();
+  const allowed = "methods" in route ? route.methods : [route.method];
+  if (!allowed.some((m) => m === req.method)) return jsonResponse({ error: "method_not_allowed" }, 405, [], { allow: allowed.join(", ") });
   switch (route.kind) {
     case "read":
       return getRead(req, cfg, route.path + url.search);
@@ -265,6 +287,8 @@ export async function handleApi(req: Request, cfg: BffConfig): Promise<Response>
       return postMutations(req, cfg, route.path);
     case "upload":
       return postUpload(req, cfg, route.path, url.searchParams);
+    case "adapters":
+      return adapters(req, cfg, route.path);
   }
 }
 
@@ -419,6 +443,54 @@ async function postUpload(req: Request, cfg: BffConfig, target: string, params: 
   const init = { method: "POST", headers, body: req.body, duplex: "half" } as RequestInit;
   return writeResult(await callUpstream(req, cfg, `${target}?${query}`, init));
 }
+
+/**
+ * The adapter routes (§5.8). A GET goes straight upstream; a PUT or POST runs
+ * the mutations checks in the same order (CSRF, media type, declared length,
+ * session, then the capped read) and forwards the exact bytes (none for an empty body). An action may
+ * carry no body, so the media type is checked only when one is sent.
+ *
+ * Unlike the other writes, the answer keeps Retry-After: the server's 503
+ * adapter_unavailable carries `Retry-After: 30` and the settings screen
+ * schedules its retry from it, when it is whole seconds on a 503 or 429. 409, 422 and 502 pass through with their JSON
+ * bodies; a 401 or redirect is still replaced, and Set-Cookie is never kept.
+ */
+async function adapters(req: Request, cfg: BffConfig, target: string): Promise<Response> {
+  let init: RequestInit;
+  if (req.method === "GET") {
+    const headers = await authorize(req, cfg);
+    if (headers instanceof Response) return headers;
+    init = { method: "GET", headers };
+  } else {
+    if (!csrfOk(req, cfg)) return jsonResponse({ error: "forbidden" }, 403);
+    const media = req.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+    if (req.body !== null && media !== "application/json") return jsonResponse({ error: "unsupported_media_type" }, 415);
+    if (Number(req.headers.get("content-length") ?? 0) > ADAPTERS_MAX_BYTES) return adaptersTooLarge();
+    const headers = await authorize(req, cfg);
+    if (headers instanceof Response) return headers;
+    const body = await readCapped(req.body, ADAPTERS_MAX_BYTES);
+    if (!body) return adaptersTooLarge();
+    // A bodiless action goes on bodiless, as the server's relay does.
+    if (body.byteLength > 0) headers.set("content-type", "application/json");
+    init = { method: req.method, headers, ...(body.byteLength > 0 ? { body } : {}) };
+  }
+  const { res, replaced } = await callUpstream(req, cfg, target, init);
+  if (replaced) return replaced;
+  const out = new Headers();
+  // A 204 has no body and so no type to keep.
+  if (res.status !== 204) {
+    const type = res.headers.get("content-type");
+    if (type !== null) out.set("content-type", type);
+    keepType(out, ["application/json"]);
+  }
+  const retryAfter = res.headers.get("retry-after");
+  // Only the seconds form, only where the server sets it (503 adapter_unavailable)
+  // or a platform limit might (429); anything else is the page's to ignore.
+  if (retryAfter !== null && (res.status === 503 || res.status === 429) && /^\d{1,5}$/.test(retryAfter)) out.set("retry-after", retryAfter);
+  return new Response(res.body, { status: res.status, headers: out });
+}
+
+const adaptersTooLarge = () => jsonResponse({ error: "body_too_large", max: ADAPTERS_MAX_BYTES }, 413);
 
 const badRequest = () => jsonResponse({ error: "bad_request" }, 400);
 
