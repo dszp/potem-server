@@ -502,9 +502,10 @@ describe("runSyncCycle checklist backfill scan (ENABLE_CHECKLIST_CACHE on in tes
     expect(items[0].display_name).toBe("waiting on acme reply");
   });
 
-  it("gives up on a task whose fetch fails 3 times in a row, and logs it once", async () => {
+  // Four cycles against a task whose sub-resource fetch always answers `status`.
+  const failingFetchRun = async (name: string, status: number, headers: Record<string, string> = {}) => {
     await signIn();
-    const stub = named("checklist-give-up");
+    const stub = named(name);
     let fetches = 0;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = String(input);
@@ -518,7 +519,7 @@ describe("runSyncCycle checklist backfill scan (ENABLE_CHECKLIST_CACHE on in tes
         );
       if (u.includes("/tasks/TKF?$expand=checklistItems,linkedResources") && m === "GET") {
         fetches++;
-        return Response.json({ error: { code: "Forbidden", message: "no" } }, { status: 403 });
+        return Response.json({ error: { code: "Err", message: "no" } }, { status, headers });
       }
       if (u.endsWith("/subscriptions")) return Response.json({ value: [] }, { status: 200 });
       if (u.includes("substrate.office.com")) return Response.json({ value: [] }, { status: 200 });
@@ -529,10 +530,27 @@ describe("runSyncCycle checklist backfill scan (ENABLE_CHECKLIST_CACHE on in tes
     for (let i = 0; i < 4; i++) await stub.runSyncCycle();
     const gaveUp = warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('"checklist_scan_task_given_up"'));
     warn.mockRestore();
+    return { fetches, gaveUp };
+  };
+
+  it("gives up on a task whose fetch fails 3 times in a row with a 403, and logs it once", async () => {
+    const { fetches, gaveUp } = await failingFetchRun("checklist-give-up", 403);
     expect(fetches).toBe(3);
     expect(gaveUp).toHaveLength(1);
     expect(gaveUp[0]).toContain('"task_id":"TKF"');
   });
+
+  for (const [label, status, headers] of [
+    ["a 404", 404, {}],
+    ["a 503", 503, {}],
+    ["a 429", 429, { "retry-after": "0" }],
+  ] as const) {
+    it(`never gives up on a task because of ${label} (retried every cycle)`, async () => {
+      const { fetches, gaveUp } = await failingFetchRun(`checklist-keep-${status}`, status, { ...headers });
+      expect(gaveUp).toHaveLength(0);
+      expect(fetches).toBeGreaterThanOrEqual(4);
+    });
+  }
 
   it("a 410 re-baseline sweeps the checklist rows of tasks it no longer returns (no orphans)", async () => {
     await signIn();

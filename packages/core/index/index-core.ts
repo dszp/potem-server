@@ -55,6 +55,7 @@ import { parseSyncSource, type SyncSource } from "./sync-source";
 import {
   backfillCounts,
   CHECKLIST_SCAN_MAX_FAILURES,
+  countsAgainstTask,
   bareDate,
   appSettingsData, changesSince, currentCursor, taskBySid, taskSids, themeImageData,
   type AdapterNames, type FeedResult, type FeedThemeImage, type ImageStyle, type SmartList, type SmartListTheme,
@@ -145,6 +146,12 @@ const UPSERT_TASK_SQL = (() => {
   // write response has none, and must not erase what the scan found.
   const updates = TASK_COLUMNS.filter((c) => c !== "task_id")
     .map((c) => (c === "has_checklist" ? `${c}=COALESCE(excluded.${c}, tasks.${c})` : `${c}=excluded.${c}`))
+    .concat(
+      // A changed modified_at (a delta row, or a write-through the delta row
+      // later matches) makes a task the scan gave up on due again. Every
+      // Graph-mode task write reaches this statement.
+      "checklist_fail_count=CASE WHEN excluded.modified_at IS NOT tasks.modified_at THEN 0 ELSE tasks.checklist_fail_count END",
+    )
     .join(", ");
   // The WHERE keeps an older copy from overwriting a newer one: a delta page
   // fetched before an MCP write-through landed must not revert it (the write's
@@ -4600,10 +4607,10 @@ export class IndexCore implements TokenProvider {
         errored += 1;
         const msg = e instanceof Error ? e.message : String(e);
         // Leave the marker NULL (retried next cycle); do NOT touch the task's
-        // synced columns. A 404 isn't counted: the next delta removal resolves
-        // it. Any other failure counts toward giving up on the task.
+        // synced columns. Only a failure that points at the task counts toward
+        // giving up on it (countsAgainstTask).
         log.warn("checklist_scan_task_failed", { task_id, list_id, error: msg });
-        if (!(e instanceof GraphError && e.status === 404)) {
+        if (countsAgainstTask(e)) {
           const r = this.recordChecklistScanFailure(task_id);
           if (r.gave_up) log.warn("checklist_scan_task_given_up", { task_id, list_id, failures: r.failures });
         }

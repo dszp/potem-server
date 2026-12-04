@@ -13,6 +13,7 @@ import type {
   SmartList, ImageStyle, SmartListTheme, FeedAppSettings, FeedKind, FeedChange, FeedResult, FeedComment, FeedSource,
 } from "./feed-types";
 import { SMART_LISTS } from "./feed-types";
+import { GraphError } from "../graph/client";
 
 export type {
   FeedScope, FeedStep, FeedLink, FeedAttachment, FeedTask, FeedList, FeedListGroup, FeedThemeImage,
@@ -398,11 +399,21 @@ export function appSettingsData(sql: SqlDb): FeedAppSettings {
 // good; the switch to standalone still waits for both to be zero.
 export const CHECKLIST_SCAN_MAX_FAILURES = 3;
 
+// Only a Graph refusal that points at the task itself counts toward giving up:
+// a short outage (5xx, 429, network, re-auth, claims) must never give up on a
+// backfill's worth of tasks. 401 is the token's, 404 resolves on the next delta
+// removal, 408 is a timeout.
+export function countsAgainstTask(e: unknown): boolean {
+  return e instanceof GraphError && e.status >= 400 && e.status < 500 && ![401, 404, 408, 429].includes(e.status);
+}
+
 // Tasks still waiting for the sub-resource scan (remaining), and those it gave
 // up on (failing), counted with the scan's own filter (IndexCore
 // #runChecklistScanBatch) so remaining can reach zero: flagged email is never
 // scanned, and a reference list's completed tasks aren't either (section 1.2).
-// For an adapter, only the tasks its feed carries are counted.
+// For an adapter, only the tasks its feed carries are counted. A task that
+// changed (negative marker) after a fetch is not in either number: its cached
+// sub-resources are still complete, so a given-up count on it shows in neither.
 export function backfillCounts(sql: SqlDb, adapterId?: string): { remaining: number; failing: number } {
   const visible = adapterId === undefined ? "" : `AND (${ADAPTER_SEES_LIST("t.list_id")} OR ${ADAPTER_OWNS_TASK("t.task_id")})`;
   const r = sql

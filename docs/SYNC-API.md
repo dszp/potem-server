@@ -1239,8 +1239,8 @@ to its scope or removes one, its next pull with an earlier cursor answers
 list the adapter makes itself (`list.create`) joins its scope without a 410. An owner's
 cursor sent by an adapter is `410 cursor_reset`; an adapter's cursor sent with the
 owner's token is `400 bad_cursor`. `backfill.remaining` and `backfill.failing` count
-only the tasks its feed carries. `GET /tasks/{sid}` answers an adapter by the same rule and is `404 not_found`
-for any other task. A task that isn't the adapter's and leaves its scope gets no
+only the tasks its feed carries. `GET /tasks/{sid}` answers an adapter by the same rule and
+is `404 not_found` for any other task. A task that isn't the adapter's and leaves its scope gets no
 deletion record in its feed.
 
 **`list.delete`.** An adapter may delete only a list it created, and only while the
