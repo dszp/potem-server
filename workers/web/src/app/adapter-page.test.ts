@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type SettingsAnswer, parseSettingsAnswer } from "./adapter-form.ts";
-import type { ActionResult, Failure, SaveOutcome } from "./adapter-api.ts";
+import { failureOf, type ActionResult, type Failure, type SaveOutcome } from "./adapter-api.ts";
 import {
   POLL_GIVE_UP,
   adoptAnswer,
@@ -16,6 +16,7 @@ import {
   pollDelayMs,
   pollStart,
   refreshStatus,
+  removeRequestBody,
   tickReady,
 } from "./adapter-page.ts";
 
@@ -200,6 +201,7 @@ describe("the remove flow", () => {
     const r = afterRemovePreview(ok({ preview: { tasks: 4, lists: 1 } }));
     expect(r.flow).toEqual({ step: "preview", typed: "", preview: { tasks: 4, lists: 1 } });
     expect(r.notice).toBeNull();
+    expect(r.reload).toBe(false);
   });
 
   it("offers server-only removal only when the preview itself got 502 or 503", () => {
@@ -222,6 +224,36 @@ describe("the remove flow", () => {
     const only = afterRemoveConfirm(flow, ok({ removed: "server_only" }), "Ninety");
     expect(only.done).toBe(true);
     expect(only.notice.kind === "message" && only.notice.text).toBe("Ninety was removed from the server only. Its tasks and lists stay, and its own copy of its settings isn't cleared.");
+  });
+
+  it("sends server_only only from the server-only step", () => {
+    expect(removeRequestBody({ step: "preview", typed: "Ninety", preview: { tasks: 4, lists: 1 } })).toEqual({ confirm: "Ninety" });
+    expect(removeRequestBody({ step: "server_only", typed: "Ninety" })).toEqual({ confirm: "Ninety", server_only: true });
+  });
+
+  it("offers the server-only step only for the adapter's own failure codes", () => {
+    const edge = failureOf(503, { error: "service_unavailable" });
+    expect(afterRemovePreview(edge).flow).toBeNull();
+    expect(afterRemovePreview(failureOf(502, null)).flow).toBeNull();
+    expect(afterRemovePreview(failureOf(503, { error: "adapter_unavailable", retry: true })).flow).toEqual({ step: "server_only", typed: "" });
+    expect(afterRemovePreview(failureOf(502, { error: "adapter_bad_response" })).flow).toEqual({ step: "server_only", typed: "" });
+  });
+
+  it("a confirmed removal answered credential_revoked says what happened and asks for a reload", () => {
+    const flow = { step: "preview", typed: "Ninety", preview: { tasks: 0, lists: 0 } } as const;
+    const r = afterRemoveConfirm(flow, ok({ state: "removing", preview: { tasks: 0, lists: 0 }, credential_revoked: true }), "Ninety");
+    expect(r.done).toBe(true);
+    expect(r.notice.kind === "message" && r.notice.text).toContain("no longer accepts");
+    expect(r.notice.kind === "message" && r.notice.text).toContain("lists stay");
+    expect(r.reload).toBe(true);
+    expect(afterRemoveConfirm(flow, ok({ state: "removing" }), "Ninety").reload).toBe(false);
+  });
+
+  it("a preview answered credential_revoked keeps the flow, says so, and asks for a reload", () => {
+    const r = afterRemovePreview(ok({ preview: { tasks: 0, lists: 0 }, credential_revoked: true }));
+    expect(r.flow).toEqual({ step: "preview", typed: "", preview: { tasks: 0, lists: 0 }, revoked: true });
+    expect(r.notice?.kind === "message" && r.notice.text).toContain("no longer accepts");
+    expect(r.reload).toBe(true);
   });
 
   it("a confirm that fails after a good preview shows an error and keeps the flow, sending nothing else", () => {

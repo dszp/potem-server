@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { type ApiFetch, NetworkError } from "./host.ts";
 import { type SettingsAnswer, codeText, fieldsLocked, formRows, parseSettingsAnswer, removeConfirmed, tokenWarning, writesMode } from "./adapter-form.ts";
-import { loadSettings, refreshQuietly, runAdapterAction, saveSettings } from "./adapter-api.ts";
+import { failureOf, loadSettings, refreshQuietly, runAdapterAction, saveSettings } from "./adapter-api.ts";
 import { adaptersOn } from "./loader.ts";
 import { AdapterActions, AdapterForm, AdapterLinks, AdapterStatus } from "./views/AdapterSettings.tsx";
 
@@ -233,6 +233,30 @@ describe("saving", () => {
     expect(methods).toEqual(["PUT", "GET"]);
     expect(r.outcome).toMatchObject({ kind: "failed", reason: "unavailable" });
     expect(r.answer).not.toBeNull();
+  });
+
+  it("a 502 or 503 without an adapter code is the edge's: no read-back that would drop the edits", async () => {
+    for (const [status, body] of [[503, { error: "service_unavailable" }], [502, null], [503, null]] as const) {
+      const methods: string[] = [];
+      const api: ApiFetch = async (_p, init) => {
+        methods.push(init?.method ?? "GET");
+        return body === null ? new Response("<html>bad gateway</html>", { status }) : json(body, status);
+      };
+      const a = parsed();
+      const r = await saveSettings({ api, sealSecret: vi.fn() }, "ninety", a, a.values, {});
+      expect(methods).toEqual(["PUT"]);
+      expect(r.outcome).toMatchObject({ kind: "failed", reason: "other" });
+      expect(r.answer).toBeNull();
+    }
+  });
+
+  it("classifies a failure by the adapter's code, not the status", () => {
+    expect(failureOf(503, { error: "adapter_unavailable", retry: true })).toMatchObject({ reason: "unavailable" });
+    expect(failureOf(502, { error: "adapter_bad_response" })).toMatchObject({ reason: "bad_answer" });
+    expect(failureOf(503, null)).toMatchObject({ reason: "other" });
+    expect(failureOf(502, { error: "something_else" })).toMatchObject({ reason: "other" });
+    // Whatever status carries an adapter code, the code decides.
+    expect(failureOf(500, { error: "adapter_unavailable" })).toMatchObject({ reason: "unavailable" });
   });
 
   it("reports a lost connection without throwing", async () => {

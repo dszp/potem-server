@@ -135,26 +135,48 @@ export function afterPoll(
 
 export type RemoveFlow =
   /** The adapter answered the preview: removal deletes what it created. */
-  | { step: "preview"; typed: string; preview: { tasks: number; lists: number } }
-  /** The preview itself got 502 or 503: only the server's own copy can be removed. */
+  | { step: "preview"; typed: string; preview: { tasks: number; lists: number }; revoked?: true }
+  /** The preview failed with the adapter's own code (unavailable or a bad answer): only the server's own copy can be removed. */
   | { step: "server_only"; typed: string };
 
-export function afterRemovePreview(r: ActionResult): { flow: RemoveFlow | null; notice: Notice | null } {
-  if (r.ok) {
-    const p = (r.body as { preview?: { tasks?: unknown; lists?: unknown } } | null)?.preview;
-    if (p && typeof p.tasks === "number" && typeof p.lists === "number") return { flow: { step: "preview", typed: "", preview: { tasks: p.tasks, lists: p.lists } }, notice: null };
-    return { flow: null, notice: say("error", "The adapter sent an answer Potem couldn't read.") };
-  }
-  if (r.reason === "unavailable" || r.reason === "bad_answer") return { flow: { step: "server_only", typed: "" }, notice: null };
-  return { flow: null, notice: say("error", r.message) };
+const REVOKED_TEXT = (name: string) =>
+  `The server no longer accepts ${name}'s credential, so it can't tell what removing would delete. Removing clears the adapter's own copy of its settings; its tasks and lists stay.`;
+
+const credentialRevoked = (body: unknown): boolean => (body as { credential_revoked?: unknown } | null)?.credential_revoked === true;
+
+/** The confirm body: server_only goes only from the server-only step, which is reached only by the adapter's own failure. */
+export function removeRequestBody(flow: RemoveFlow): Record<string, unknown> {
+  return flow.step === "server_only" ? { confirm: flow.typed, server_only: true } : { confirm: flow.typed };
 }
 
-export function afterRemoveConfirm(flow: RemoveFlow, r: ActionResult, name: string): { done: boolean; flow: RemoveFlow | null; notice: Notice } {
-  if (!r.ok) return { done: false, flow, notice: say("error", r.message) };
-  // The server answers server_only itself when the adapter can't be reached at confirm time.
+export function afterRemovePreview(r: ActionResult, name = "this adapter"): { flow: RemoveFlow | null; notice: Notice | null; reload: boolean } {
+  if (r.ok) {
+    const p = (r.body as { preview?: { tasks?: unknown; lists?: unknown } } | null)?.preview;
+    if (p && typeof p.tasks === "number" && typeof p.lists === "number") {
+      const revoked = credentialRevoked(r.body);
+      const preview = { tasks: p.tasks, lists: p.lists };
+      return {
+        flow: { step: "preview", typed: "", preview, ...(revoked ? { revoked: true as const } : {}) },
+        notice: revoked ? say("error", REVOKED_TEXT(name)) : null,
+        reload: revoked,
+      };
+    }
+    return { flow: null, notice: say("error", "The adapter sent an answer Potem couldn't read."), reload: false };
+  }
+  // `reason` comes from the server's error code (adapter-api.ts failureOf).
+  if (r.reason === "unavailable" || r.reason === "bad_answer") return { flow: { step: "server_only", typed: "" }, notice: null, reload: false };
+  return { flow: null, notice: say("error", r.message), reload: false };
+}
+
+export function afterRemoveConfirm(flow: RemoveFlow, r: ActionResult, name: string): { done: boolean; flow: RemoveFlow | null; notice: Notice; reload: boolean } {
+  if (!r.ok) return { done: false, flow, notice: say("error", r.message), reload: false };
+  // The server answers server_only itself, and only for a request that asked for it.
   const serverOnly = (r.body as { removed?: unknown } | null)?.removed === "server_only";
+  const revoked = credentialRevoked(r.body);
   const text = serverOnly
     ? `${name} was removed from the server only. Its tasks and lists stay, and its own copy of its settings isn't cleared.`
-    : `Removing ${name}. Its tasks and lists are being deleted.`;
-  return { done: true, flow: null, notice: say("ok", text) };
+    : revoked
+      ? REVOKED_TEXT(name)
+      : `Removing ${name}. Its tasks and lists are being deleted.`;
+  return { done: true, flow: null, notice: say("ok", text), reload: revoked };
 }

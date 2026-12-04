@@ -43,7 +43,13 @@ const CODE_MESSAGES: Record<string, string> = {
   invalid_configuration: "The server's adapter configuration is invalid.",
 };
 
-/** The failure an answer with this status and body stands for. */
+/**
+ * The failure an answer with this status and body stands for. The adapter's own
+ * failures are told by the server's error code (`adapter_unavailable`,
+ * `adapter_bad_response`), never by the status alone: the BFF and the edge
+ * answer 502 and 503 too, and those say nothing about whether a save landed or
+ * whether the adapter can be removed from the server alone.
+ */
 export function failureOf(status: number, body: unknown): Failure {
   const error = isObject(body) && typeof body.error === "string" ? body.error : null;
   const fail = (reason: FailureReason, message: string): Failure => ({ ok: false, reason, message, status, body });
@@ -54,11 +60,12 @@ export function failureOf(status: number, body: unknown): Failure {
     if (state === "removing") return fail("invalid_state", "The adapter is being removed.");
     return fail("invalid_state", state === null ? "The adapter can't do that in its current state." : `The adapter can't do that while it is ${state}.`);
   }
-  if (status === 503) return fail("unavailable", "The adapter isn't answering. Try again shortly.");
-  if (status === 502) return fail("bad_answer", "The adapter sent an answer Potem couldn't read.");
+  if (error === "adapter_unavailable") return fail("unavailable", "The adapter isn't answering. Try again shortly.");
+  if (error === "adapter_bad_response") return fail("bad_answer", "The adapter sent an answer Potem couldn't read.");
   const known = error === null ? null : (codeText(error) ?? (Object.hasOwn(CODE_MESSAGES, error) ? CODE_MESSAGES[error] : null));
   if (known !== null) return fail("refused", known);
   if (status === 404) return fail("other", "The server doesn't know this adapter.");
+  if (status === 502 || status === 503) return fail("other", "The server isn't answering. Try again shortly.");
   // A code nobody here knows is shown as it came.
   return fail("other", error === null ? "The request didn't go through." : `The request didn't go through (${error}).`);
 }
@@ -87,7 +94,7 @@ export async function loadAdapters(api: ApiFetch, signal?: AbortSignal): Promise
     const body = await readJson(res);
     if (!res.ok) return failureOf(res.status, body);
     const adapters = parseAdapters(body);
-    return adapters === null ? failureOf(502, body) : { ok: true as const, adapters };
+    return adapters === null ? failureOf(502, { error: "adapter_bad_response" }) : { ok: true as const, adapters };
   });
 }
 
@@ -97,7 +104,7 @@ export async function loadSettings(api: ApiFetch, id: string, signal?: AbortSign
     const body = await readJson(res);
     if (!res.ok) return failureOf(res.status, body);
     const answer = parseSettingsAnswer(body);
-    return answer === null ? failureOf(502, body) : { ok: true as const, answer };
+    return answer === null ? failureOf(502, { error: "adapter_bad_response" }) : { ok: true as const, answer };
   });
 }
 
@@ -176,7 +183,8 @@ export async function saveSettings(
     } else {
       const f = failureOf(res.status, answered);
       outcome = { kind: "failed", reason: f.reason, message: f.message };
-      reload = res.status === 503;
+      // Only the adapter's own timeout leaves a save's outcome unknown.
+      reload = f.reason === "unavailable";
     }
   } catch (e) {
     if (!(e instanceof NetworkError)) throw e;
