@@ -1295,12 +1295,13 @@ An adapter's `state` is one of `off`, `enabling`, `active`, `paused`, `error` an
 | Status | Body | When |
 | --- | --- | --- |
 | 404 | `not_found` | The id isn't in `ADAPTERS`, or the action isn't one listed below. |
-| 409 | `busy`, with `"retry": true` | The adapter could not start the owner's save or action within 5 seconds because a sync pass was still running, or the server had already given up on the request. Nothing was applied; the app sends the same request again. |
+| 409 | `busy`, with `"retry": true` | The adapter could not start the owner's save or action within 5 seconds because a sync pass was still running, or the server had already given up on the request. A `remove` also answers it when its own 8 seconds were spent before the answer was ready. Nothing was applied; the app sends the same request again. |
 | 409 | `stale_settings` | A `PUT` carries a `rev` other than the adapter's current one. The app reloads the settings with `GET` and sends the save again. |
+| 409 | `invalid_state`, with `"reason": "forget_pending"` and `"state": "error"` | An identity change (the owner of the index is someone else now) has not yet reached this adapter: the server told it to wipe its own store and has not had a 2xx back. Every settings route and action for the adapter is refused until it has, except the list in `GET /adapters`. The server tries again before it answers and on its own heartbeat; the app waits and sends the request again. |
 | 413 | `body_too_large` | The owner's body is over 64 KiB. |
 | 500 | `invalid_configuration` | `ADAPTERS` doesn't parse. |
 | 502 | `adapter_bad_response` | The adapter answered with a status other than 200, 204, 409 or 422; with a body that is empty, isn't JSON or is over 256 KiB; or with a `Set-Cookie` header. |
-| 503 | `adapter_unavailable` | The server can't reach the adapter, or the adapter takes over 10 seconds. The answer carries `Retry-After: 30` and `"retry": true`. |
+| 503 | `adapter_unavailable` | The server can't reach the adapter, or the adapter takes over 10 seconds, or the server can't read whether a forget is pending (the owner's request is refused rather than let through). The answer carries `Retry-After: 30` and `"retry": true`. |
 
 **How the server relays.** The adapter gets the owner's method and body and, of the
 owner's headers, only `Content-Type`. Each request carries a fresh
@@ -1356,11 +1357,16 @@ fields below and ignore the rest.
 | `last_pass` | `null` before the first sync pass. Otherwise `{ "at", "state", "stopped", "errors", "blocked_lists" }`: `at` an ISO time, `stopped` a reason code or `null`, `errors` a count, `blocked_lists` the list `sid`s the pass refused to sync because their links aren't all read yet (`[]` when none; also `[]` for a report saved before the field existed). No reason is given per list: an app shows the name from `list_choices`. |
 | `removal` | `null`, or `{ "done", "total" }` while the adapter is removing. |
 | `role` | `"admin"` or `"member"` once the adapter has learned it from Ninety, else `null`. |
+| `secrets_unreadable` | `true` when a stored secret (the Ninety token or the adapter's sealing key) can't be opened, for example after `ADAPTER_SEAL_KEY` changed; `false` otherwise. The form then shows the token as `{ "set": false }`, the answer is still 200, and a saved token replaces the unreadable one. The app tells the owner to paste the token again or remove the adapter. |
 | `pending_deletions` | The count of deletions held for `confirm_deletions`, or `null` when none is held. |
 | `planned_writes` | `null` unless `writes` is `"dry_run"`. Otherwise the dry run's last 50 records, oldest first, each `{ "todo", "fields", "reason", "at" }`: `todo` a Ninety to-do id, `fields` field names, `reason` `"owner_edit"` or `"owner_deleted"`, `at` an ISO time. Never a title or text. |
 
 `stopped` is one of `credential_revoked`, `token_refused`, `identity_unknown`,
-`identity_mismatch`, `deletions_held` or `exception`. An app shows a code it doesn't know as it came.
+`identity_mismatch`, `deletions_held`, `not_configured`, `secrets_unreadable` or `exception`.
+An app shows a code it doesn't know as it came. `errors` counts what went wrong in the pass without stopping it: among
+them `budget_exhausted` (the tick spent its share of calls; the next tick goes on, and an
+adapter that is still `enabling` stays so until a pass finishes) and `backfill_failing` (the server keeps failing to
+read some tasks' links; nothing is held back for them).
 
 #### `PUT /api/v1/adapters/{id}/settings`
 
@@ -1404,7 +1410,9 @@ The server keeps its own count of the owner's saves per adapter:
 `confirm_deletions`. The server forwards the action and its body to the adapter.
 
 `enable` also hands the adapter a new credential in the
-`X-Potem-Adapter-Credential` header. The server first sets the adapter to `enabling`.
+`X-Potem-Adapter-Token` header. The adapter answers 422 `token_missing` when it holds no
+Ninety token (a revoked credential removes the token, so the owner pastes a fresh one
+before enabling again). The server first sets the adapter to `enabling`.
 When the adapter is in a state other than `off` or `error`, the server answers
 409 `invalid_state` with the current `state` and doesn't call the adapter. When the adapter
 saves (200 or 204), the new credential replaces the old one. Otherwise the server puts
@@ -1416,14 +1424,40 @@ isn't kept.
 Every other action reaches the adapter whatever the state, so the owner can `pause` or
 `remove` an adapter that is stuck in `enabling`.
 
-When the adapter can't answer a `remove` (503 `adapter_unavailable` or 502
-`adapter_bad_response`), the owner can still remove it from the server. To do so, send
-the body `{ "confirm": "<name>" }`, with the adapter's `name` from `ADAPTERS`. The server
-then deletes what it holds for the adapter: its credential, scope, ownership rows,
-remembered form and state. It answers 200 `{ "removed": "server_only" }`. The tasks and
-lists stay. The adapter's own copy of its credential and settings isn't touched, but
-the credential no longer opens anything on the server. Without a matching `confirm`, or
-when the adapter answers, the owner gets the usual answer.
+**`remove`.** The body decides what it does:
+
+- No `confirm` (`{}`): a preview. The adapter answers 200 `{ "preview": { "tasks", "lists" } }`,
+  the counts of what removing deletes, and changes nothing. When the server had already
+  refused the adapter's credential (it forgot the adapter, or holds it under a newer
+  credential), the answer carries `"credential_revoked": true`, and the counts are 0.
+- `{ "confirm": "<name>" }`, the adapter's `name` from `ADAPTERS`: the removal starts. The answer is
+  200 `{ "state": "removing", "preview", "credential_revoked"? }`. A `confirm` that isn't the
+  name is 422 `confirmation_mismatch` with the same `preview`. The server only forwards this body,
+  and when the adapter can't answer (503 `adapter_unavailable`, 502 `adapter_bad_response`, or 409
+  `busy`) nothing is deleted on the server.
+- `{ "confirm": "<name>", "server_only": true }`, the `server_only` flag: the server alone deletes what it holds for the
+  adapter (its credential, scope, ownership rows, remembered form and state) and answers 200
+  `{ "removed": "server_only" }`. It never calls the adapter. The tasks and lists stay. The
+  adapter's own copy of its credential, token and settings isn't touched, but the credential
+  no longer opens anything on the server, and enabling again needs a fresh token. A wrong `confirm`
+  is 422 `confirmation_mismatch`. An app offers this step only after the plain remove
+  answered `adapter_unavailable` or `adapter_bad_response`: it is the way out of an adapter that
+  can't answer, never a fallback for a refusal, a `busy` or a mismatch.
+
+**`confirm_deletions`.** The body is `{ "count": <integer> }`, the `pending_deletions` the app
+showed. A `count` that isn't an integer, or isn't the number held now, is 422
+`confirmation_mismatch`, and nothing is released.
+
+**Revoking every connection.** The owner's `revoke_all_connections` also ends every adapter's
+credential on the server: each adapter that isn't `off` becomes `error`, its credential is
+deleted, and the settings, scope and synced fields stay. The app sees `credential_revoked`
+and the `error` state, and enabling again needs a fresh Ninety token.
+
+**An identity change.** When the owner signs in as a different Microsoft account, the server
+wipes its own state and sends each configured adapter `POST /forget` (a server-only route that no
+owner request reaches), which wipes the adapter's store, its Ninety token included. The server
+marks each adapter forget-pending first and clears the mark only on the adapter's 2xx; see the
+`forget_pending` refusal above.
 
 #### `GET /api/v1/adapter/self`
 

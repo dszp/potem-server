@@ -237,7 +237,10 @@ describe("adapter settings and the adapter's report match section 5.8", () => {
       ...SELF_SYNCED_FIELDS.map((f) => `\`${f}\``),
       "`adapter_unavailable`", "`adapter_bad_response`", "`invalid_state`", "`stale_settings`", "`invalid_settings`",
       "`adapter_forbidden`", "`body_too_large`", "`not_found`", "`Retry-After: 30`", "`Set-Cookie`", "`Cache-Control: no-store`",
-      "`list_choices`", "`X-Potem-Adapter-Credential`", "`X-Potem-Request-Id`", "`removed`", "`capabilities.adapters`",
+      "`list_choices`", "`X-Potem-Adapter-Token`", "`X-Potem-Request-Id`", "`removed`", "`capabilities.adapters`",
+      // The refusals and answers the apps act on by name.
+      "`forget_pending`", "`confirmation_mismatch`", "`credential_revoked`", "`server_only`", "`token_missing`",
+      "`secrets_unreadable`", "`budget_exhausted`", "`backfill_failing`", "`revoke_all_connections`", "`confirm`",
     ];
     for (const w of words) expect([w, section.includes(w)]).toEqual([w, true]);
   });
