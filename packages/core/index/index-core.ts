@@ -561,10 +561,28 @@ export class IndexCore implements TokenProvider {
   // joins the scope, and every scope list the owner put there that isn't
   // named leaves it. Lists the adapter created itself stay. One transaction,
   // so two saves at once leave one save's set, never both.
-  async replaceAdapterScope(id: string, listSids: string[]): Promise<void> {
+  //
+  // `rev` is the adapter's settings revision these lists came from. Saves
+  // reach this method in whatever order their answers arrive, so it applies
+  // only a revision newer than the one the stored scope came from (none
+  // stored counts as older than any). A smaller or equal one changes nothing.
+  // `null`, for an answer with no revision, applies only while no revision has
+  // ever been stored, and stores none. Returns whether the scope was set.
+  async replaceAdapterScope(id: string, listSids: string[], rev: number | null): Promise<boolean> {
     requireAdapterId(id);
+    if (rev !== null && !Number.isSafeInteger(rev)) throw new Error("adapter_scope_rev_invalid");
     const keep = [...new Set(listSids.map((s) => s.toLowerCase()))];
-    this.#transact(() => {
+    return this.#transact(() => {
+      const stored = this.#sql.exec<{ rev: number }>("SELECT rev FROM adapter_scope_rev WHERE adapter_id = ?", id).toArray()[0]?.rev ?? null;
+      if (rev === null ? stored !== null : stored !== null && rev <= stored) return false;
+      if (rev !== null) {
+        this.#sql.exec(
+          `INSERT INTO adapter_scope_rev (adapter_id, rev) VALUES (?, ?)
+             ON CONFLICT (adapter_id) DO UPDATE SET rev = excluded.rev`,
+          id,
+          rev,
+        );
+      }
       const before = JSON.stringify(this.#adapterScopeRows(id));
       for (const sid of keep) {
         this.#sql.exec(
@@ -580,6 +598,7 @@ export class IndexCore implements TokenProvider {
         }
       }
       if (JSON.stringify(this.#adapterScopeRows(id)) !== before) this.#bumpScopeGeneration(id);
+      return true;
     });
   }
 
@@ -836,7 +855,7 @@ export class IndexCore implements TokenProvider {
   async deleteAdapter(id: string): Promise<void> {
     await this.#state.delete(`${ADAPTER_LIST_REFS_KEY}${id}`);
     this.#transact(() => {
-      for (const table of ["adapter_credentials", "adapter_scopes", "adapter_state", "task_source"]) {
+      for (const table of ["adapter_credentials", "adapter_scopes", "adapter_scope_rev", "adapter_state", "task_source"]) {
         this.#sql.exec(`DELETE FROM ${table} WHERE adapter_id = ?`, id);
       }
       // Its deletion records stop naming it, so an adapter enabled again

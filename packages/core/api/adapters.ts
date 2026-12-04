@@ -256,7 +256,22 @@ export async function getAdapterSettings(env: AppEnv, caller: Caller, id: string
   }
   const index = ownerIndex(env);
   await index.rememberAdapterListRefPaths(adapter.id, paths);
-  return json({ ...body, list_choices: await index.adapterListChoices() });
+  const choices = await index.adapterListChoices();
+  // The form carries the settings the adapter holds and their revision. A
+  // revision newer than the one the scope came from means a save the server
+  // never saw finish (the relay timed out after the adapter saved), so the
+  // scope is recomputed from these values. An older or equal one is a no-op.
+  const rev = integerRev((body as { rev?: unknown }).rev);
+  if (rev !== null) {
+    const known = new Set(choices.map((c) => c.sid));
+    const sids = new Set<string>();
+    for (const { value } of listRefValues((body as { values?: unknown }).values, paths)) {
+      const ref = readListRef(value);
+      if (ref?.kind === "sid" && known.has(ref.sid)) sids.add(ref.sid);
+    }
+    await index.replaceAdapterScope(adapter.id, [...sids], rev);
+  }
+  return json({ ...body, list_choices: choices });
 }
 
 // PUT /api/v1/adapters/{id}/settings.
@@ -296,10 +311,18 @@ export async function putAdapterSettings(req: Request, env: AppEnv, caller: Call
   if (saved(result)) {
     // The adapter saved the settings. Its answer carries no scope; the
     // owner's body is the only source. A list the adapter created itself
-    // stays in scope until the adapter deletes it.
-    await index.replaceAdapterScope(id, [...refs]);
+    // stays in scope until the adapter deletes it. The answer's `rev` orders
+    // this save against the others; an answer without one (a 204) applies
+    // only while no revision is stored, and the next GET settles the rest.
+    const rev = result.kind === "answer" && result.status === 200 ? integerRev((result.body as { rev?: unknown } | null)?.rev) : null;
+    await index.replaceAdapterScope(id, [...refs], rev);
   }
   return answer(result);
+}
+
+// A settings revision: a safe integer, else null.
+function integerRev(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
 }
 
 // ADAPTERS, or the 500 that names it.

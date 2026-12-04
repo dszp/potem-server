@@ -1307,6 +1307,15 @@ owner gets 502 `adapter_bad_response`. A field of type `list_ref` names one of t
 owner's lists. The server remembers where the form's `list_ref` fields are, to check
 the next `PUT`.
 
+The adapter's answer also carries `values` (the settings it holds) and an integer `rev`
+that grows with every save. When `rev` is greater than the revision the stored scope came
+from, the server sets the scope to the lists `values` names (only `sid` values that are in
+`list_choices`; a `{ "new": … }` value and an excluded list add nothing), under the same
+rule as a `PUT`. This repairs a save whose answer the app never got: the relay timed out
+(503) after the adapter had saved. The app reloads the form with this `GET` after any 503,
+so the scope is right by the time the owner sees it. A `rev` equal to or below the stored
+one, or none, changes nothing.
+
 #### `PUT /api/v1/adapters/{id}/settings`
 
 The body is `{ "values": … }`, laid out as the form. Each `list_ref` value is a list
@@ -1323,6 +1332,16 @@ When the adapter saves the settings (200 or 204), the server sets the adapter's 
 to the lists the owner's `values` name. A list the adapter created itself stays in
 scope. A change of scope answers the adapter's next pull with 410 `cursor_reset`
 (section 5.7).
+
+Saves are ordered by the settings revision, not by when the server hears of them. The
+adapter's 200 answer carries `{ "rev": n }`, and the server keeps the revision the
+stored scope came from. A save changes the scope only when its `rev` is greater than
+that one, so a save that finishes late can't put an older scope back, and an equal `rev`
+is a no-op. A skipped save still answers the owner as the adapter did, and doesn't move
+the adapter's feed generation. A 204, or a 200 without an integer `rev`, applies the
+scope only while no revision has ever been stored; after that it is skipped, and the
+next `GET` settles the scope. Removing the adapter forgets the stored revision.
+Nothing changes in the app's calls: `rev` is the adapter's, and the app doesn't send or read it.
 
 #### `POST /api/v1/adapters/{id}/actions/{action}`
 

@@ -859,6 +859,20 @@ const MIGRATIONS: Migration[] = [
       if (!cols.includes("checklist_fail_count")) sql.exec("ALTER TABLE tasks ADD COLUMN checklist_fail_count INTEGER NOT NULL DEFAULT 0");
     },
   },
+  {
+    version: 20,
+    apply: (sql) => {
+      // The adapter settings revision the stored scope came from, so a late or
+      // repeated save can't put an older scope back (IndexCore.replaceAdapterScope).
+      // No row means no revision has been stored yet.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS adapter_scope_rev (
+          adapter_id TEXT PRIMARY KEY,
+          rev        INTEGER NOT NULL
+        )
+      `);
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in
