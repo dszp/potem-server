@@ -23,13 +23,14 @@ const SETTINGS_WRITE = /\bputSettings\(/g;
 // Settings are saved through lifecycle.ts saveSettings, which starts a new
 // writes generation; only the stores implement putSettings. Each host's store
 // is named here, so a new file that calls it fails this test instead of
-// matching a pattern (the Node host's store joins the list in Task 20).
+// matching a pattern. Both hosts' stores extend sql-store.ts, which holds the
+// only SQL; a host store that writes settings itself has to be named here.
 const SETTINGS_WRITERS = [
   "packages/adapters/ninety/lifecycle.ts",
   "packages/adapters/ninety/memory-store.ts",
   "packages/adapters/ninety/ports.ts",
   "packages/adapters/ninety/store-contract.ts",
-  "workers/adapter-ninety/src/state-do.ts",
+  "packages/adapters/ninety/sql-store.ts",
 ];
 
 function filesMatching(re: RegExp): string[] {
