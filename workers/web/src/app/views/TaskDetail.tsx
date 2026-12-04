@@ -53,7 +53,7 @@ import {
   XIcon,
 } from "./icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
-import { SourceCard } from "./SourceCard.tsx";
+import { SharedMark, SourceCard } from "./SourceCard.tsx";
 import { MarkdownNote, useFormatMarkdown } from "./MarkdownNote.tsx";
 import { MAX_EVERY, PRESETS, formValid, type RepeatRule, type RepeatUnit, type Weekday, WEEKDAYS, presetRule, ruleOf, weekdayOf } from "../repeat.ts";
 import { nextItem } from "./SidebarMenu.tsx";
@@ -119,6 +119,7 @@ export function TaskDetail({
 }) {
   useStoreKey(store, { task: id });
   const listsV = useStoreKey(store, "lists");
+  useStoreKey(store, "adapters");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmFile, setConfirmFile] = useState<{ id: string; name: string } | null>(null);
   const [dropping, setDropping] = useState(false);
@@ -126,7 +127,9 @@ export function TaskDetail({
   // uploader, so their rows are kept here, per task, until dismissed.
   const [refused, setRefused] = useState<readonly { key: number; taskId: string; name: string; reason: string }[]>([]);
   const refusedKey = useRef(0);
-  const allUploads = useSyncExternalStore(uploads?.subscribe ?? noSubscribe, uploads?.pending ?? noUploads);
+  // The pending list doubles as the server snapshot, which the view tests render with.
+  const pendingUploads = uploads?.pending ?? noUploads;
+  const allUploads = useSyncExternalStore(uploads?.subscribe ?? noSubscribe, pendingUploads, pendingUploads);
   // After a step is deleted, focus goes to the next step (else the previous),
   // or the add-step box: the deleted step's button is gone, and focus would
   // otherwise fall to the page.
@@ -160,6 +163,9 @@ export function TaskDetail({
     );
   }
 
+  // The fields the task's adapter keeps in step with its source: none for a task with no source or an adapter the server doesn't list.
+  const adapter = t.source === null ? undefined : store.adapters().find((a) => a.id === t.source!.adapter);
+  const shared = (field: string) => (adapter?.synced_fields.includes(field) ? <SharedMark field={field} name={adapter.name} /> : null);
   const done = t.status === "completed";
   const important = t.importance === "high";
   const steps = orderedSteps(t.steps);
@@ -218,6 +224,7 @@ export function TaskDetail({
         <section className="card">
           <div className="detail-title-row">
             <CompleteButton done={done} onToggle={edits && (() => edits.setCompleted(t.id, !done))} />
+            {shared("status")}
             <h2 className={`detail-title${done ? " done" : ""}`}>
               {edits ? (
                 <EditableText key={t.id} value={t.title} label="Rename task" onCommit={(title) => edits.rename(t.id, title)} />
@@ -225,6 +232,7 @@ export function TaskDetail({
                 t.title
               )}
             </h2>
+            {shared("title")}
             <StarButton on={important} onToggle={edits && (() => edits.setImportant(t.id, !important))} />
           </div>
           {steps.length > 0 && (
@@ -308,6 +316,7 @@ export function TaskDetail({
               <BellIcon /> {reminder ? `Remind me ${reminder}` : "No reminder"}
             </p>
           )}
+          {shared("due")}
           {edits ? (
             <DueRow
               key={`d-${t.id}`}
@@ -353,6 +362,7 @@ export function TaskDetail({
           online={online}
         />
 
+        {shared("body")}
         {noteEditable ? (
           <NoteEditor key={t.id} text={note} onSave={(text) => edits!.setNotes(t.id, text)} />
         ) : (

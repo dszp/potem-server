@@ -13,7 +13,15 @@ export type MirrorThemeImage = FeedThemeImage & { id: string };
 const NONE: ReadonlySet<string> = new Set();
 
 // "lists" covers both lists and list groups (the sidebar reads them together).
-export type StoreKey = { task: string } | "tasks" | "lists";
+export type StoreKey = { task: string } | "tasks" | "lists" | "adapters";
+
+/** One entry of /sync/info's `adapters` (SYNC-API 5.8) as far as the views need it. */
+export interface AdapterSummary {
+  id: string;
+  name: string;
+  /** The task fields the adapter keeps in step with its source: from title, body, due and status. */
+  synced_fields: readonly string[];
+}
 
 // In-memory mirror of the feed, read by the UI through useSyncExternalStore.
 // A page applies as one batch and notifies each affected key once, after the
@@ -36,6 +44,7 @@ export class MirrorStore {
   // so they have no overlay.
   #themeImages = new Map<string, MirrorThemeImage>();
   #appSettings = new Map<string, FeedAppSettings>();
+  #adapters: readonly AdapterSummary[] = [];
   #baseArr: readonly MirrorTask[] | null = null;
   #taskArr: readonly MirrorTask[] | null = null;
   #listArr: readonly MirrorList[] | null = null;
@@ -216,6 +225,25 @@ export class MirrorStore {
   /** The account's app settings (the smart lists' themes); null when the feed has sent none. There is one per account. */
   appSettings(): FeedAppSettings | null {
     return this.#appSettings.values().next().value ?? null;
+  }
+
+  /** The adapters /sync/info lists; empty until a load has read it. Server info, not feed rows: clear() keeps it. */
+  adapters(): readonly AdapterSummary[] {
+    return this.#adapters;
+  }
+
+  /** Replaces the adapters list and notifies "adapters" only when it changed. Ignored once sealed. */
+  setAdapters(next: readonly AdapterSummary[]): void {
+    if (this.#sealed) return;
+    const same =
+      next.length === this.#adapters.length &&
+      next.every((a, i) => {
+        const b = this.#adapters[i]!;
+        return a.id === b.id && a.name === b.name && a.synced_fields.join("\0") === b.synced_fields.join("\0");
+      });
+    if (same) return;
+    this.#adapters = next.map((a) => ({ id: a.id, name: a.name, synced_fields: [...a.synced_fields] }));
+    this.#notify(new Set(["adapters"]));
   }
 
   subscribe(key: StoreKey, cb: () => void): () => void {

@@ -141,7 +141,7 @@ describe("createLoader", () => {
   function server() {
     const feed: FeedPage[] = [page([list("l1", "One")], "1", true), page([list("l2", "Two")], "2")];
     return stub((path) => {
-      if (path === "sync/info") return json({ server_id: "s", timezone: "America/New_York", capabilities });
+      if (path === "sync/info") return json({ server_id: "s", timezone: "America/New_York", capabilities, adapters: [] });
       const cursor = new URLSearchParams(path.split("?")[1]).get("cursor");
       if (cursor === null) return json(feed[0]);
       if (cursor === "1") return json(feed[1]);
@@ -160,7 +160,7 @@ describe("createLoader", () => {
       "sync/changes?scope=active&limit=1000&cursor=1",
     ]);
     expect(store.lists().map((l) => l.id)).toEqual(["l1", "l2"]);
-    expect(loader.info()).toEqual({ serverId: "s", timezone: "America/New_York", capabilities });
+    expect(loader.info()).toEqual({ serverId: "s", timezone: "America/New_York", capabilities, adapters: [] });
   });
 
   const ids = (store: MirrorStore) => store.lists().map((l) => l.id).sort();
@@ -211,7 +211,7 @@ describe("createLoader", () => {
     const { fn } = server();
     const kept = JSON.stringify({ serverId: "s", timezone: "Asia/Tokyo", capabilities: { attachment_upload: true } });
     const loader = createLoader(fn, new MirrorStore(), LIVE, memoryStorage(), saved("2", true, undefined, kept));
-    expect(loader.info()).toEqual({ serverId: "s", timezone: "Asia/Tokyo", capabilities: { attachment_upload: true } });
+    expect(loader.info()).toEqual({ serverId: "s", timezone: "Asia/Tokyo", capabilities: { attachment_upload: true }, adapters: [] });
     expect(loader.today(new Date("2026-12-31T15:00:00Z"))).toBe("2027-01-01");
     await loader.load();
     expect(loader.info()?.timezone).toBe("America/New_York");
@@ -228,7 +228,7 @@ describe("createLoader", () => {
     const { fn } = server();
     const storage = memoryStorage();
     await createLoader(fn, new MirrorStore(), LIVE, storage).load();
-    expect(JSON.parse((await storage.meta("info"))!)).toEqual({ serverId: "s", timezone: "America/New_York", capabilities });
+    expect(JSON.parse((await storage.meta("info"))!)).toEqual({ serverId: "s", timezone: "America/New_York", capabilities, adapters: [] });
   });
 
   it("discardSaved() empties the mirror and makes the next load a full sync", async () => {
@@ -411,27 +411,27 @@ describe("createLoader", () => {
 
 describe("canUploadAttachments", () => {
   it("is on only when capabilities.attachment_upload is true", () => {
-    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: { attachment_upload: true } })).toBe(true);
-    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: { attachment_upload: "yes" } })).toBe(false);
-    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: {} })).toBe(false);
+    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: { attachment_upload: true }, adapters: [] })).toBe(true);
+    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: { attachment_upload: "yes" }, adapters: [] })).toBe(false);
+    expect(canUploadAttachments({ serverId: "s", timezone: "UTC", capabilities: {}, adapters: [] })).toBe(false);
     expect(canUploadAttachments(null)).toBe(false);
   });
 });
 
 describe("myDayDueToday", () => {
   it("is on only when capabilities.my_day_due_today is true", () => {
-    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: { my_day_due_today: true } })).toBe(true);
-    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: { my_day_due_today: false } })).toBe(false);
-    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: {} })).toBe(false);
+    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: { my_day_due_today: true }, adapters: [] })).toBe(true);
+    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: { my_day_due_today: false }, adapters: [] })).toBe(false);
+    expect(myDayDueToday({ serverId: "s", timezone: "UTC", capabilities: {}, adapters: [] })).toBe(false);
     expect(myDayDueToday(null)).toBe(false);
   });
 });
 
 describe("myDayOn", () => {
   it("is off only when /sync/info says my_day: false", () => {
-    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: { my_day: false } })).toBe(false);
-    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: { my_day: true } })).toBe(true);
-    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: {} })).toBe(true);
+    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: { my_day: false }, adapters: [] })).toBe(false);
+    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: { my_day: true }, adapters: [] })).toBe(true);
+    expect(myDayOn({ serverId: "s", timezone: "UTC", capabilities: {}, adapters: [] })).toBe(true);
     expect(myDayOn(null)).toBe(true);
   });
 });

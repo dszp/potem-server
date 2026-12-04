@@ -66,3 +66,16 @@ export function SourceCard({ source, timeZone }: { source: FeedSource; timeZone:
     </section>
   );
 }
+
+/**
+ * The marker beside a field the task's adapter keeps in step with its source
+ * (SYNC-API 5.8 `synced_fields`): an edit there reaches the source. `name` is
+ * the adapter's display name.
+ */
+export function SharedMark({ field, name }: { field: string; name: string }) {
+  return (
+    <span className="shared-mark" data-synced-field={field} aria-label={`Shared with ${name}`} title={`Shared with ${name}`}>
+      Shared
+    </span>
+  );
+}
