@@ -118,8 +118,8 @@ Standalone mode has no such requirement.
 ## Enable it from the apps
 
 An app shows adapter settings only when `capabilities.adapters` in `/sync/info` is `true`, which
-means `ADAPTERS` names at least one adapter. Until an app has a settings screen, you or the app
-call the routes in [SYNC-API.md](SYNC-API.md) section 5.8 directly. To enable the adapter:
+means `ADAPTERS` names at least one adapter. You or your app
+call the routes in [SYNC-API.md](SYNC-API.md) section 5.8. To enable the adapter:
 
 1. Paste your Ninety API token. Your app encrypts it on your device to a key the adapter holds, so
    the server never sees it.
