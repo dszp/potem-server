@@ -268,6 +268,24 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
       gone.status === 200 && goneBody.removed === "server_only" && (await cleared(token));
     out["server_only is never forwarded to the adapter"] = seen.length === 0;
 
+    // server_only must be a boolean: anything else is refused, and false is the same as absent.
+    token = await seed();
+    seen.length = 0;
+    const notBoolean = [
+      await remove({ confirm: "Example", server_only: "true" }),
+      await remove({ confirm: "Example", server_only: 1 }),
+      await remove({ confirm: "Example", server_only: null }),
+      await remove({ confirm: "Example", server_only: [true] }),
+    ];
+    out["server_only that isn't a boolean is 422 invalid_request, changes nothing and isn't forwarded"] =
+      (await Promise.all(notBoolean.map(async (r) => r.status === 422 && ((await r.json()) as { error?: string }).error === "invalid_request"))).every(Boolean) &&
+      (await intact(token)) &&
+      seen.length === 0;
+    answer = () => Response.json({ ok: true });
+    const falsy = await remove({ confirm: "Example", server_only: false });
+    out["server_only false is forwarded like an absent one"] = falsy.status === 200 && seen.length === 1 && (await intact(token));
+    answer = unreachable;
+
     token = await seed();
     seen.length = 0;
     answer = () => Response.json({ ok: true });

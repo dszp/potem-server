@@ -276,6 +276,9 @@ export async function adapterAction(
     // stay; the adapter's own copy of its credential and settings isn't
     // reached, and the credential no longer opens anything.
     const asked = ownerObject(body);
+    if (asked && Object.hasOwn(asked, "server_only") && typeof asked.server_only !== "boolean") {
+      return json({ error: "invalid_request" }, 422);
+    }
     if (asked?.server_only === true) {
       if (asked.confirm !== adapter.name) return json({ error: "confirmation_mismatch" }, 422);
       await ownerIndex(env).deleteAdapter(adapter.id);
