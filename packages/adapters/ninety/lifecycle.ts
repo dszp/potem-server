@@ -226,6 +226,10 @@ export interface SyncPassResult {
   state: AdapterStateName;
   inbound?: InboundReport;
   outbound?: OutboundResult;
+  // Whether the pass changed anything: the feed cursor, a task or a snapshot,
+  // or a write to Ninety. A pass cut off by its budget that got nowhere means
+  // the budget is too small for this account (handler.ts reports it).
+  progressed?: boolean;
   // Why the pass stopped; the adapter is then in state error.
   stopped?: InboundReport["stopped"] | OutboundResult["stopped"] | "not_configured" | "secrets_unreadable";
 }
@@ -259,6 +263,7 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   const now = d.now();
   // One tick's share of calls (budget.ts). The pass works on `capped`;
   // the closing report and warning use the plain `potem`, kept in reserve.
+  const feedBefore = await store.getMeta(FEED_META);
   const budget = new CallBudget(d.budget ?? DEFAULT_BUDGET);
   const capped = budgetedPotem(potem, budget);
   const ninety: NinetyFactory = (t, o) => d.ninety(t, { ...o, beforeRequest: () => budget.spendNinety() });
@@ -289,7 +294,9 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
     // The warning is sent again at the next pass; the report by reconcileReport.
     d.log("pass_report_failed", { status: e.status, code: e.code });
   }
-  return { ran: true, state: next, inbound, outbound };
+  const moved = inbound.created + inbound.updated + inbound.adopted + inbound.moved + inbound.repaired + inbound.released + inbound.owner_deleted + inbound.deleted + outbound.sent;
+  const progressed = moved > 0 || (await store.getMeta(FEED_META)) !== feedBefore;
+  return { ran: true, state: next, inbound, outbound, progressed };
 }
 
 async function stop(

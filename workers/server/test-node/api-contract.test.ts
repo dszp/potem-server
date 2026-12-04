@@ -240,7 +240,7 @@ describe("adapter settings and the adapter's report match section 5.8", () => {
       "`list_choices`", "`X-Potem-Adapter-Token`", "`X-Potem-Request-Id`", "`removed`", "`capabilities.adapters`",
       // The refusals and answers the apps act on by name.
       "`forget_pending`", "`confirmation_mismatch`", "`credential_revoked`", "`server_only`", "`token_missing`",
-      "`secrets_unreadable`", "`budget_exhausted`", "`backfill_failing`", "`revoke_all_connections`", "`confirm`",
+      "`secrets_unreadable`", "`budget_too_small`", "`invalid_request`", "`budget_exhausted`", "`backfill_failing`", "`revoke_all_connections`", "`confirm`",
     ];
     for (const w of words) expect([w, section.includes(w)]).toEqual([w, true]);
   });

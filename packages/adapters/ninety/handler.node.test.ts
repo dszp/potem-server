@@ -491,12 +491,26 @@ describe("the tick and a pass cut short by its budget", () => {
   it("an active adapter whose last pass ran out of budget goes on at the next tick, not at the poll time", async () => {
     const { h, n } = await world(Array.from({ length: 40 }, (_, i) => todo(i + 1)));
     await n.enabled("active");
-    const a = createNinetyAdapter({ ...n.deps(), budget: { potem: 4, ninety: 1000, reserve: 2 } });
+    const a = createNinetyAdapter({ ...n.deps(), budget: { potem: 4, ninety: 1000 } });
     await a.tick(NOW);
     expect(JSON.parse((await h.store.getMeta("last_pass"))!).errors).toBeGreaterThan(0);
     const before = h.requests.length;
     await a.tick(at(MIN));
     expect(h.requests.length).toBeGreaterThan(before);
+    await h.handler.drain();
+  });
+});
+
+describe("a budget too small to get anywhere", () => {
+  it("shows budget_too_small in the status until a pass moves forward", async () => {
+    const { h, n } = await world(Array.from({ length: 5 }, (_, i) => todo(i + 1)));
+    await n.enabled("enabling");
+    const small = createNinetyAdapter({ ...n.deps(), budget: { potem: 0, ninety: 1000 } });
+    await small.tick(NOW);
+    expect((await call(small, "GET", "/settings")).body.status.budget_too_small).toBe(true);
+    const fine = createNinetyAdapter({ ...n.deps(), budget: { potem: 1000, ninety: 1000 } });
+    await fine.tick(at(MIN));
+    expect((await call(fine, "GET", "/settings")).body.status.budget_too_small).toBe(false);
     await h.handler.drain();
   });
 });

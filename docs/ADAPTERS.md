@@ -80,7 +80,7 @@ its end) as the template:
   `op://` reference). Rotating it means removing the adapter and setting it up again: the
   adapter can no longer open what it stored. It doesn't fail: the settings form answers as usual
   with the token shown as not set and `secrets_unreadable: true`, the sync stops in `error`, and you
-  can paste the token again or remove the adapter (removing treats the unreadable secrets as absent).
+  can paste the token again (which replaces the unreadable one) or remove the adapter from the server only: the adapter itself can't remove anything it can no longer open, and answers 422 `secrets_unreadable`.
 
 **Server deployment file.** Add `vars.ADAPTERS` and an `adapters` list, for example
 `[{ "id": "ninety", "service": "<adapter worker name>" }]`. Each entry becomes a service binding
@@ -184,8 +184,10 @@ Remove has three steps, and the app sends them in order:
    own and any list it did not create or that still holds a task. If the server had already
    refused the adapter's credential, the answers say `credential_revoked: true` and the counts
    are 0: the server forgot the adapter or holds it under a newer credential.
-3. **Remove from the server only.** Offered only when step 2 answered `adapter_unavailable` or
-   `adapter_bad_response`, because the adapter can't answer. The app sends `confirm` with
+3. **Remove from the server only.** Offered only when step 1 or 2 answered `adapter_unavailable`,
+   `adapter_bad_response` or `secrets_unreadable` (the adapter can't open its own stored
+   credential, for example after `ADAPTER_SEAL_KEY` changed, and so can't tell what it owns; it
+   deletes and wipes nothing then). The app sends `confirm` with
    `server_only: true`, and the server alone deletes the adapter's credential, scope, ownership
    rows, remembered form and state. Tasks and lists stay, and the adapter's own copy of its
    settings and token is not touched. The credential no longer opens anything, and enabling
@@ -213,6 +215,18 @@ adapter spends at most 28 calls to the server, 2 more for its closing report, an
 Ninety. A big first import (hundreds of to-dos) finishes over several ticks: a pass that runs out
 records `budget_exhausted`, stays `enabling` (or goes on at the next tick when `active`), and
 the next tick continues from what it saved. The Node host has no such limit and allows 1000 of each.
+
+If a pass runs out of budget and changes nothing, the settings show `budget_too_small`: the
+import can't finish at this limit (the Ninety reads alone use more than the 18 requests, for a
+large account). The limit is not a setting today. Move the adapter to the Node host, or raise
+`DEFAULT_BUDGET` in `packages/adapters/ninety/budget.ts` (and, on Cloudflare, run the adapter on
+a paid plan, whose limit is 1000 subrequests per invocation) and deploy.
+
+**One caveat of per-list blocking.** A to-do is created or adopted unless its own target list
+still holds a task whose links aren't all read yet. A to-do you had already linked by hand to a
+task in a different list, whose links aren't read yet, can therefore be created again in its
+target list instead of adopting yours. Let the server finish reading links (`backfill`) before you
+enable the adapter if you have such tasks.
 
 ## What the adapter owns
 

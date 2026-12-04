@@ -91,6 +91,9 @@ const LAST_PASS_META = "last_pass";
 // "1" while the last pass ran out of its call budget (budget.ts): the next
 // tick goes on at once instead of waiting out poll_minutes.
 const MORE_META = "pass_more";
+// "1" while the last pass ran out of budget and changed nothing: no number of
+// ticks will finish the import at this budget (status.budget_too_small).
+const TOO_SMALL_META = "budget_too_small";
 // Named for Cloudflare, whose tail redaction covers header names that contain "token".
 const CREDENTIAL_HEADER = "x-potem-adapter-token";
 const ACTIONS: readonly LifecycleAction[] = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"];
@@ -242,6 +245,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       removal: await removalProgress(store),
       role: await readRole(store),
       secrets_unreadable: unreadable,
+      budget_too_small: (await store.getMeta(TOO_SMALL_META)) === "1",
       pending_deletions: await heldDeletions(store),
       planned_writes: settings.writes === "dry_run" ? await plannedRecords(store) : null,
     };
@@ -370,13 +374,16 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
   async function pass(d: AdapterDeps, now: Date): Promise<void> {
     let last: LastPass = { at: now.toISOString(), state: "error", stopped: "exception", errors: 0, blocked_lists: [] };
     let more = false;
+    let progressed = true;
     try {
       const r = await syncPass(d);
       last = { at: now.toISOString(), state: r.state, stopped: r.stopped ?? null, errors: (r.inbound?.errors.length ?? 0) + (r.outbound?.errors.length ?? 0), blocked_lists: r.inbound?.blocked_lists ?? [] };
+      progressed = r.progressed !== false;
       more = [...(r.inbound?.errors ?? []), ...(r.outbound?.errors ?? [])].includes("budget_exhausted");
     } finally {
       await store.putMeta(LAST_PASS_META, JSON.stringify(last));
       await store.putMeta(MORE_META, more ? "1" : "");
+      await store.putMeta(TOO_SMALL_META, more && !progressed ? "1" : "");
     }
   }
 

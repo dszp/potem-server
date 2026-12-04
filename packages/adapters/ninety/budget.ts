@@ -14,14 +14,15 @@ export interface BudgetLimits {
   potem: number;
   // Requests to Ninety, each page and each 429 retry counted.
   ninety: number;
-  // Potem calls kept back for the pass's closing report and token warning, which
-  // must go out however much the import spent.
-  reserve: number;
 }
+
+// The closing report and the token warning are not metered, so they go out
+// however much the import spent: at most this many Potem calls beyond `potem`.
+export const REPORT_RESERVE = 2;
 
 // 28 + 2 reserved Potem calls and 18 Ninety requests: 48, inside the free
 // plan's 50 with two spare for the host's own calls.
-export const DEFAULT_BUDGET: BudgetLimits = { potem: 28, ninety: 18, reserve: 2 };
+export const DEFAULT_BUDGET: BudgetLimits = { potem: 28, ninety: 18 };
 
 export class BudgetExhausted extends Error {
   constructor(readonly side: "potem" | "ninety") {
@@ -54,7 +55,7 @@ export class CallBudget {
 }
 
 // The same PotemApi, each call spent from the budget first. reportSelf is not
-// wrapped: the closing report is what the reserve is for.
+// wrapped: the closing report is what REPORT_RESERVE is for.
 export function budgetedPotem(potem: PotemApi, budget: CallBudget): PotemApi {
   return {
     changes: (cursor) => (budget.spendPotem(), potem.changes(cursor)),

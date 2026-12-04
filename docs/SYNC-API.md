@@ -1358,6 +1358,7 @@ fields below and ignore the rest.
 | `removal` | `null`, or `{ "done", "total" }` while the adapter is removing. |
 | `role` | `"admin"` or `"member"` once the adapter has learned it from Ninety, else `null`. |
 | `secrets_unreadable` | `true` when a stored secret (the Ninety token or the adapter's sealing key) can't be opened, for example after `ADAPTER_SEAL_KEY` changed; `false` otherwise. The form then shows the token as `{ "set": false }`, the answer is still 200, and a saved token replaces the unreadable one. The app tells the owner to paste the token again or remove the adapter. |
+| `budget_too_small` | `true` while the last sync pass ran out of its call budget and changed nothing, so no number of passes would finish; `false` otherwise. The app tells the owner to ask whoever runs the server to raise the limit. |
 | `pending_deletions` | The count of deletions held for `confirm_deletions`, or `null` when none is held. |
 | `planned_writes` | `null` unless `writes` is `"dry_run"`. Otherwise the dry run's last 50 records, oldest first, each `{ "todo", "fields", "reason", "at" }`: `todo` a Ninety to-do id, `fields` field names, `reason` `"owner_edit"` or `"owner_deleted"`, `at` an ISO time. Never a title or text. |
 
@@ -1430,6 +1431,9 @@ Every other action reaches the adapter whatever the state, so the owner can `pau
   the counts of what removing deletes, and changes nothing. When the server had already
   refused the adapter's credential (it forgot the adapter, or holds it under a newer
   credential), the answer carries `"credential_revoked": true`, and the counts are 0.
+- Whatever the body, when the adapter can't open its own stored credential (for example after
+  `ADAPTER_SEAL_KEY` changed) it answers 422 `secrets_unreadable` and changes nothing: it may still
+  own tasks it can no longer find out about. The app then offers the server-only step below.
 - `{ "confirm": "<name>" }`, the adapter's `name` from `ADAPTERS`: the removal starts. The answer is
   200 `{ "state": "removing", "preview", "credential_revoked"? }`. A `confirm` that isn't the
   name is 422 `confirmation_mismatch` with the same `preview`. The server only forwards this body,
@@ -1440,8 +1444,9 @@ Every other action reaches the adapter whatever the state, so the owner can `pau
   `{ "removed": "server_only" }`. It never calls the adapter. The tasks and lists stay. The
   adapter's own copy of its credential, token and settings isn't touched, but the credential
   no longer opens anything on the server, and enabling again needs a fresh token. A wrong `confirm`
-  is 422 `confirmation_mismatch`. An app offers this step only after the plain remove
-  answered `adapter_unavailable` or `adapter_bad_response`: it is the way out of an adapter that
+  is 422 `confirmation_mismatch`, and a `server_only` that isn't a boolean is 422
+  `invalid_request`; `false` is the same as leaving it out. An app offers this step only after the
+  plain remove answered `adapter_unavailable`, `adapter_bad_response` or `secrets_unreadable`: it is the way out of an adapter that
   can't answer, never a fallback for a refusal, a `busy` or a mismatch.
 
 **`confirm_deletions`.** The body is `{ "count": <integer> }`, the `pending_deletions` the app

@@ -23,7 +23,7 @@ import type { AdapterRelay } from "./adapter-transport";
 export const ADAPTER_ID = "ninety";
 export const TICK_MS = 60_000;
 // What one tick may spend (adapters/ninety/budget.ts); not limited by a platform here, only bounded.
-export const NODE_BUDGET: BudgetLimits = { potem: 1000, ninety: 1000, reserve: 2 };
+export const NODE_BUDGET: BudgetLimits = { potem: 1000, ninety: 1000 };
 
 // Beside the server's database and named after it, so two servers in one
 // directory don't share an adapter database.

@@ -515,6 +515,7 @@ export function AdapterActions({
           </button>
         )}
       </div>
+      {s.budget_too_small && <p role="alert">The sync can't finish within its limit of calls per run. Ask whoever runs the server to raise it.</p>}
       {s.secrets_unreadable && <p role="alert">A saved secret can't be read. Paste the Ninety token again, or remove the adapter.</p>}
       {s.pending_deletions > 0 && (
         <div className="adapter-hold">

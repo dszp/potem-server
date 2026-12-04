@@ -91,8 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `invalid_state`, reason `forget_pending`; 503 when the mark can't be read), and retries on
     both hosts' heartbeat.
   - A stored secret that can't be opened (another `ADAPTER_SEAL_KEY`) no longer crashes: the
-    settings answer 200 with the token unset and `secrets_unreadable`, remove works, and the sync
-    stops in `error`.
+    settings answer 200 with the token unset and `secrets_unreadable`, and the sync stops in
+    `error`. Remove answers 422 `secrets_unreadable` and wipes nothing (the adapter can't tell what
+    it owns); the app then offers the server-only removal. `server_only` must be a boolean
+    (422 `invalid_request` otherwise). A pass cut off by its budget that changes nothing shows
+    `budget_too_small`.
   - A tick spends at most 28 server calls, 2 for its report and 18 Ninety requests (inside the
     free plan's 50 subrequests); a big first import finishes over several ticks. The Node host
     allows 1000 of each.

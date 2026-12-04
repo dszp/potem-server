@@ -432,6 +432,8 @@ describe("status block", () => {
     // null from the adapter reads as none held, role unknown, and an old last_pass has no blocked lists.
     expect(parsed({ status: { state: "error", secrets_unreadable: true } }).status.secrets_unreadable).toBe(true);
     expect(parsed({ status: { state: "error" } }).status.secrets_unreadable).toBe(false);
+    expect(parsed({ status: { state: "enabling", budget_too_small: true } }).status.budget_too_small).toBe(true);
+    expect(parsed({ status: { state: "enabling" } }).status.budget_too_small).toBe(false);
     const old = parsed({ status: { state: "active", role: null, pending_deletions: null, last_pass: { at: "2026-12-03T14:30:00.000Z", state: "active", stopped: null, errors: 0 } } }).status;
     expect(old).toMatchObject({ role: null, pending_deletions: 0, last_pass: { blocked_lists: [] } });
   });

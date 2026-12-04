@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BudgetExhausted, CallBudget, DEFAULT_BUDGET } from "./budget";
+import { BudgetExhausted, CallBudget, DEFAULT_BUDGET, REPORT_RESERVE } from "./budget";
 
 describe("CallBudget", () => {
   it("spends one call at a time and refuses past the limit", () => {
@@ -26,7 +26,7 @@ describe("CallBudget", () => {
   });
 
   it("the default keeps one tick inside the free plan's 50 subrequests, with the reserve", () => {
-    expect(DEFAULT_BUDGET.potem + DEFAULT_BUDGET.reserve + DEFAULT_BUDGET.ninety).toBeLessThan(50);
-    expect(DEFAULT_BUDGET.potem + DEFAULT_BUDGET.reserve).toBeLessThanOrEqual(30);
+    expect(DEFAULT_BUDGET.potem + REPORT_RESERVE + DEFAULT_BUDGET.ninety).toBeLessThan(50);
+    expect(DEFAULT_BUDGET.potem + REPORT_RESERVE).toBeLessThanOrEqual(30);
   });
 });

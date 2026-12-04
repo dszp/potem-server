@@ -414,7 +414,7 @@ describe("remove, then enable again", () => {
 });
 
 describe("a tick's call budget", () => {
-  const counted = (h: Awaited<ReturnType<typeof setup>>, n: ReturnType<typeof ninetyWorld>, budget: { potem: number; ninety: number; reserve: number }) => {
+  const counted = (h: Awaited<ReturnType<typeof setup>>, n: ReturnType<typeof ninetyWorld>, budget: { potem: number; ninety: number }) => {
     const calls = { n: 0 };
     const deps = {
       ...n.deps(),
@@ -430,7 +430,7 @@ describe("a tick's call budget", () => {
     const todos = Array.from({ length: 60 }, (_, i) => todo(i + 1));
     const n = ninetyWorld(h, todos);
     await n.enabled("enabling");
-    const { deps, calls } = counted(h, n, { potem: 4, ninety: 1000, reserve: 2 });
+    const { deps, calls } = counted(h, n, { potem: 4, ninety: 1000 });
     const stopped: string[][] = [];
     for (let pass = 0; pass < 40; pass++) {
       calls.n = 0;
@@ -452,12 +452,27 @@ describe("a tick's call budget", () => {
     await h.handler.drain();
   });
 
+  it("a pass that is cut off and gets nowhere says so; one that moves forward doesn't", async () => {
+    const h = await setup({ scope: [LIST_A, LIST_B] });
+    const n = ninetyWorld(h, Array.from({ length: 30 }, (_, i) => todo(i + 1)));
+    await n.enabled("enabling");
+    const stuck = await syncPass({ ...n.deps(), budget: { potem: 0, ninety: 1000 } });
+    expect(stuck.inbound?.errors).toContain("budget_exhausted");
+    expect(stuck.progressed).toBe(false);
+    const moving = await syncPass({ ...n.deps(), budget: { potem: 4, ninety: 1000 } });
+    expect(moving.inbound?.errors).toContain("budget_exhausted");
+    expect(moving.progressed).toBe(true);
+    const done = await syncPass({ ...n.deps(), budget: { potem: 1000, ninety: 1000 } });
+    expect(done.progressed).toBe(true);
+    await h.handler.drain();
+  });
+
   it("the Ninety side is cut off by the same budget, through the client's hook", async () => {
     const h = await setup();
     const n = ninetyWorld(h, [todo(1)]);
     await n.enabled("enabling");
     const seen: (() => void)[] = [];
-    const deps = { ...n.deps(), budget: { potem: 50, ninety: 3, reserve: 0 }, ninety: ((t: string, o?: { beforeRequest?: () => void }) => (o?.beforeRequest && seen.push(o.beforeRequest), n.factory(t, o))) as typeof n.factory };
+    const deps = { ...n.deps(), budget: { potem: 50, ninety: 3 }, ninety: ((t: string, o?: { beforeRequest?: () => void }) => (o?.beforeRequest && seen.push(o.beforeRequest), n.factory(t, o))) as typeof n.factory };
     await syncPass(deps);
     const spend = seen[0];
     expect(spend).toBeTypeOf("function");
