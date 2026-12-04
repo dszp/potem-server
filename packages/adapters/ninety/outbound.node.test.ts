@@ -100,7 +100,7 @@ describe("syncOutbound", () => {
       return new Response("{}", { status: 503 });
     };
     // The host's factory, passing allowWrites through as the hosts do.
-    const factory = (token: string, o?: { allowWrites: boolean }) => createNinetyClient({ token, fetch, allowWrites: o?.allowWrites === true, sleep: async () => {} });
+    const factory = (token: string, o?: { allowWrites?: boolean }) => createNinetyClient({ token, fetch, allowWrites: o?.allowWrites === true, sleep: async () => {} });
     const log = () => {};
     const pass = async () => {
       await syncInbound({ potem: h.potem, ninety: factory("tok"), store: h.store, now: NOW });

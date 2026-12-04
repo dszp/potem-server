@@ -64,7 +64,8 @@ export interface Snapshot {
 
 // A Ninety client for a token. Only outbound.ts asks for one that can write
 // (allowWrites set); the hosts pass the option through and never set it.
-export type NinetyFactory = (token: string, o?: { allowWrites: boolean }) => NinetyClient;
+// timeoutMs is each request's deadline (the client's default when absent).
+export type NinetyFactory = (token: string, o?: { allowWrites?: boolean; timeoutMs?: number }) => NinetyClient;
 
 // Structured log lines: ids, counts and codes, never titles or text.
 export type Logger = (event: string, fields: Record<string, unknown>) => void;

@@ -67,6 +67,27 @@ const withCredentials = (h: Awaited<ReturnType<typeof setup>>, d: AdapterDeps): 
   potem: (credential: string) => createPotemApi({ origin: ORIGIN, credential, send: (req: Request) => h.handler.adapterApi(req) }),
 });
 
+// A pass held inside its first feed read until the test lets it go.
+async function heldPass() {
+  const { h, n } = await active();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const inPass = new Promise<void>((r) => (entered = r));
+  const changes = h.potem.changes;
+  h.potem.changes = async (c) => {
+    entered();
+    await gate;
+    return changes(c);
+  };
+  const go = () => {
+    h.potem.changes = changes;
+    release();
+  };
+  return { h, n, inPass, go };
+}
+
+
 describe("GET /settings", () => {
   it("GET settings never returns the token", async () => {
     const { h, n } = await world();
@@ -212,6 +233,71 @@ describe("PUT /settings", () => {
     expect(await h.store.getMeta(IDENTITY_META)).toBeNull();
     expect((await h.store.getSettings()).rev).toBe(form.rev);
     await h.handler.drain();
+  });
+
+  describe("a token save is bounded inside the server's deadline without the signal", () => {
+    const tokenPut = async (a: NinetyAdapter) => {
+      const { form, token } = await sealed(a, "tok-new");
+      return request("PUT", "/settings", { rev: form.rev, values: { ...form.values, poll_minutes: 15 }, sealed_secrets: { token } });
+    };
+
+    it("gives up (busy) when the chain is held longer than the token wait, though the action wait is longer", async () => {
+      const { h, n, inPass, go } = await heldPass();
+      const a = createNinetyAdapter(n.deps(), { actionWaitMs: 5000, tokenWaitMs: 20 });
+      const before = await h.store.getSecret("token");
+      const put = await tokenPut(a);
+      const ticking = a.tick(NOW);
+      await inPass;
+      const t0 = Date.now();
+      expect((await a.relay(put)).status).toBe(409);
+      expect(Date.now() - t0).toBeLessThan(1000);
+      go();
+      await ticking;
+      expect(await h.store.getSecret("token")).toBe(before);
+      await h.handler.drain();
+    });
+
+    it("an action without a token still waits the action wait", async () => {
+      const { n, inPass, go } = await heldPass();
+      const a = createNinetyAdapter(n.deps(), { actionWaitMs: 300, tokenWaitMs: 20 });
+      const ticking = a.tick(NOW);
+      await inPass;
+      const acting = a.relay(request("POST", "/actions/pause", {}));
+      await new Promise((r) => setTimeout(r, 60));
+      go();
+      await ticking;
+      expect((await acting).status).toBe(200);
+    });
+
+    it("gives up when Ninety takes longer than the check's deadline, and saves nothing", async () => {
+      const { h, n } = await world();
+      const d = n.deps();
+      const hang = createNinetyAdapter({
+        ...d,
+        ninety: (t, o) => {
+          const c = d.ninety(t, o);
+          return { ...c, usersByEmail: () => new Promise(() => {}) };
+        },
+      }, { tokenCheckTotalMs: 30 });
+      const before = await h.store.getSecret("token");
+      const t0 = Date.now();
+      const r = await read(await hang.relay(await tokenPut(hang)));
+      expect(Date.now() - t0).toBeLessThan(1000);
+      expect(r.status).toBe(422);
+      expect(r.body.errors.map((e: { field: string }) => e.field)).toEqual(["token"]);
+      expect(await h.store.getSecret("token")).toBe(before);
+      await h.handler.drain();
+    });
+
+    it("hands each Ninety request the short timeout", async () => {
+      const { h, n } = await world();
+      const d = n.deps();
+      const seen: (number | undefined)[] = [];
+      const a = createNinetyAdapter({ ...d, ninety: (t, o) => (seen.push(o?.timeoutMs), d.ninety(t, o)) }, { tokenCheckTimeoutMs: 1234 });
+      expect((await a.relay(await tokenPut(a))).status).toBe(200);
+      expect(seen).toContain(1234);
+      await h.handler.drain();
+    });
   });
 
   it("a save refused as stale stores no identity and no token", async () => {
@@ -409,26 +495,6 @@ describe("the tick", () => {
 });
 
 describe("one thing at a time", () => {
-  // A pass held inside its first feed read until the test lets it go.
-  async function heldPass() {
-    const { h, n } = await active();
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    let entered!: () => void;
-    const inPass = new Promise<void>((r) => (entered = r));
-    const changes = h.potem.changes;
-    h.potem.changes = async (c) => {
-      entered();
-      await gate;
-      return changes(c);
-    };
-    const go = () => {
-      h.potem.changes = changes;
-      release();
-    };
-    return { h, n, inPass, go };
-  }
-
   it("an owner's action waits for a pass in progress", async () => {
     const { h, n, inPass, go } = await heldPass();
     const a = createNinetyAdapter(n.deps());
