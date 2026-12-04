@@ -46,6 +46,8 @@ beforeEach(() => {
   copyFileSync(join(realRoot, "workers/server/wrangler.example.jsonc"), join(root, "workers/server/wrangler.example.jsonc"));
   mkdirSync(join(root, "workers/web"), { recursive: true });
   copyFileSync(join(realRoot, "workers/web/wrangler.example.jsonc"), join(root, "workers/web/wrangler.example.jsonc"));
+  mkdirSync(join(root, "workers/adapter-ninety"), { recursive: true });
+  copyFileSync(join(realRoot, "workers/adapter-ninety/wrangler.example.jsonc"), join(root, "workers/adapter-ninety/wrangler.example.jsonc"));
   writeDeployment("alpha", alphaFile);
   writeDeployment("beta", betaFile);
 });
@@ -666,5 +668,70 @@ describe("main: a web deployment", () => {
     const h = harness({ apiImpl: liveApi({ getWorkerKv: async () => ({ found: true, kv: { OAUTH_KV: "other" } }) }) });
     expect(await main(["check", "web"], h.deps)).toBe(1);
     expect(h.logs.at(-1)).toMatch(/worker_name: .*server Worker/);
+  });
+});
+
+describe("main: an adapter deployment", () => {
+  const adapterFile = {
+    kind: "adapter",
+    account_id: ACCOUNT,
+    worker_name: "example-adapter-ninety",
+    workers_dev: false,
+    preview_urls: false,
+    server_service: "example-alpha",
+  };
+  const adapterPaths = () => deploymentPaths(root, "adapter");
+  const privateWorker = liveApi({
+    getWorkerKv: async () => ({ found: true, kv: {} }),
+    getSubdomain: async () => ({ enabled: false, previews_enabled: false }),
+  });
+  beforeEach(() => writeDeployment("adapter", adapterFile));
+
+  it("renders from the adapter example with a SERVER binding to the server's AdapterApi", async () => {
+    const h = harness();
+    expect(await main(["render", "adapter"], h.deps)).toBe(0);
+    const out = JSON.parse(h.logs.join("\n"));
+    expect(out.name).toBe("example-adapter-ninety");
+    expect(out.workers_dev).toBe(false);
+    expect(out.preview_urls).toBe(false);
+    expect("routes" in out).toBe(false);
+    expect(out.services).toEqual([{ binding: "SERVER", service: "example-alpha", entrypoint: "AdapterApi" }]);
+  });
+
+  it("checks a private live adapter without a host check", async () => {
+    const h = harness({ apiImpl: privateWorker });
+    expect(await main(["check", "adapter"], h.deps)).toBe(0);
+    expect(existsSync(adapterPaths().rendered)).toBe(true);
+  });
+
+  it("refuses a live adapter whose workers.dev address is on, and writes no rendered config", async () => {
+    const h = harness({ apiImpl: liveApi({ getWorkerKv: async () => ({ found: true, kv: {} }), getSubdomain: async () => ({ enabled: true, previews_enabled: false }) }) });
+    expect(await main(["check", "adapter"], h.deps)).toBe(1);
+    expect(h.logs.at(-1)).toMatch(/^refused: deployments\/adapter\/deployment\.jsonc: workers_dev: /);
+    expect(existsSync(adapterPaths().rendered)).toBe(false);
+  });
+
+  it("refuses to deploy over a live adapter whose preview URLs are on", async () => {
+    const h = harness({ apiImpl: liveApi({ getWorkerKv: async () => ({ found: true, kv: {} }), getSubdomain: async () => ({ enabled: false, previews_enabled: true }) }) });
+    expect(await main(["deploy", "adapter"], h.deps)).toBe(1);
+    expect(h.logs.at(-1)).toMatch(/preview_urls: /);
+    expect(h.spawns).toEqual([]);
+  });
+
+  it("pushes only ADAPTER_SEAL_KEY", async () => {
+    writeFileSync(adapterPaths().devVars, "ADAPTER_SEAL_KEY=0123456789abcdef0123456789abcdef0123\nMS_CLIENT_SECRET=not-for-the-adapter\n");
+    const h = harness({ apiImpl: privateWorker });
+    expect(await main(["secrets", "adapter"], h.deps)).toBe(0);
+    const puts = h.runs.filter((r) => r.cmd === process.execPath);
+    expect(puts.map((p) => p.args[3])).toEqual(["ADAPTER_SEAL_KEY"]);
+    expect(puts[0].opts?.stdin).toBe("0123456789abcdef0123456789abcdef0123");
+  });
+
+  it("refuses a file that asks for a public adapter before any API call", async () => {
+    writeDeployment("adapter", { ...adapterFile, workers_dev: true });
+    const h = harness({ apiImpl: privateWorker });
+    expect(await main(["check", "adapter"], h.deps)).toBe(1);
+    expect(h.apiCalls()).toBe(0);
+    expect(h.logs.at(-1)).toMatch(/workers_dev: /);
   });
 });

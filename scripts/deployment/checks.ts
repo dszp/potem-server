@@ -20,6 +20,9 @@ export function normalizeHost(h: string): string {
 export const ownFile = (dep: DeploymentFile): string => `deployments/${dep.name}/deployment.jsonc`;
 
 export function checkBaseUrl(dep: DeploymentFile, file: string): void {
+  // An adapter has no public host to check; the schema refuses a base_url,
+  // custom_domains and a workers.dev address for it.
+  if (dep.kind === "adapter") return;
   const refuse = (field: string, reason: string): never => {
     throw new DeploymentRefusal(file, field, reason);
   };
@@ -84,7 +87,8 @@ export function checkCrossFiles(dep: DeploymentFile, others: LoadedDeployment[])
     dep.custom_domains.forEach((d, i) => {
       if (theirDomains.includes(normalizeHost(d))) refuse(`custom_domains[${i}]`, "same custom domain");
     });
-    if (canonicalUrl(o.base_url) === canonicalUrl(dep.base_url)) refuse("base_url", "same base_url");
+    // An adapter has no base_url to share.
+    if (dep.base_url !== "" && canonicalUrl(o.base_url) === canonicalUrl(dep.base_url)) refuse("base_url", "same base_url");
   }
 }
 

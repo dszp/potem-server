@@ -45,6 +45,9 @@ describe("secretNames", () => {
   it("is only WEB_SESSION_SECRET for a web deployment", () => {
     expect([...secretNames("web")]).toEqual(["WEB_SESSION_SECRET"]);
   });
+  it("is only ADAPTER_SEAL_KEY for an adapter deployment", () => {
+    expect([...secretNames("adapter")]).toEqual(["ADAPTER_SEAL_KEY"]);
+  });
 });
 
 describe("readDevVar", () => {

@@ -10,6 +10,7 @@ import {
   type DeploymentFile,
 } from "../schema.ts";
 import {
+  ADAPTER_EXAMPLE,
   SERVER_EXAMPLE,
   WEB_EXAMPLE,
   exampleFor,
@@ -211,11 +212,87 @@ const webDep = (over: Partial<DeploymentFile> = {}): DeploymentFile => ({
 });
 const renderWeb = (dep: DeploymentFile = webDep()) => renderConfig(webExample(), dep, opts);
 
+const adapterExampleText = readFileSync(join(repoRoot, "workers/adapter-ninety/wrangler.example.jsonc"), "utf8");
+const adapterExample = () => parseJsonc(adapterExampleText, "workers/adapter-ninety/wrangler.example.jsonc") as WranglerConfig;
+const adapterDep = (over: Partial<DeploymentFile> = {}): DeploymentFile => ({
+  name: "fixture",
+  kind: "adapter",
+  account_id: "0123456789abcdef0123456789abcdef",
+  worker_name: "example-potem-adapter-ninety",
+  base_url: "",
+  workers_dev: false,
+  preview_urls: false,
+  custom_domains: [],
+  kv: {},
+  r2: {},
+  vars: {},
+  server_service: "example-potem",
+  ...over,
+});
+const renderAdapter = (dep: DeploymentFile = adapterDep()) => renderConfig(adapterExample(), dep, opts);
+
 describe("exampleFor", () => {
   it("names the example each kind renders from", () => {
     expect(exampleFor("server")).toBe(SERVER_EXAMPLE);
     expect(exampleFor("web")).toBe(WEB_EXAMPLE);
+    expect(exampleFor("adapter")).toBe(ADAPTER_EXAMPLE);
     expect(WEB_EXAMPLE).toBe("workers/web/wrangler.example.jsonc");
+    expect(ADAPTER_EXAMPLE).toBe("workers/adapter-ninety/wrangler.example.jsonc");
+  });
+});
+
+describe("renderConfig for an adapter deployment", () => {
+  it("renders from the adapter example (render uses the adapter example)", () => {
+    const root = mkdtempSync(join(tmpdir(), "potem-render-adapter-"));
+    try {
+      mkdirSync(join(root, "workers/adapter-ninety"), { recursive: true });
+      writeFileSync(join(root, "workers/adapter-ninety/wrangler.example.jsonc"), adapterExampleText);
+      const out = loadAndRender(root, adapterDep({ name: "scratch" }));
+      expect(out.name).toBe("example-potem-adapter-ninety");
+      expect(resolve(join(root, ".wrangler/deployments/scratch"), out.main as string)).toBe(join(root, "workers/adapter-ninety/src/worker.ts"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("has workers_dev false, preview_urls false and no routes", () => {
+    const out = renderAdapter();
+    expect(out.workers_dev).toBe(false);
+    expect(out.preview_urls).toBe(false);
+    expect("routes" in out).toBe(false);
+    expect("route" in out).toBe(false);
+  });
+
+  it("binds SERVER to the server's AdapterApi entrypoint from server_service", () => {
+    expect(renderAdapter().services).toEqual([{ binding: "SERVER", service: "example-potem", entrypoint: "AdapterApi" }]);
+  });
+
+  it("keeps the cron, the Durable Object binding and its migration", () => {
+    const out = renderAdapter();
+    expect(out.triggers).toEqual({ crons: ["* * * * *"] });
+    expect((out.durable_objects as { bindings: unknown[] }).bindings).toEqual([{ name: "NINETY_STATE", class_name: "NinetyAdapterState" }]);
+    expect(out.migrations).toEqual([{ tag: "v1", new_sqlite_classes: ["NinetyAdapterState"] }]);
+  });
+
+  it("sets no SERVICE_BASE_URL or WEB_ORIGIN, and no KV or R2 bindings", () => {
+    const out = renderAdapter();
+    expect(JSON.stringify(out)).not.toMatch(/SERVICE_BASE_URL|WEB_ORIGIN/);
+    expect("kv_namespaces" in out).toBe(false);
+    expect("r2_buckets" in out).toBe(false);
+  });
+
+  it("leaves no example placeholder once server_service is set", () => {
+    expect(findPlaceholders(renderAdapter())).toEqual([]);
+  });
+
+  it("keeps request signals on, which the relay's abort depends on", () => {
+    expect(renderAdapter().compatibility_flags).toContain("enable_request_signal");
+  });
+
+  it("never lets a route through even when the file carries custom_domains", () => {
+    // The schema refuses these; the render must not trust that.
+    const out = renderAdapter(adapterDep({ custom_domains: ["adapter.example.com"] }));
+    expect("routes" in out).toBe(false);
   });
 });
 
