@@ -1329,6 +1329,34 @@ describe("the adapters route kind (SYNC-API 5.8)", () => {
     }
   });
 
+  it("keeps Retry-After only as seconds on a 503 or 429", async () => {
+    const jar = await signedIn();
+    const cases: [number, string, string | null][] = [
+      [503, "30", "30"],
+      [429, "5", "5"],
+      [503, "soon", null],
+      [503, "Wed, 21 Oct 2026 07:28:00 GMT", null],
+      [503, "123456", null],
+      [200, "30", null],
+      [409, "30", null],
+    ];
+    for (const [status, value, kept] of cases) {
+      reply(status, { error: "x" }, { "retry-after": value });
+      const res = await call(jar, "adapters/example/settings", "GET");
+      expect(res.headers.get("retry-after"), `${status} ${value}`).toBe(kept);
+    }
+  });
+
+  it("never forwards Set-Cookie on a 409 or 503", async () => {
+    const jar = await signedIn();
+    for (const status of [409, 503]) {
+      reply(status, { error: "x" }, { "set-cookie": "a=b" });
+      const res = await call(jar, "adapters/example/settings", "PUT", "{}");
+      expect(res.status).toBe(status);
+      expect(res.headers.get("set-cookie"), String(status)).toBeNull();
+    }
+  });
+
   it("passes a 204 through with no body and never forwards Set-Cookie", async () => {
     const jar = await signedIn();
     server.apiReply = () => new Response(null, { status: 204, headers: { "set-cookie": "a=b" } });
@@ -1366,6 +1394,8 @@ describe("the adapters route kind (SYNC-API 5.8)", () => {
   it("allows a bodiless action but refuses a non-JSON body with 415", async () => {
     const jar = await signedIn();
     expect((await call(jar, "adapters/example/actions/enable", "POST", null, { "x-potem": "1", origin: WEB })).status).toBe(200);
+    expect(adapterCalls()[0].body?.byteLength ?? 0).toBe(0);
+    expect(adapterCalls()[0].headers.get("content-type")).toBeNull();
     const res = await call(jar, "adapters/example/actions/enable", "POST", "x", { ...POST_HEADERS, "content-type": "text/plain" });
     expect(res.status).toBe(415);
     expect(adapterCalls()).toHaveLength(1);
@@ -1375,6 +1405,9 @@ describe("the adapters route kind (SYNC-API 5.8)", () => {
     const jar = await signedIn();
     const declared = await call(jar, "adapters/example/settings", "PUT", batchOfSize(64 * 1024 + 1));
     expect(declared.status).toBe(413);
+    const lied = await call(jar, "adapters/example/settings", "PUT", "{}", { ...POST_HEADERS, "content-length": String(64 * 1024 + 1) });
+    expect(lied.status).toBe(413);
+    expect(await lied.json()).toEqual({ error: "body_too_large", max: 64 * 1024 });
     const { stream, state } = chunkedBody(100, 1024);
     const chunked = await call(jar, "adapters/example/settings", "PUT", stream, POST_HEADERS, { duplex: "half" } as RequestInit);
     expect(chunked.status).toBe(413);
@@ -1385,9 +1418,20 @@ describe("the adapters route kind (SYNC-API 5.8)", () => {
 
   it("answers signed-out and refresh-needed before reading a write body", async () => {
     const jar = await signedIn();
-    now += 11.5 * 3600; // past the refresh window
-    const res = await call(jar, "adapters/example/actions/pause", "POST", "{}");
-    expect([401]).toContain(res.status);
+    const attempt = async () => {
+      const { stream, state } = chunkedBody(4, 1024);
+      const res = await call(jar, "adapters/example/settings", "PUT", stream, POST_HEADERS, { duplex: "half" } as RequestInit);
+      expect(state.pulled).toBe(0);
+      return res;
+    };
+    now += 3600 - 30; // inside the refresh window, before the idle end
+    let res = await attempt();
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "session_refresh_needed" });
+    now += 24 * 3600; // past the idle end
+    res = await attempt();
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "signed_out" });
     expect(adapterCalls()).toHaveLength(0);
   });
 });

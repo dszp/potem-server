@@ -279,7 +279,7 @@ export async function handleApi(req: Request, cfg: BffConfig): Promise<Response>
   if (!route) return jsonResponse({ error: "not_found" }, 404);
   if (route.kind === "adapters" && route.badName) return badRequest();
   const allowed = "methods" in route ? route.methods : [route.method];
-  if (!allowed.includes(req.method as never)) return jsonResponse({ error: "method_not_allowed" }, 405, [], { allow: allowed.join(", ") });
+  if (!allowed.some((m) => m === req.method)) return jsonResponse({ error: "method_not_allowed" }, 405, [], { allow: allowed.join(", ") });
   switch (route.kind) {
     case "read":
       return getRead(req, cfg, route.path + url.search);
@@ -447,12 +447,12 @@ async function postUpload(req: Request, cfg: BffConfig, target: string, params: 
 /**
  * The adapter routes (§5.8). A GET goes straight upstream; a PUT or POST runs
  * the mutations checks in the same order (CSRF, media type, declared length,
- * session, then the capped read) and forwards the exact bytes. An action may
+ * session, then the capped read) and forwards the exact bytes (none for an empty body). An action may
  * carry no body, so the media type is checked only when one is sent.
  *
  * Unlike the other writes, the answer keeps Retry-After: the server's 503
  * adapter_unavailable carries `Retry-After: 30` and the settings screen
- * schedules its retry from it. 409, 422 and 502 pass through with their JSON
+ * schedules its retry from it, when it is whole seconds on a 503 or 429. 409, 422 and 502 pass through with their JSON
  * bodies; a 401 or redirect is still replaced, and Set-Cookie is never kept.
  */
 async function adapters(req: Request, cfg: BffConfig, target: string): Promise<Response> {
@@ -470,8 +470,9 @@ async function adapters(req: Request, cfg: BffConfig, target: string): Promise<R
     if (headers instanceof Response) return headers;
     const body = await readCapped(req.body, ADAPTERS_MAX_BYTES);
     if (!body) return adaptersTooLarge();
-    headers.set("content-type", "application/json");
-    init = { method: req.method, headers, body };
+    // A bodiless action goes on bodiless, as the server's relay does.
+    if (body.byteLength > 0) headers.set("content-type", "application/json");
+    init = { method: req.method, headers, ...(body.byteLength > 0 ? { body } : {}) };
   }
   const { res, replaced } = await callUpstream(req, cfg, target, init);
   if (replaced) return replaced;
@@ -483,7 +484,9 @@ async function adapters(req: Request, cfg: BffConfig, target: string): Promise<R
     keepType(out, ["application/json"]);
   }
   const retryAfter = res.headers.get("retry-after");
-  if (retryAfter !== null) out.set("retry-after", retryAfter);
+  // Only the seconds form, only where the server sets it (503 adapter_unavailable)
+  // or a platform limit might (429); anything else is the page's to ignore.
+  if (retryAfter !== null && (res.status === 503 || res.status === 429) && /^\d{1,5}$/.test(retryAfter)) out.set("retry-after", retryAfter);
   return new Response(res.body, { status: res.status, headers: out });
 }
 
