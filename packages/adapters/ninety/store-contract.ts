@@ -5,12 +5,14 @@
 // clear.
 
 import { describe, expect, it } from "vitest";
-import { StaleSettings, type AdapterStore, type SecretName, type Snapshot } from "./ports";
+import { StaleSettings, UnreadableSecret, type AdapterStore, type SecretName, type Snapshot } from "./ports";
 import { DEFAULT_SETTINGS } from "./settings";
 
 export interface StoreUnderTest {
   store: AdapterStore;
   dump(): Promise<string>;
+  // Replaces the stored value of a secret with one no seal key opens.
+  corrupt(name: SecretName): Promise<void>;
 }
 
 const SECRET = "test-token-not-real-4f1c9e";
@@ -145,6 +147,23 @@ export function storeContract(name: string, make: () => Promise<StoreUnderTest>)
       await store.deleteSecret("token");
       expect(await store.getSecret("token")).toBeNull();
       expect(await store.getSecret("credential")).toBe("pad_made-up-credential");
+    });
+
+    it("names a stored secret it can't open, apart from a missing one, and lets it be replaced or deleted", async () => {
+      const { store, corrupt } = await make();
+      for (const n of Object.keys(CONTRACT_SECRETS) as SecretName[]) {
+        await store.putSecret(n, CONTRACT_SECRETS[n]);
+        await corrupt(n);
+        const err = await store.getSecret(n).then(() => null, (e: unknown) => e);
+        expect(err, n).toBeInstanceOf(UnreadableSecret);
+        expect((err as UnreadableSecret).secret).toBe(n);
+        expect((err as Error).message).not.toContain(CONTRACT_SECRETS[n]);
+        await store.putSecret(n, "replacement-not-real");
+        expect(await store.getSecret(n), n).toBe("replacement-not-real");
+        await corrupt(n);
+        await store.deleteSecret(n);
+        expect(await store.getSecret(n), n).toBeNull();
+      }
     });
 
     it("never holds a secret in clear", async () => {

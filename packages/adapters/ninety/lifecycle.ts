@@ -33,7 +33,7 @@ import { IDENTITY_META } from "./identity";
 import { ADAPTER, INSTALL_ID_META, STATE_META } from "./ids";
 import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
 import { DRY_RUN_DONE_META, syncOutbound, WRITES_GEN_META, writesGen, type OutboundResult } from "./outbound";
-import type { AdapterDeps, AdapterStateName, AdapterStore, ListRef, Mutation, NinetySettings, PotemApi, Writes } from "./ports";
+import { UnreadableSecret, type AdapterDeps, type AdapterStateName, type AdapterStore, type ListRef, type Mutation, type NinetySettings, type PotemApi, type SecretName, type Writes } from "./ports";
 import { CredentialRevoked, PotemError } from "./potem-api";
 import { errorCode, outcome } from "./results";
 
@@ -119,13 +119,25 @@ async function report(d: AdapterDeps, potem: PotemApi, state: AdapterStateName):
   }
 }
 
+// A secret the store can't open counts as absent where the caller can go on
+// without it (the owner removing the adapter, a report that has no one to go
+// to); callers that need the value handle UnreadableSecret themselves.
+export async function secretOrNull(store: AdapterStore, name: SecretName): Promise<string | null> {
+  try {
+    return await store.getSecret(name);
+  } catch (e) {
+    if (e instanceof UnreadableSecret) return null;
+    throw e;
+  }
+}
+
 // What the tick runs in every state but off and removing (Task 18): sends a
 // report the server refused or never got, and, in error, a token warning not
 // yet sent.
 export async function reconcileReport(d: AdapterDeps): Promise<void> {
   const state = await localState(d.store);
   if (state === "off" || state === "removing") return;
-  const credential = await d.store.getSecret("credential");
+  const credential = await secretOrNull(d.store, "credential");
   if (!credential) return;
   const potem = d.potem(credential);
   try {
@@ -145,7 +157,7 @@ export async function reconcileReport(d: AdapterDeps): Promise<void> {
 
 // From an action: a failed report changes nothing the owner asked for.
 async function reportQuietly(d: AdapterDeps, state: AdapterStateName): Promise<void> {
-  const credential = await d.store.getSecret("credential");
+  const credential = await secretOrNull(d.store, "credential");
   if (!credential) return;
   try {
     await report(d, d.potem(credential), state);
@@ -214,7 +226,7 @@ export interface SyncPassResult {
   inbound?: InboundReport;
   outbound?: OutboundResult;
   // Why the pass stopped; the adapter is then in state error.
-  stopped?: InboundReport["stopped"] | OutboundResult["stopped"] | "not_configured";
+  stopped?: InboundReport["stopped"] | OutboundResult["stopped"] | "not_configured" | "secrets_unreadable";
 }
 
 // One pass while active or enabling: inbound, then outbound, then the
@@ -224,8 +236,20 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   const { store } = d;
   const state = await localState(store);
   if (state !== "active" && state !== "enabling") return { ran: false, state };
-  const credential = await store.getSecret("credential");
-  const token = await store.getSecret("token");
+  // A secret that can't be opened (another ADAPTER_SEAL_KEY, a damaged row)
+  // stops the pass like a missing one, but with its own name: no retry can
+  // fix it, and the owner sees it in the settings (secrets_unreadable).
+  let credential: string | null;
+  let token: string | null;
+  try {
+    credential = await store.getSecret("credential");
+    token = await store.getSecret("token");
+  } catch (e) {
+    if (!(e instanceof UnreadableSecret)) throw e;
+    await setState(store, "error");
+    d.log("secrets_unreadable", { secret: e.secret });
+    return { ran: true, state: "error", stopped: "secrets_unreadable" };
+  }
   if (!credential || !token) {
     await setState(store, "error");
     return { ran: true, state: "error", stopped: "not_configured" };
@@ -467,7 +491,7 @@ export async function removalProgress(store: AdapterStore): Promise<{ done: numb
 export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
   const { store } = d;
   if ((await localState(store)) !== "removing") return "done";
-  const credential = await store.getSecret("credential");
+  const credential = await secretOrNull(store, "credential");
   if (!credential) {
     // Never enabled: nothing on the server is the adapter's.
     await store.wipe();
@@ -557,7 +581,7 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       if (state !== "off" && state !== "error" && state !== "enabling") return invalidState(state);
       // Without a token the first pass could only fail; after a revoked
       // credential the old token is gone and a new one must be saved first.
-      if (!(await store.getSecret("token"))) return { status: 422, body: { error: "token_missing" } };
+      if (!(await secretOrNull(store, "token"))) return { status: 422, body: { error: "token_missing" } };
       // A fresh install gets its install id (ids.ts); one that has synced
       // keeps the ids it has, and a retried enable keeps its own.
       if (!(await store.getMeta(INSTALL_ID_META)) && (await store.snapshots()).length === 0) {
@@ -584,7 +608,7 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       return ok({ state: "active" });
     }
     case "test_token": {
-      const token = await store.getSecret("token");
+      const token = await secretOrNull(store, "token");
       if (!token) return { status: 422, body: { error: "token_missing" } };
       try {
         const teams = await d.ninety(token).teams();
@@ -623,7 +647,7 @@ async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName, ct
   const { store } = d;
   if (state === "removing") return ok({ state: "removing" });
   const b = isObject(body) ? body : {};
-  const credential = await store.getSecret("credential");
+  const credential = await secretOrNull(store, "credential");
   const late = () => (ctx.deadline !== undefined && Date.now() >= ctx.deadline) || ctx.signal?.aborted === true;
   let plan: RemovePlan | null = null;
   // The server refused the credential: it may have forgotten the adapter

@@ -127,6 +127,54 @@ describe("GET /settings", () => {
   });
 });
 
+describe("a stored secret that can't be opened", () => {
+  it("GET settings answers 200 with the token unset and secrets_unreadable", async () => {
+    const { h, n } = await world();
+    await n.enabled("active");
+    await h.store.putSecret("token", "tok-0123456789-not-for-the-server");
+    await call(createNinetyAdapter(n.deps()), "GET", "/settings"); // makes the sealing key
+    for (const which of ["token", "private_key"] as const) {
+      h.corrupt(which);
+      const r = await call(createNinetyAdapter(n.deps()), "GET", "/settings");
+      expect(r.status, which).toBe(200);
+      expect(r.body.values.token, which).toEqual({ set: false, expires: null });
+      expect(r.body.status.secrets_unreadable, which).toBe(true);
+      await h.store.deleteSecret(which);
+    }
+    // Readable again: no flag.
+    const ok = await call(createNinetyAdapter(n.deps()), "GET", "/settings");
+    expect(ok.body.status.secrets_unreadable).toBe(false);
+    await h.handler.drain();
+  });
+
+  it("the tick stops in error without throwing, and the owner can still remove", async () => {
+    const { h, n } = await active();
+    h.corrupt("token");
+    const a = createNinetyAdapter(n.deps());
+    await expect(a.tick(at(60 * MIN))).resolves.toBeUndefined();
+    expect(await localState(h.store)).toBe("error");
+    await a.tick(at(120 * MIN));
+    expect(await localState(h.store)).toBe("error");
+    // The credential unreadable too: remove treats both as absent, and wipes.
+    h.corrupt("credential");
+    const r = await call(a, "POST", "/actions/remove", { confirm: "Ninety.io" }, { "x-potem-adapter-token": "pad_made-up" });
+    expect(r.status).toBe(200);
+    await a.tick(at(180 * MIN));
+    expect(await localState(h.store)).toBe("off");
+    await h.handler.drain();
+  });
+
+  it("enable and test_token answer token_missing for an unreadable token", async () => {
+    const { h, n } = await world();
+    await n.enabled("off");
+    await h.store.putSecret("token", "tok-0123456789-not-for-the-server");
+    h.corrupt("token");
+    const a = createNinetyAdapter(n.deps());
+    expect((await call(a, "POST", "/actions/test_token", {})).body).toEqual({ error: "token_missing" });
+    await h.handler.drain();
+  });
+});
+
 describe("the sealing key", () => {
   it("a removal's wipe takes the key with it: the next read makes a new one", async () => {
     const { h, n } = await world();

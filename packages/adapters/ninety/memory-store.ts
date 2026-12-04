@@ -4,12 +4,12 @@
 // `dump` shows exactly what was stored.
 
 import { checkSealKey, openAtRest, sealAtRest } from "../at-rest";
-import { StaleSettings, type AdapterStore, type NinetySettings, type SecretName, type Snapshot } from "./ports";
+import { StaleSettings, UnreadableSecret, type AdapterStore, type NinetySettings, type SecretName, type Snapshot } from "./ports";
 import { DEFAULT_SETTINGS } from "./settings";
 
 const ADAPTER_ID = "ninety";
 
-export function createMemoryStore(o: { sealKey: string }): { store: AdapterStore; dump(): string } {
+export function createMemoryStore(o: { sealKey: string }): { store: AdapterStore; dump(): string; corrupt(n: SecretName): void } {
   checkSealKey(o.sealKey);
   let settings: { json: string; rev: number } | null = null;
   const secrets = new Map<SecretName, string>(); // sealed
@@ -29,7 +29,12 @@ export function createMemoryStore(o: { sealKey: string }): { store: AdapterStore
     },
     async getSecret(n) {
       const sealed = secrets.get(n);
-      return sealed === undefined ? null : openAtRest(o.sealKey, ADAPTER_ID, n, sealed);
+      if (sealed === undefined) return null;
+      try {
+        return await openAtRest(o.sealKey, ADAPTER_ID, n, sealed);
+      } catch {
+        throw new UnreadableSecret(n);
+      }
     },
     async putSecret(n, v) {
       secrets.set(n, await sealAtRest(o.sealKey, ADAPTER_ID, n, v));
@@ -65,5 +70,7 @@ export function createMemoryStore(o: { sealKey: string }): { store: AdapterStore
   };
 
   const dump = () => JSON.stringify({ settings, secrets: [...secrets], snapshots: [...snapshots], meta: [...meta] });
-  return { store, dump };
+  // For the contract: leaves a value that no seal key opens.
+  const corrupt = (n: SecretName) => void secrets.set(n, "v1:AAAA");
+  return { store, dump, corrupt };
 }

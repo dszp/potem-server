@@ -92,6 +92,16 @@ export class StaleSettings extends Error {
   }
 }
 
+// A stored secret that can't be opened: sealed under another ADAPTER_SEAL_KEY,
+// or damaged. Named so callers can tell it from a missing secret and from a
+// store failure; the value is never in the message.
+export class UnreadableSecret extends Error {
+  constructor(readonly secret: SecretName) {
+    super("secret_unreadable");
+    this.name = "UnreadableSecret";
+  }
+}
+
 // The adapter's own state, one per host (SQLite in a Durable Object on
 // Cloudflare, node:sqlite on Node). Secrets are sealed at rest with the host's
 // ADAPTER_SEAL_KEY (../at-rest.ts); the backing tables never hold them in
@@ -101,6 +111,7 @@ export interface AdapterStore {
   // Saves at `rev` (the rev the caller read) and returns the new rev; throws
   // StaleSettings when `rev` isn't the stored one.
   putSettings(s: NinetySettings, rev: number): Promise<number>;
+  // Throws UnreadableSecret when the stored value can't be opened.
   getSecret(n: SecretName): Promise<string | null>;
   putSecret(n: SecretName, v: string): Promise<void>;
   deleteSecret(n: SecretName): Promise<void>;

@@ -5,7 +5,7 @@
 // contract (store-contract.ts) holds for both.
 import { checkSealKey, openAtRest, sealAtRest } from "../at-rest";
 import { ADAPTER } from "./ids";
-import { StaleSettings, type AdapterStore, type NinetySettings, type SecretName, type Snapshot } from "./ports";
+import { StaleSettings, type AdapterStore, type NinetySettings, type SecretName, type Snapshot, UnreadableSecret } from "./ports";
 import { DEFAULT_SETTINGS } from "./settings";
 
 // Runs one statement with positional bindings and returns its rows (none for
@@ -46,7 +46,12 @@ export class SqlAdapterStore implements AdapterStore {
 
   async getSecret(n: SecretName): Promise<string | null> {
     const row = this.#sql("SELECT sealed FROM secrets WHERE name = ?", n)[0];
-    return row ? openAtRest(this.#sealKey, ADAPTER, n, row.sealed as string) : null;
+    if (!row) return null;
+    try {
+      return await openAtRest(this.#sealKey, ADAPTER, n, row.sealed as string);
+    } catch {
+      throw new UnreadableSecret(n);
+    }
   }
 
   async putSecret(n: SecretName, v: string): Promise<void> {

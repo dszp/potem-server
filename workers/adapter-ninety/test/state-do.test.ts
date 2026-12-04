@@ -26,5 +26,9 @@ storeContract("Durable Object", async () => {
       return JSON.stringify(out);
     });
   };
-  return { store, dump };
+  const corrupt = async (n: string) => {
+    await inside(() => undefined);
+    await runInDurableObject(stub, (_i, state) => void state.storage.sql.exec("UPDATE secrets SET sealed = ? WHERE name = ?", "v1:AAAA", n));
+  };
+  return { store, dump, corrupt };
 });

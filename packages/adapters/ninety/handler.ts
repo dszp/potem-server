@@ -41,7 +41,7 @@ import {
   syncPass,
   type LifecycleAction,
 } from "./lifecycle";
-import { StaleSettings, type AdapterDeps } from "./ports";
+import { StaleSettings, UnreadableSecret, type AdapterDeps } from "./ports";
 import { settingsSchema, validateSettings } from "./settings";
 
 export interface NinetyAdapter {
@@ -210,7 +210,24 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     // again, and no secret is accepted then (PUT is refused). Off still makes
     // one, since the first token is pasted before the first enable, and a
     // wiped adapter is indistinguishable from a new one.
-    const [{ settings, rev }, token, sealing] = await Promise.all([store.getSettings(), store.getSecret("token"), state === "removing" ? null : keys()]);
+    // A secret that can't be opened (another ADAPTER_SEAL_KEY, a damaged
+    // row) reads as unset, flagged so the app can say why; the owner can
+    // still paste a token over it, or remove the adapter.
+    let unreadable = false;
+    const orNull = async <T,>(read: () => Promise<T | null>): Promise<T | null> => {
+      try {
+        return await read();
+      } catch (e) {
+        if (!(e instanceof UnreadableSecret)) throw e;
+        unreadable = true;
+        return null;
+      }
+    };
+    const [{ settings, rev }, token, sealing] = await Promise.all([
+      store.getSettings(),
+      orNull(() => store.getSecret("token")),
+      state === "removing" ? null : orNull(keys),
+    ]);
     const raw = await store.getMeta(LAST_PASS_META);
     const status = {
       state,
@@ -221,6 +238,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       last_pass: raw ? withBlocked(JSON.parse(raw) as Partial<LastPass> & Omit<LastPass, "blocked_lists">) : null,
       removal: await removalProgress(store),
       role: await readRole(store),
+      secrets_unreadable: unreadable,
       pending_deletions: await heldDeletions(store),
       planned_writes: settings.writes === "dry_run" ? await plannedRecords(store) : null,
     };
