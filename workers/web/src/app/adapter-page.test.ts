@@ -237,6 +237,10 @@ describe("the remove flow", () => {
     expect(afterRemovePreview(failureOf(502, null)).flow).toBeNull();
     expect(afterRemovePreview(failureOf(503, { error: "adapter_unavailable", retry: true })).flow).toEqual({ step: "server_only", typed: "" });
     expect(afterRemovePreview(failureOf(502, { error: "adapter_bad_response" })).flow).toEqual({ step: "server_only", typed: "" });
+    // The adapter can't open its own stored credential: it can't remove anything either.
+    const unreadable = afterRemovePreview(failureOf(422, { error: "secrets_unreadable" }));
+    expect(unreadable.flow).toEqual({ step: "server_only", typed: "" });
+    expect((unreadable.notice as { text: string }).text).toMatch(/can't read/);
   });
 
   it("a confirmed removal answered credential_revoked says what happened and asks for a reload", () => {

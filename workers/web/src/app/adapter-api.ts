@@ -20,7 +20,7 @@ import {
   withoutSecrets,
 } from "./adapter-form.ts";
 
-export type FailureReason = "busy" | "unavailable" | "bad_answer" | "network" | "invalid_state" | "refused" | "other";
+export type FailureReason = "busy" | "unavailable" | "bad_answer" | "network" | "unreadable" | "invalid_state" | "refused" | "other";
 
 export interface Failure {
   ok: false;
@@ -63,6 +63,7 @@ export function failureOf(status: number, body: unknown): Failure {
     if (state === "removing") return fail("invalid_state", "The adapter is being removed.");
     return fail("invalid_state", state === null ? "The adapter can't do that in its current state." : `The adapter can't do that while it is ${state}.`);
   }
+  if (error === "secrets_unreadable") return fail("unreadable", "The adapter can't read its saved secrets, for example after its sealing key changed.");
   if (error === "adapter_unavailable") return fail("unavailable", "The adapter isn't answering. Try again shortly.");
   if (error === "adapter_bad_response") return fail("bad_answer", "The adapter sent an answer Potem couldn't read.");
   const known = error === null ? null : (codeText(error) ?? (Object.hasOwn(CODE_MESSAGES, error) ? CODE_MESSAGES[error] : null));

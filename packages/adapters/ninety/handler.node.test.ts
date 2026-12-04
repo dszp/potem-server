@@ -147,7 +147,7 @@ describe("a stored secret that can't be opened", () => {
     await h.handler.drain();
   });
 
-  it("the tick stops in error without throwing, and the owner can still remove", async () => {
+  it("the tick stops in error without throwing, and removing refuses rather than wipe", async () => {
     const { h, n } = await active();
     h.corrupt("token");
     const a = createNinetyAdapter(n.deps());
@@ -155,12 +155,27 @@ describe("a stored secret that can't be opened", () => {
     expect(await localState(h.store)).toBe("error");
     await a.tick(at(120 * MIN));
     expect(await localState(h.store)).toBe("error");
-    // The credential unreadable too: remove treats both as absent, and wipes.
+    // The credential unreadable too: that is not "never enabled". Removing
+    // wipes nothing and claims nothing; the owner is told why.
     h.corrupt("credential");
-    const r = await call(a, "POST", "/actions/remove", { confirm: "Ninety.io" }, { "x-potem-adapter-token": "pad_made-up" });
-    expect(r.status).toBe(200);
-    await a.tick(at(180 * MIN));
-    expect(await localState(h.store)).toBe("off");
+    for (const body of [{}, { confirm: "Ninety.io" }]) {
+      const r = await call(a, "POST", "/actions/remove", body);
+      expect(r, JSON.stringify(body)).toEqual({ status: 422, body: { error: "secrets_unreadable" } });
+    }
+    expect(await localState(h.store)).toBe("error");
+    expect(await h.store.snapshots()).not.toEqual([]);
+    expect(h.task(createdFor(1))).not.toBeNull();
+    await h.handler.drain();
+  });
+
+  it("a removal already running when the credential becomes unreadable stops without wiping", async () => {
+    const { h, n } = await active();
+    const a = createNinetyAdapter(n.deps());
+    expect((await call(a, "POST", "/actions/remove", { confirm: "Ninety.io" })).body.state).toBe("removing");
+    h.corrupt("credential");
+    await a.tick(at(60 * MIN));
+    expect(await localState(h.store)).toBe("error");
+    expect(await h.store.snapshots()).not.toEqual([]);
     await h.handler.drain();
   });
 

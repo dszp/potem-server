@@ -165,6 +165,8 @@ export function afterRemovePreview(r: ActionResult, name = "this adapter"): { fl
   }
   // `reason` comes from the server's error code (adapter-api.ts failureOf).
   if (r.reason === "unavailable" || r.reason === "bad_answer") return { flow: { step: "server_only", typed: "" }, notice: null, reload: false };
+  // Its stored credential won't open, so it can delete nothing: only the server's side can go.
+  if (r.reason === "unreadable") return { flow: { step: "server_only", typed: "" }, notice: say("error", `${name} can't read its saved secrets, so it can't remove its tasks. You can remove it from the server only.`), reload: false };
   return { flow: null, notice: say("error", r.message), reload: false };
 }
 

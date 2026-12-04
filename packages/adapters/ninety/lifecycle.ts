@@ -497,7 +497,17 @@ export async function removalProgress(store: AdapterStore): Promise<{ done: numb
 export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
   const { store } = d;
   if ((await localState(store)) !== "removing") return "done";
-  const credential = await secretOrNull(store, "credential");
+  let credential: string | null;
+  try {
+    credential = await store.getSecret("credential");
+  } catch (e) {
+    if (!(e instanceof UnreadableSecret)) throw e;
+    // Not "never enabled": the tasks it owns are still there. Stop, wipe
+    // nothing, and leave it in error for the owner (remove from the server alone).
+    await setState(store, "error");
+    d.log("remove_stopped", { reason: "secrets_unreadable" });
+    return "done";
+  }
   if (!credential) {
     // Never enabled: nothing on the server is the adapter's.
     await store.wipe();
@@ -653,7 +663,16 @@ async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName, ct
   const { store } = d;
   if (state === "removing") return ok({ state: "removing" });
   const b = isObject(body) ? body : {};
-  const credential = await secretOrNull(store, "credential");
+  // An unreadable credential isn't an absent one: the adapter may well own
+  // tasks on the server, so nothing is wiped and nothing is claimed. The owner
+  // pastes the token again or removes the adapter from the server alone.
+  let credential: string | null;
+  try {
+    credential = await store.getSecret("credential");
+  } catch (e) {
+    if (!(e instanceof UnreadableSecret)) throw e;
+    return { status: 422, body: { error: "secrets_unreadable" } };
+  }
   const late = () => (ctx.deadline !== undefined && Date.now() >= ctx.deadline) || ctx.signal?.aborted === true;
   let plan: RemovePlan | null = null;
   // The server refused the credential: it may have forgotten the adapter
