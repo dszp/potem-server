@@ -476,12 +476,18 @@ export class IndexCore implements TokenProvider {
   }
 
   // Invalidate every outstanding MCP grant and every adapter credential (the
-  // revoke_all_connections tool). Adapter scope and state stay, so an adapter
-  // is re-enabled with a new credential rather than set up again. Returns the
-  // new epoch.
+  // revoke_all_connections tool). Adapter scope stays, and every adapter that
+  // was not off goes to error: it has no credential now, and enable starts
+  // only from off or error, so an adapter left active or paused could never
+  // be enabled again with a new credential. Returns the new epoch.
   async revokeAllGrants(): Promise<string> {
     const epoch = await this.#newEpoch();
-    this.#sql.exec("DELETE FROM adapter_credentials");
+    this.#transact(() => {
+      this.#sql.exec("DELETE FROM adapter_credentials");
+      for (const row of this.#sql.exec<{ adapter_id: string; synced_fields: string }>("SELECT adapter_id, synced_fields FROM adapter_state WHERE state != 'off'").toArray()) {
+        this.#writeAdapterState(row.adapter_id, { state: "error", synced_fields: JSON.parse(row.synced_fields) as string[] });
+      }
+    });
     log.warn("mcp_grants_revoked", {});
     this.#notifier?.closeAll("revoked");
     return epoch;

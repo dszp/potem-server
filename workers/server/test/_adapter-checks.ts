@@ -130,8 +130,27 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     await core.revokeAllGrants(); // what revoke_all_connections runs
     out["revoke_all_connections deletes adapter credentials"] =
       (await core.adapterForCredential(a.token)) === null && (await core.adapterForCredential(b.token)) === null;
-    out["revoke_all_connections keeps scope and state"] =
-      (await core.adapterScope("example")).length === 1 && (await core.adapterStates()).length === 1;
+    out["revoke_all_connections keeps scope"] = (await core.adapterScope("example")).length === 1;
+    // Its credential is gone, so the adapter can only be enabled again, and
+    // enable starts only from off or error.
+    out["revoke_all_connections puts an adapter that was not off into error, keeping its synced fields"] =
+      JSON.stringify(await core.adapterStates()) === JSON.stringify([{ id: "example", state: "error", synced_fields: ["title"] }]);
+    const again = await core.beginAdapterEnable("example");
+    out["after revoke_all_connections an enable begins, with the scope intact"] =
+      again.ok && again.prior === "error" && (await core.adapterScope("example")).length === 1;
+  }
+
+  {
+    const { core } = await make();
+    for (const state of ["enabling", "active", "paused", "removing"] as const) {
+      await core.setAdapterState("example", { state, synced_fields: [] });
+      await core.revokeAllGrants();
+      const row = (await core.adapterStates()).find((r) => r.id === "example");
+      out[`revoke_all_connections puts ${state} into error`] = row?.state === "error";
+    }
+    await core.setAdapterState("example", { state: "off", synced_fields: [] });
+    await core.revokeAllGrants();
+    out["revoke_all_connections leaves an off adapter off"] = (await core.adapterStates()).find((r) => r.id === "example")?.state === "off";
   }
 
   // -- Scope ---------------------------------------------------------------------
