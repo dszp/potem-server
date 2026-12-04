@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deployment: `kind: "adapter"` (no `base_url`, domains, KV or R2; `workers_dev` and `preview_urls`
   must be `false`), `adapters` on a server deployment (service bindings `ADAPTER_<ID>`), and a
   check that the two match `ADAPTERS`.
+- Web: adapter settings (`/settings/adapters/<id>`, in the sidebar when the server has adapters): the
+  token sealed on the device, list mapping, writes (None, dry run, fields), the status, pause,
+  resume, confirming held deletions and removing; and a line in the task pane naming the fields an
+  active adapter keeps in step.
 - Web: a source badge, "Open in <adapter>" and a comments list on a task an adapter owns; the
   backend-for-frontend routes for adapter settings and actions; `Host.sealSecret`, which seals a
   secret to an adapter's public key.
