@@ -15,6 +15,8 @@ RUN pnpm install --frozen-lockfile
 COPY tsconfig.json ./
 COPY workers/server/scripts/build-node.mjs ./workers/server/scripts/
 COPY packages/core ./packages/core
+COPY packages/ninety ./packages/ninety
+COPY packages/adapters ./packages/adapters
 COPY workers/server/src/hosts/shared ./workers/server/src/hosts/shared
 COPY workers/server/src/hosts/node ./workers/server/src/hosts/node
 # Guard for what .dockerignore can't express: refuse anything but TypeScript.

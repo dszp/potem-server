@@ -61,7 +61,9 @@ export interface NinetyAdapterOptions {
 // leaving the action itself a few seconds.
 const ACTION_WAIT_MS = 5_000;
 // A PUT /settings that carries a token is bounded without the request's abort
-// signal, which only the Cloudflare host is known to carry. Worst case against
+// signal. The Node host carries it (the in-process transport passes the
+// server's request, signal included); a Cloudflare service binding is not
+// verified to. Worst case against
 // the server's 10 s deadline: 1 s waiting for the chain + opening the token
 // (local crypto, under 0.1 s) + the whole Ninety check capped at 5 s (it makes
 // several requests, a list may take several pages, so each request is also

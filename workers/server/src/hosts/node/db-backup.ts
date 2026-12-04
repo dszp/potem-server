@@ -51,6 +51,8 @@ export function dailyDatabaseBackup(deps: {
   dir: string;
   keep: number;
   state: StateStore;
+  /** Where the last attempt's time is kept; each database copied needs its own. */
+  stateKey?: string;
   now?: () => number;
 }): () => Promise<void> {
   const prefix = basename(deps.dbPath, extname(deps.dbPath)).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -65,13 +67,13 @@ export function dailyDatabaseBackup(deps: {
   return async () => {
     if (deps.keep === 0 || running) return;
     const now = (deps.now ?? Date.now)();
-    const last = await deps.state.get<number>(LAST);
+    const last = await deps.state.get<number>(deps.stateKey ?? LAST);
     // A clock set back (now < last) counts as due, or no copy is made until it catches up.
     if (last !== undefined && now >= last && now - last < DAY_MS) return;
     running = true;
     const tmp = join(deps.dir, `${basename(deps.dbPath, extname(deps.dbPath))}-${stamp(now)}.sqlite.tmp`);
     try {
-      await deps.state.put(LAST, now);
+      await deps.state.put(deps.stateKey ?? LAST, now);
       prepareBackupDir(deps.dir);
       for (const f of files(leftover)) rmSync(join(deps.dir, f), { force: true });
       // VACUUM INTO writes a consistent, compacted copy from one read
@@ -102,7 +104,7 @@ export function dailyDatabaseBackup(deps: {
       }
       // Try again in an hour rather than tomorrow: a full disk or a bad mount
       // is often fixed soon after the failure is noticed.
-      await deps.state.put(LAST, now - DAY_MS + RETRY_MS).catch(() => {});
+      await deps.state.put(deps.stateKey ?? LAST, now - DAY_MS + RETRY_MS).catch(() => {});
       log.error("db_backup_failed", { error: e instanceof Error ? e.message : String(e) });
     } finally {
       running = false;

@@ -2,11 +2,12 @@ import { serve } from "@hono/node-server";
 import { log } from "@potem/core/log";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { startAdapterHost } from "./adapter-host";
 import { dailyBlobSweep } from "./blob-sweep";
 import { dailyDatabaseBackup, prepareBackupDir } from "./db-backup";
 import { fsBlobStore } from "./fs-blobs";
 import { openDatabase } from "./sqlite-db";
-import { prepareNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
+import { checkAdapterSealKey, prepareNodeEnv, InvalidConfigError, MissingConfigError, parsePublicOrigin } from "./env";
 import { createHandler, startScheduler } from "./http";
 import { acquireInstanceLock, type InstanceLock } from "./single-instance";
 import { sweepKv } from "./sqlite-kv";
@@ -57,6 +58,7 @@ let publicOrigin: string;
 try {
   // Checked before the database is opened, so a bad config touches nothing.
   publicOrigin = parsePublicOrigin(process.env.SERVICE_BASE_URL);
+  checkAdapterSealKey(process.env);
 } catch (e) {
   configError(e);
 }
@@ -84,7 +86,7 @@ try {
   db.close();
   configError(e);
 }
-const { env, core, state, push, backupKeep } = built;
+const { env, core, state, push, backupKeep, registerAdapter } = built;
 
 sweepKv(db);
 const sweepBlobsDaily = dailyBlobSweep({ blobs: env.BLOBS, index: env.ownerIndex(), state });
@@ -99,14 +101,40 @@ if (backupKeep > 0) {
 }
 const backupDaily = dailyDatabaseBackup({ db, dbPath, dir: backupDir, keep: backupKeep, state });
 if (backupKeep > 0) log.info("db_backup_on", { dir: backupDir, keep: backupKeep });
+// The adapter database's own daily copy, set once the adapter host runs.
+let backupAdapterDaily: () => Promise<void> = async () => {};
 const scheduler = startScheduler(core, state, {
   maintenance: async () => {
     sweepKv(db);
     await backupDaily();
+    await backupAdapterDaily();
     await sweepBlobsDaily();
   },
 });
 const handler = createHandler(env, { publicOrigin });
+// The Ninety adapter, when ADAPTERS names it: in this process, its own file
+// (ADAPTER_DB), its own 60 s timer (adapter-host.ts).
+let adapterHost: ReturnType<typeof startAdapterHost>;
+try {
+  adapterHost = startAdapterHost({ vars: process.env, serverDbPath: dbPath, adapterApi: handler.adapterApi, register: registerAdapter });
+} catch (e) {
+  // A bad key or a file that can't be opened stops the start, like BLOB_DIR's;
+  // startAdapterHost names the variable.
+  scheduler.stop().catch(() => undefined);
+  lock.release();
+  db.close();
+  configError(e);
+}
+if (adapterHost && backupKeep > 0) {
+  backupAdapterDaily = dailyDatabaseBackup({
+    db: adapterHost.db,
+    dbPath: adapterHost.dbPath,
+    dir: backupDir,
+    keep: backupKeep,
+    state,
+    stateKey: "backup:adapter_last_ms",
+  });
+}
 const server = serve({ fetch: handler.fetch, port, hostname });
 // Push sockets at /api/v1/sync/socket (docs/SYNC-API.md section 7.3).
 push.attach(server as unknown as import("node:http").Server, {
@@ -139,6 +167,12 @@ function closeServer(): Promise<void> {
 // database so the WAL is checkpointed.
 async function shutdown(signal: string) {
   log.info("shutdown", { signal });
+  // The adapter is a client of this server: stop it first, so its tick isn't
+  // calling a server that is closing. Its backup stops with it.
+  backupAdapterDaily = async () => {};
+  await withTimeout(adapterHost?.stop() ?? Promise.resolve(), SCHEDULER_STOP_TIMEOUT_MS, () =>
+    log.warn("shutdown_adapter_timeout", { timeout_ms: SCHEDULER_STOP_TIMEOUT_MS }),
+  );
   await closeServer();
   await withTimeout(scheduler.stop(), SCHEDULER_STOP_TIMEOUT_MS, () =>
     log.warn("shutdown_scheduler_timeout", { timeout_ms: SCHEDULER_STOP_TIMEOUT_MS }),
