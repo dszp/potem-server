@@ -4,7 +4,7 @@
 // sent it and decides exactly what it answers. Returns named facts.
 import { vi } from "vitest";
 import type { AdapterTransport, AppEnv, IndexBackend } from "@potem/core/ports";
-import { adapterAction, callAdapter, ENABLE_STALE_MS } from "@potem/core/api/adapters";
+import { adapterAction, callAdapter, ENABLE_STALE_MS, retryPendingForgets } from "@potem/core/api/adapters";
 import { ownerIndex } from "@potem/core/owner-index";
 import { wipeIdentityScopedState } from "@potem/core/auth/microsoft";
 import { oauthClient, stubMicrosoft } from "../test-node/_oauth-client";
@@ -760,6 +760,69 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     await wipeIdentityScopedState(on, { forgetTimeoutMs: 30 });
     out["an adapter that never answers forget holds the wipe only for the timeout"] = Date.now() - t0 < 2_000 && (await gone());
 
+    await index.deleteAdapter("example");
+  }
+
+  // -- A forget that fails stays pending and blocks the owner ----------------------------------
+  {
+    await index.clearAdapterForgetPending("example");
+    const seed = async () => {
+      await index.addAdapterScope("example", [L1]);
+      await index.setAdapterState("example", { state: "active", synced_fields: [] });
+      const c = await index.mintAdapterCredential("example");
+      await index.commitAdapterCredential("example", c.pendingHash);
+    };
+    const pending = async () => (await index.adapterForgetPending()).join();
+    const isForget = (req: Request) => new URL(req.url).pathname === "/forget";
+    const down = () => {
+      throw new Error("adapter down");
+    };
+    const blockedBody = async (res: Response) => {
+      const b = await body(res);
+      return res.status === 409 && b?.error === "invalid_state" && b?.reason === "forget_pending";
+    };
+
+    await seed();
+    answer = down;
+    await wipeIdentityScopedState(on);
+    out["a failed forget stays pending after the wipe"] = (await pending()) === "example" && (await index.adapterStates()).length === 0;
+    const tok = (await owner.connect(`${API_ORIGIN}/api/v1`)).access_token;
+    const attempts: Array<[string, string]> = [
+      ["POST", "/adapters/example/actions/enable"],
+      ["POST", "/adapters/example/actions/pause"],
+      ["POST", "/adapters/example/actions/remove"],
+      ["GET", "/adapters/example/settings"],
+      ["PUT", "/adapters/example/settings"],
+    ];
+    const blockedWith = async () => {
+      seen.length = 0;
+      let all = true;
+      for (const [method, path] of attempts) all &&= await blockedBody(await call(path, { method }, on, tok));
+      // The only calls the adapter saw are the retried forgets.
+      return all && seen.length === attempts.length && seen.every((x) => x.url === "https://adapter.internal/forget");
+    };
+    out["a forget that timed out or failed blocks enable, every action and both settings relays"] = await blockedWith();
+    answer = () => Response.json({ error: "busy", retry: true }, { status: 409 });
+    out["a forget the adapter answers 409 to blocks them too, and stays pending"] = (await blockedWith()) && (await pending()) === "example";
+    const list = await call("/adapters", {}, on, tok);
+    out["listing the adapters isn't blocked"] = list.status === 200;
+
+    answer = (req) => (isForget(req) ? new Response(null, { status: 204 }) : Response.json({ ok: true }));
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+    const enabled = await call("/adapters/example/actions/enable", { method: "POST" }, on, tok);
+    out["a retried forget that succeeds clears the block, and enable works"] = enabled.status === 200 && (await pending()) === "";
+
+    // The heartbeat, with no owner request.
+    await index.markAdapterForgetPending(["example"]);
+    seen.length = 0;
+    const left = await retryPendingForgets(on);
+    out["the heartbeat retry clears a pending forget with no owner request"] =
+      left.length === 0 && (await pending()) === "" && seen.length === 1 && isForget(new Request(seen[0].url));
+
+    await index.markAdapterForgetPending(["example"]);
+    const missing = await retryPendingForgets({ ...on, ADAPTERS: "" });
+    out["an adapter missing from ADAPTERS keeps its pending forget"] = missing.join() === "example" && (await pending()) === "example";
+    await index.clearAdapterForgetPending("example");
     await index.deleteAdapter("example");
   }
 

@@ -170,14 +170,31 @@ export interface RelayOptions {
 // How long the server waits for one adapter to forget on an identity change.
 export const FORGET_TIMEOUT_MS = 5_000;
 
+// Tells one adapter to wipe its own store. Cleared from the index's pending
+// set only when the adapter confirms with a 2xx; a timeout, a 409 busy, a
+// refusal or an unreachable adapter leaves it pending.
+async function tryForget(env: AppEnv, id: string, timeoutMs: number): Promise<boolean> {
+  let forgot = false;
+  try {
+    const r = await callAdapter(env.adapterTransport, id, adapterRequest("/forget", null, null, {}, "POST"), timeoutMs);
+    forgot = r.kind === "answer" && (r.status === 200 || r.status === 204);
+    if (forgot) await ownerIndex(env).clearAdapterForgetPending(id);
+  } catch (e) {
+    log.warn("adapter_forget_failed", { adapter: id, error: e instanceof Error ? e.name : "unknown" });
+  }
+  log[forgot ? "info" : "warn"]("adapter_forget", { adapter: id, forgot });
+  return forgot;
+}
+
 // The owner of the index changed (core/auth/microsoft.ts wipeIdentityScopedState):
-// tells every configured adapter to wipe its own store, so the previous
-// owner's token and data don't survive in it. Server-originated and best
-// effort: the owner's routes reach only the actions in ADAPTER_ACTIONS and
-// /settings, never /forget, and the adapter calls neither Potem nor its
-// service. Never throws and never waits longer than the timeout; an adapter
-// that can't be told is repaired by its own 401 (it drops its token, so an
-// enable needs a fresh one).
+// every configured adapter must wipe its own store, so the previous owner's
+// token and data don't survive in it. Server-originated: the owner's routes
+// reach only the actions in ADAPTER_ACTIONS and /settings, never /forget, and
+// the adapter calls neither Potem nor its service. Each adapter is marked
+// pending first and cleared on its confirmed forget; while any mark stands the
+// owner's requests for that adapter are refused (forgetBlock) and the host's
+// heartbeat retries (retryPendingForgets). Never throws, and waits at most the
+// timeout for each adapter.
 export async function forgetAdapters(env: AppEnv, opts: { forgetTimeoutMs?: number } = {}): Promise<void> {
   let known: AdapterEntry[];
   try {
@@ -186,17 +203,42 @@ export async function forgetAdapters(env: AppEnv, opts: { forgetTimeoutMs?: numb
     log.warn("adapter_forget_skipped", { error: e instanceof Error ? e.name : "unknown" });
     return;
   }
-  await Promise.all(
-    known.map(async (a) => {
-      try {
-        const r = await callAdapter(env.adapterTransport, a.id, adapterRequest("/forget", null, null, {}, "POST"), opts.forgetTimeoutMs ?? FORGET_TIMEOUT_MS);
-        const forgot = r.kind === "answer" && r.status !== 409;
-        log[forgot ? "info" : "warn"]("adapter_forget", { adapter: a.id, forgot });
-      } catch (e) {
-        log.warn("adapter_forget_failed", { adapter: a.id, error: e instanceof Error ? e.name : "unknown" });
-      }
-    }),
-  );
+  try {
+    await ownerIndex(env).markAdapterForgetPending(known.map((a) => a.id));
+  } catch (e) {
+    log.error("adapter_forget_mark_failed", { error: e instanceof Error ? e.name : "unknown" });
+    return;
+  }
+  await Promise.all(known.map((a) => tryForget(env, a.id, opts.forgetTimeoutMs ?? FORGET_TIMEOUT_MS)));
+}
+
+// Retries every pending forget (before an owner's adapter request, and on each
+// host's heartbeat) and returns the ids still pending. An id missing from
+// ADAPTERS can't be reached, so it keeps its mark. Never throws.
+export async function retryPendingForgets(env: AppEnv, opts: { forgetTimeoutMs?: number } = {}): Promise<string[]> {
+  try {
+    const index = ownerIndex(env);
+    const pending = await index.adapterForgetPending();
+    if (pending.length === 0) return [];
+    let known: AdapterEntry[] = [];
+    try {
+      known = parseAdapters(env.ADAPTERS);
+    } catch {
+      return pending;
+    }
+    const ids = new Set(known.map((a) => a.id));
+    await Promise.all(pending.filter((id) => ids.has(id)).map((id) => tryForget(env, id, opts.forgetTimeoutMs ?? FORGET_TIMEOUT_MS)));
+    return await index.adapterForgetPending();
+  } catch (e) {
+    log.error("adapter_forget_retry_failed", { error: e instanceof Error ? e.name : "unknown" });
+    return [];
+  }
+}
+
+// The 409 an owner's request for this adapter gets while its forget is pending.
+async function forgetBlock(env: AppEnv, id: string): Promise<Response | null> {
+  if (!(await retryPendingForgets(env)).includes(id)) return null;
+  return json({ error: "invalid_state", reason: "forget_pending", state: "error" }, 409);
 }
 
 // POST /api/v1/adapters/{id}/actions/{action}.
@@ -212,6 +254,8 @@ export async function adapterAction(
   const adapter = knownAdapter(env, id);
   if (adapter instanceof Response) return adapter;
   if (!(ADAPTER_ACTIONS as readonly string[]).includes(action)) return notFound();
+  const blocked = await forgetBlock(env, adapter.id);
+  if (blocked) return blocked;
   const body = await ownerBody(req);
   if (body instanceof Response) return body;
   const forward = (headers: Record<string, string> = {}) =>
@@ -283,6 +327,8 @@ export async function getAdapterSettings(env: AppEnv, caller: Caller, id: string
   if (caller.kind !== "owner") return forbidden();
   const adapter = knownAdapter(env, id);
   if (adapter instanceof Response) return adapter;
+  const blocked = await forgetBlock(env, adapter.id);
+  if (blocked) return blocked;
   const result = await callAdapter(env.adapterTransport, adapter.id, adapterRequest("/settings", null, null));
   if (result.kind === "failed" || result.status !== 200) return answer(result);
   const body = result.body;
@@ -314,6 +360,8 @@ export async function putAdapterSettings(req: Request, env: AppEnv, caller: Call
   const adapter = knownAdapter(env, rawId);
   if (adapter instanceof Response) return adapter;
   const id = adapter.id;
+  const blocked = await forgetBlock(env, id);
+  if (blocked) return blocked;
   const bytes = await ownerBody(req);
   if (bytes instanceof Response) return bytes;
   let parsed: unknown;

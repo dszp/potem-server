@@ -305,6 +305,10 @@ const LISTS_CONFIG_PENDING_MS = 90_000;
 const SYNC_SOURCE_KEY = "sync:source";
 // Per adapter: where its settings form names lists (adapterListRefPaths).
 const ADAPTER_LIST_REFS_KEY = "adapter:list_refs:";
+// Per adapter: set when an identity change must still reach the adapter's own
+// store (it holds the previous owner's token). Not part of deleteAdapter: it
+// has to outlive the wipe, and only the adapter's confirmed forget clears it.
+const ADAPTER_FORGET_KEY = "adapter:forget_pending";
 
 export class IndexCore implements TokenProvider {
   readonly #sql: SqlDb;
@@ -901,6 +905,25 @@ export class IndexCore implements TokenProvider {
     requireAdapterId(id);
     if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) throw new Error("adapter_list_ref_paths_invalid");
     await this.#state.put(`${ADAPTER_LIST_REFS_KEY}${id}`, paths);
+  }
+
+  // -- Forgetting after an identity change -------------------------------------------
+  // The owner's adapter requests are refused while any is pending (core/api/adapters.ts).
+  async markAdapterForgetPending(ids: string[]): Promise<void> {
+    for (const id of ids) requireAdapterId(id);
+    const now = (await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? [];
+    await this.#state.put(ADAPTER_FORGET_KEY, [...new Set([...now, ...ids])].sort());
+  }
+
+  async adapterForgetPending(): Promise<string[]> {
+    return (await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? [];
+  }
+
+  async clearAdapterForgetPending(id: string): Promise<void> {
+    requireAdapterId(id);
+    const left = ((await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? []).filter((x) => x !== id);
+    if (left.length === 0) await this.#state.delete(ADAPTER_FORGET_KEY);
+    else await this.#state.put(ADAPTER_FORGET_KEY, left);
   }
 
   // Everything the server holds for one adapter. Its tasks stay; only the
@@ -3899,7 +3922,11 @@ export class IndexCore implements TokenProvider {
     this.#sql.exec("DELETE FROM subscriptions");
     // The adapters wrote into the old owner's lists with credentials the old
     // owner enabled; the new owner sets them up again.
-    for (const id of this.#storedAdapterIds()) await this.deleteAdapter(id);
+    // And what the adapter itself stored (the previous owner's token) must be
+    // forgotten: marked here, with the wipe, so a crash can't lose it.
+    const stored = this.#storedAdapterIds();
+    await this.markAdapterForgetPending(stored);
+    for (const id of stored) await this.deleteAdapter(id);
     // A different owner: no client may continue from a cursor into the old
     // owner's data. Drop the change log and stable IDs (the deletes above
     // logged tombstones) and replace the epoch.

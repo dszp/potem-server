@@ -1,3 +1,4 @@
+import { retryPendingForgets } from "@potem/core/api/adapters";
 import { serve } from "@hono/node-server";
 import { log } from "@potem/core/log";
 import { chmodSync, mkdirSync } from "node:fs";
@@ -109,6 +110,8 @@ const scheduler = startScheduler(core, state, {
     await backupDaily();
     await backupAdapterDaily();
     await sweepBlobsDaily();
+    // A forget the adapter hasn't confirmed (an identity change) is retried here.
+    await retryPendingForgets(env);
   },
 });
 const handler = createHandler(env, { publicOrigin });
