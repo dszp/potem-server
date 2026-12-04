@@ -261,7 +261,7 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     const sids = core.syncTaskSids(["OA", "OB", "OC"]);
     const first = await core.syncChanges({ scope: "all" });
     if (!first.ok) throw new Error("feed");
-    const listSid = first.page.changes.find((c) => c.kind === "list" && (c.data as { name?: string }).name === "In scope")!.id;
+    const listSid = first.page.changes.find((c) => c.kind === "list" && !c.deleted && c.data.name === "In scope")!.id;
     await core.addAdapterScope("example", [listSid]);
 
     type Change = { kind: string; id: string; deleted: boolean; data?: { source: { adapter: string; external_id: string } | null } };

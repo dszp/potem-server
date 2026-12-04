@@ -638,9 +638,10 @@ class InboundRun {
           const o = outcome(results.get(mut.id));
           if (o.ok) {
             await this.d.store.putMeta(rejectionsKey(p.snapId), "");
-            // The feed doesn't carry this adoption (Feed.refresh says why).
-            const now = await this.feed.refresh(snap.task_sid);
-            const task = now?.owner === ADAPTER ? await this.feed.task(snap.task_sid) : null;
+            // The server logs the adoption, so the feed carries it; the task
+            // is read now only to take its fields as adopted.
+            const read = await this.feed.task(snap.task_sid);
+            const task = read?.source?.adapter === ADAPTER ? read : null;
             const s = this.snaps.get(p.snapId);
             if (s && task) {
               const { missing_passes: _, ...rest } = s;
