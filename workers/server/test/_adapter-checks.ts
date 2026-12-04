@@ -249,6 +249,108 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     out["deleteAdapter clears the adapter's task_source rows"] = (await core.taskSource(sids.T1)) === null;
   }
 
+  // -- A change of a task's owner is a change to the task ---------------------------
+  {
+    const { core, sql } = await make();
+    await core.upsertList({ id: "OL1", displayName: "In scope" } as never);
+    await core.upsertList({ id: "OL2", displayName: "Outside" } as never);
+    const task = (id: string) => ({ id, title: `title ${id}`, status: "notStarted", lastModifiedDateTime: "2026-11-24T10:00:00Z" }) as never;
+    core.upsertTask(task("OA"), "OL1");
+    core.upsertTask(task("OB"), "OL2");
+    core.upsertTask(task("OC"), "OL1");
+    const sids = core.syncTaskSids(["OA", "OB", "OC"]);
+    const first = await core.syncChanges({ scope: "all" });
+    if (!first.ok) throw new Error("feed");
+    const listSid = first.page.changes.find((c) => c.kind === "list" && (c.data as { name?: string }).name === "In scope")!.id;
+    await core.addAdapterScope("example", [listSid]);
+
+    type Change = { kind: string; id: string; deleted: boolean; data?: { source: { adapter: string; external_id: string } | null } };
+    let ownerAt = first.page.cursor;
+    let adapterAt: string | null = null;
+    // What changed since the last call, for the owner and for the adapter.
+    const delta = async (): Promise<{ owner: Change[]; adapter: Change[] | "reset" }> => {
+      const o = await core.syncChanges({ cursor: ownerAt, scope: "all" });
+      if (!o.ok) throw new Error("owner feed");
+      ownerAt = o.page.cursor;
+      const a = await core.syncChanges({ cursor: adapterAt, scope: "all", adapter: "example" });
+      if (!a.ok) {
+        const fresh = await core.syncChanges({ scope: "all", adapter: "example" });
+        if (!fresh.ok) throw new Error("adapter feed");
+        adapterAt = fresh.page.cursor;
+        return { owner: o.page.changes as Change[], adapter: "reset" };
+      }
+      adapterAt = a.page.cursor;
+      return { owner: o.page.changes as Change[], adapter: a.page.changes as Change[] };
+    };
+    const tasksOf = (changes: Change[] | "reset", sid: string) => (changes === "reset" ? [] : changes.filter((c) => c.kind === "task" && c.id === sid));
+    const sourceOf = (changes: Change[] | "reset", sid: string) => {
+      const found = tasksOf(changes, sid);
+      return found.length === 1 && !found[0].deleted ? (found[0].data?.source?.adapter ?? null) : undefined;
+    };
+    await delta();
+    await delta();
+
+    await core.claimTaskSource(sids.OA, "example", "a", "OA");
+    let d = await delta();
+    out["a claim logs the task with its new source (owner's feed)"] =
+      sourceOf(d.owner, sids.OA) === "example" && (d.owner as Change[]).find((c) => c.id === sids.OA)?.data?.source?.external_id === "a";
+    out["a claim logs the task in the adapter's feed"] = sourceOf(d.adapter, sids.OA) === "example";
+    await core.claimTaskSource(sids.OB, "example", "b", "OB");
+    d = await delta();
+    out["a claim of a task outside the adapter's scope reaches the owner and the adapter that owns it"] =
+      sourceOf(d.owner, sids.OB) === "example" && sourceOf(d.adapter, sids.OB) === "example";
+
+    out["re-claiming the same owner logs nothing"] =
+      (await core.claimTaskSource(sids.OA, "example", "a", "OA")) === "ok" &&
+      (await core.claimTaskSource(sids.OA, "other_one", "a", "OA")) === "owned" &&
+      (await core.claimTaskSource(sids.OC, "example", "a", "OC")) === "duplicate" &&
+      (await core.claimTaskSource(sids.OC, "example", "c", "not-this-task")) === "unmapped" &&
+      JSON.stringify(await delta()) === JSON.stringify({ owner: [], adapter: [] });
+    await core.setTaskSourcePriorStatus(sids.OA, "notStarted");
+    out["a change to a field of the row other than its owner logs nothing"] = JSON.stringify(await delta()) === JSON.stringify({ owner: [], adapter: [] });
+
+    // A release: the row goes, the task stays (a graph id that doesn't name the task keeps its mapping).
+    await core.forgetCreatedTask(sids.OB, "not-this-task", { adapter_id: "example", external_id: "b" });
+    d = await delta();
+    out["a release logs the task with source null (owner's feed)"] = sourceOf(d.owner, sids.OB) === null;
+    out["after a release the adapter, which no longer owns a task outside its scope, sees nothing more of it"] =
+      tasksOf(d.adapter, sids.OB).length === 0;
+    await core.forgetCreatedTask(sids.OA, "not-this-task", { adapter_id: "example", external_id: "a" });
+    d = await delta();
+    out["after a release the adapter still sees the task in its scope, with source null"] =
+      sourceOf(d.owner, sids.OA) === null && sourceOf(d.adapter, sids.OA) === null;
+
+    // A task another adapter takes over, by a direct change of the row.
+    await core.claimTaskSource(sids.OA, "example", "a", "OA");
+    await delta();
+    sql.exec("UPDATE task_source SET adapter_id = 'other_one' WHERE task_sid = ?", sids.OA);
+    d = await delta();
+    out["a change of the row's adapter logs the task with the new source"] = sourceOf(d.owner, sids.OA) === "other_one";
+    sql.exec("UPDATE task_source SET adapter_id = 'example' WHERE task_sid = ?", sids.OA);
+    await delta();
+
+    // A deleted task stays as logged: its row going doesn't bring it back.
+    await core.claimTaskSource(sids.OC, "example", "c", "OC");
+    await delta();
+    core.deleteTask("OC");
+    await delta();
+    await core.forgetCreatedTask(sids.OC, "not-this-task", { adapter_id: "example", external_id: "c" });
+    d = await delta();
+    out["a release of a deleted task's row logs nothing, and the deletion stays"] =
+      (d.owner as Change[]).every((c) => c.id !== sids.OC) &&
+      ((await core.syncChanges({ cursor: first.page.cursor, scope: "all" })) as { ok: boolean; page: { changes: Change[] } }).page.changes.some((c) => c.id === sids.OC && c.deleted);
+
+    // Removing the adapter releases each of its tasks.
+    await core.claimTaskSource(sids.OB, "example", "b", "OB");
+    await delta();
+    await core.deleteAdapter("example");
+    const afterRemoval = await core.syncChanges({ cursor: ownerAt, scope: "all" });
+    out["removing an adapter logs each of its tasks with source null (owner's feed)"] =
+      afterRemoval.ok &&
+      sourceOf(afterRemoval.page.changes as Change[], sids.OA) === null &&
+      sourceOf(afterRemoval.page.changes as Change[], sids.OB) === null;
+  }
+
   return out;
 }
 

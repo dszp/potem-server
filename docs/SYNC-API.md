@@ -1243,6 +1243,19 @@ only the tasks its feed carries. `GET /tasks/{sid}` answers an adapter by the sa
 is `404 not_found` for any other task. A task that isn't the adapter's and leaves its scope gets no
 deletion record in its feed.
 
+**A change of a task's owner is a change to the task.** When a task gains an owner (the
+adapter's `task.create`, or its adoption `link.update`), loses one (the adapter lets go of
+it) or changes owner, the server logs the task like any other change, so `source` in its
+feed record is current for every reader: the apps' feed shows the new `source` (an object,
+or `null` once the task has no owner) without anything else about the task changing. The
+same holds when an adapter is removed: each of its tasks is logged with `source: null`.
+Nothing is logged when nothing changed (a retried claim of the same owner). An adapter's
+feed applies its usual rules to that record: it carries the task when the task is in a
+scope list or the adapter owns it. An adapter that loses a task outside its scope lists
+therefore sees nothing further of it, which is correct because it no longer owns it; the
+record of a task still in a scope list arrives with `source: null`. A deleted task isn't
+logged again.
+
 **`list.delete`.** An adapter may delete only a list it created, and only while the
 list is synced and holds no task on the server. Otherwise the result is
 `adapter_scope`.
