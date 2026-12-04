@@ -141,10 +141,11 @@ export function createPotemApi(o: PotemApiOptions): PotemApi {
       return (await json<{ data: FeedTask }>(a)).data;
     },
     async info() {
-      const b = await json<{ sub_resources: boolean; backfill_remaining: number }>(await call("GET", "/adapter/self"));
+      const b = await json<{ sub_resources: boolean; backfill_remaining: number; backfill_failing?: unknown }>(await call("GET", "/adapter/self"));
       // A missing count reads as work left, so a malformed answer never opens a list.
       const remaining = typeof b.backfill_remaining === "number" && Number.isFinite(b.backfill_remaining) ? b.backfill_remaining : 1;
-      return { sub_resources: b.sub_resources === true, backfill_remaining: remaining };
+      const failing = typeof b.backfill_failing === "number" && Number.isFinite(b.backfill_failing) && b.backfill_failing > 0 ? b.backfill_failing : 0;
+      return { sub_resources: b.sub_resources === true, backfill_remaining: remaining, backfill_failing: failing };
     },
     async reportSelf(s) {
       const a = await call("PUT", "/adapter/self", s);

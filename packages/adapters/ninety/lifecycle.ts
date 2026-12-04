@@ -30,10 +30,11 @@ import { sha256Hex } from "../sha256";
 import { FEED_META, type Mirror } from "./feed";
 import { confirmDeletions } from "./gone";
 import { IDENTITY_META } from "./identity";
-import { ADAPTER, STATE_META } from "./ids";
+import { ADAPTER, INSTALL_ID_META, STATE_META } from "./ids";
 import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
 import { DRY_RUN_DONE_META, syncOutbound, WRITES_GEN_META, writesGen, type OutboundResult } from "./outbound";
-import type { AdapterDeps, AdapterStateName, AdapterStore, ListRef, Mutation, NinetySettings, PotemApi, Writes } from "./ports";
+import { BudgetExhausted, budgetedPotem, CallBudget, DEFAULT_BUDGET } from "./budget";
+import { UnreadableSecret, type NinetyFactory, type AdapterDeps, type AdapterStateName, type AdapterStore, type ListRef, type Mutation, type NinetySettings, type PotemApi, type SecretName, type Writes } from "./ports";
 import { CredentialRevoked, PotemError } from "./potem-api";
 import { errorCode, outcome } from "./results";
 
@@ -44,6 +45,8 @@ const REMOVE_PLAN_META = "remove_plan";
 export const REMOVE_CURSOR_META = "remove_cursor";
 const REPORTED_META = "reported";
 const REMOVE_BATCH = 25;
+// The longest one removal plan spends paging the feed in a tick.
+const PLAN_BUDGET_MS = 20_000;
 const WARNING_MARK = `${ADAPTER}:warning-token`;
 const WARN_DAYS = 14;
 const DAY_MS = 86_400_000;
@@ -86,6 +89,18 @@ async function forgetReport(store: AdapterStore): Promise<void> {
   await store.putMeta(REPORTED_META, "");
 }
 
+// The server answered 401 to the adapter's credential: it no longer holds the
+// adapter, or holds it under a newer credential. The Ninety token goes too,
+// so a later enable can't take up the old token again (it may be a previous
+// owner's, when the server told this adapter nothing: an identity change
+// wipes the server's rows and relays a forget that can fail). The owner pastes
+// a token and saves before enabling. Snapshots and the confirmed identity
+// stay: removal needs them, and a token of another account is still refused.
+async function dropToken(store: AdapterStore): Promise<void> {
+  await forgetReport(store);
+  await store.deleteSecret("token");
+}
+
 // Tells the server the state and synced fields when they changed since the
 // last report. A refusal (409 invalid_state while the owner's enable runs, or
 // any other) is not an error: reconcileReport sends it again at the next
@@ -105,13 +120,25 @@ async function report(d: AdapterDeps, potem: PotemApi, state: AdapterStateName):
   }
 }
 
+// A secret the store can't open counts as absent where the caller can go on
+// without it (the owner removing the adapter, a report that has no one to go
+// to); callers that need the value handle UnreadableSecret themselves.
+export async function secretOrNull(store: AdapterStore, name: SecretName): Promise<string | null> {
+  try {
+    return await store.getSecret(name);
+  } catch (e) {
+    if (e instanceof UnreadableSecret) return null;
+    throw e;
+  }
+}
+
 // What the tick runs in every state but off and removing (Task 18): sends a
 // report the server refused or never got, and, in error, a token warning not
 // yet sent.
 export async function reconcileReport(d: AdapterDeps): Promise<void> {
   const state = await localState(d.store);
   if (state === "off" || state === "removing") return;
-  const credential = await d.store.getSecret("credential");
+  const credential = await secretOrNull(d.store, "credential");
   if (!credential) return;
   const potem = d.potem(credential);
   try {
@@ -119,7 +146,7 @@ export async function reconcileReport(d: AdapterDeps): Promise<void> {
     await report(d, potem, state);
   } catch (e) {
     if (e instanceof CredentialRevoked) {
-      await forgetReport(d.store);
+      await dropToken(d.store);
       d.log("credential_revoked", { during: "reconcile" });
     } else if (e instanceof PotemError) {
       d.log("reconcile_failed", { status: e.status, code: e.code });
@@ -131,13 +158,13 @@ export async function reconcileReport(d: AdapterDeps): Promise<void> {
 
 // From an action: a failed report changes nothing the owner asked for.
 async function reportQuietly(d: AdapterDeps, state: AdapterStateName): Promise<void> {
-  const credential = await d.store.getSecret("credential");
+  const credential = await secretOrNull(d.store, "credential");
   if (!credential) return;
   try {
     await report(d, d.potem(credential), state);
   } catch (e) {
     if (!(e instanceof CredentialRevoked)) throw e;
-    await forgetReport(d.store);
+    await dropToken(d.store);
     d.log("credential_revoked", { during: "report" });
   }
 }
@@ -191,7 +218,7 @@ export async function settingsContext(store: AdapterStore): Promise<{ dryRunComp
 
 // Inbound errors that don't keep an enable from finishing: each describes the
 // server, not the pass, and can last for good.
-const NON_BLOCKING: ReadonlySet<string> = new Set(["sub_resources_unavailable"]);
+const NON_BLOCKING: ReadonlySet<string> = new Set(["sub_resources_unavailable", "backfill_failing"]);
 
 // ran false: the state doesn't sync (paused, error, off, removing).
 export interface SyncPassResult {
@@ -199,8 +226,12 @@ export interface SyncPassResult {
   state: AdapterStateName;
   inbound?: InboundReport;
   outbound?: OutboundResult;
+  // Whether the pass changed anything: the feed cursor, a task or a snapshot,
+  // or a write to Ninety. A pass cut off by its budget that got nowhere means
+  // the budget is too small for this account (handler.ts reports it).
+  progressed?: boolean;
   // Why the pass stopped; the adapter is then in state error.
-  stopped?: InboundReport["stopped"] | OutboundResult["stopped"] | "not_configured";
+  stopped?: InboundReport["stopped"] | OutboundResult["stopped"] | "not_configured" | "secrets_unreadable";
 }
 
 // One pass while active or enabling: inbound, then outbound, then the
@@ -210,15 +241,33 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   const { store } = d;
   const state = await localState(store);
   if (state !== "active" && state !== "enabling") return { ran: false, state };
-  const credential = await store.getSecret("credential");
-  const token = await store.getSecret("token");
+  // A secret that can't be opened (another ADAPTER_SEAL_KEY, a damaged row)
+  // stops the pass like a missing one, but with its own name: no retry can
+  // fix it, and the owner sees it in the settings (secrets_unreadable).
+  let credential: string | null;
+  let token: string | null;
+  try {
+    credential = await store.getSecret("credential");
+    token = await store.getSecret("token");
+  } catch (e) {
+    if (!(e instanceof UnreadableSecret)) throw e;
+    await setState(store, "error");
+    d.log("secrets_unreadable", { secret: e.secret });
+    return { ran: true, state: "error", stopped: "secrets_unreadable" };
+  }
   if (!credential || !token) {
     await setState(store, "error");
     return { ran: true, state: "error", stopped: "not_configured" };
   }
   const potem = d.potem(credential);
   const now = d.now();
-  const inbound = await syncInbound({ potem, ninety: d.ninety(token), store, now });
+  // One tick's share of calls (budget.ts). The pass works on `capped`;
+  // the closing report and warning use the plain `potem`, kept in reserve.
+  const feedBefore = await store.getMeta(FEED_META);
+  const budget = new CallBudget(d.budget ?? DEFAULT_BUDGET);
+  const capped = budgetedPotem(potem, budget);
+  const ninety: NinetyFactory = (t, o) => d.ninety(t, { ...o, beforeRequest: () => budget.spendNinety() });
+  const inbound = await syncInbound({ potem: capped, ninety: ninety(token), store, now });
   for (const o of inbound.overwritten) {
     const [snapshot, field] = o.split(":");
     d.log("inbound_overwrote_owner_edit", { snapshot, field });
@@ -227,7 +276,7 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   // Inbound runs first, so a field both sides changed takes Ninety's value
   // there (reported as overwritten); outbound sees a conflict only when
   // Ninety changed between the two reads.
-  const outbound = await syncOutbound({ store, potem, ninety: d.ninety, token, now, log: d.log });
+  const outbound = await syncOutbound({ store, potem: capped, ninety, token, now, log: d.log });
   if (outbound.stopped) return stop(d, potem, token, outbound.stopped, { inbound, outbound });
   // The first clean pass after an enable makes the adapter active: the
   // server's enable leaves it enabling until this report. A pass with any
@@ -245,7 +294,9 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
     // The warning is sent again at the next pass; the report by reconcileReport.
     d.log("pass_report_failed", { status: e.status, code: e.code });
   }
-  return { ran: true, state: next, inbound, outbound };
+  const moved = inbound.created + inbound.updated + inbound.adopted + inbound.moved + inbound.repaired + inbound.released + inbound.owner_deleted + inbound.deleted + outbound.sent;
+  const progressed = moved > 0 || (await store.getMeta(FEED_META)) !== feedBefore;
+  return { ran: true, state: next, inbound, outbound, progressed };
 }
 
 async function stop(
@@ -259,14 +310,14 @@ async function stop(
   d.log("sync_stopped", { reason: why });
   // The server no longer takes this credential: nothing more is sent to it.
   if (why === "credential_revoked") {
-    await forgetReport(d.store);
+    await dropToken(d.store);
   } else {
     try {
       if (why === "token_refused") await warnRefused(d, potem, token);
       await report(d, potem, "error");
     } catch (e) {
       if (e instanceof CredentialRevoked) {
-        await forgetReport(d.store);
+        await dropToken(d.store);
         d.log("credential_revoked", { during: "stop" });
       } else if (e instanceof PotemError) {
         // reconcileReport sends the warning and the report later.
@@ -385,13 +436,25 @@ interface RemovePlan {
   lists: string[];
 }
 
+// The owner's request ran past what it may take: the server's relay gives up
+// after 10 s, so an answer built after that reaches no one.
+class ActionLate extends Error {
+  constructor() {
+    super("action_late");
+    this.name = "ActionLate";
+  }
+}
+
 // What removal deletes, read now: the tasks the feed shows as the adapter's,
-// and the lists it made that the feed still carries.
-async function removePlan(store: AdapterStore, potem: PotemApi): Promise<RemovePlan> {
+// and the lists it made that the feed still carries. `late` is asked before
+// each feed page; a plan that can't finish in time throws ActionLate instead
+// of paging on after the owner's request is over.
+async function removePlan(store: AdapterStore, potem: PotemApi, late: () => boolean = () => false): Promise<RemovePlan> {
   const tasks = new Set<string>();
   const lists = new Set<string>();
   let cursor: string | null = null;
   for (let resets = 0; ; ) {
+    if (late()) throw new ActionLate();
     const page = await potem.changes(cursor);
     if ("reset" in page) {
       if (++resets > 2) throw new PotemError(410, "cursor_reset_loop");
@@ -441,7 +504,17 @@ export async function removalProgress(store: AdapterStore): Promise<{ done: numb
 export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
   const { store } = d;
   if ((await localState(store)) !== "removing") return "done";
-  const credential = await store.getSecret("credential");
+  let credential: string | null;
+  try {
+    credential = await store.getSecret("credential");
+  } catch (e) {
+    if (!(e instanceof UnreadableSecret)) throw e;
+    // Not "never enabled": the tasks it owns are still there. Stop, wipe
+    // nothing, and leave it in error for the owner (remove from the server alone).
+    await setState(store, "error");
+    d.log("remove_stopped", { reason: "secrets_unreadable" });
+    return "done";
+  }
   if (!credential) {
     // Never enabled: nothing on the server is the adapter's.
     await store.wipe();
@@ -452,7 +525,14 @@ export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
     await flagAll(store);
     let plan = JSON.parse((await store.getMeta(REMOVE_PLAN_META)) || "null") as RemovePlan | null;
     if (!plan) {
-      plan = await removePlan(store, potem);
+      // A feed that never ends can't hold the tick: the next tick reads again.
+      const stop = Date.now() + PLAN_BUDGET_MS;
+      try {
+        plan = await removePlan(store, potem, () => Date.now() >= stop);
+      } catch (e) {
+        if (e instanceof ActionLate) throw new PotemError(503, "plan_timeout");
+        throw e;
+      }
       await store.putMeta(REMOVE_PLAN_META, JSON.stringify(plan));
       await store.putMeta(REMOVE_CURSOR_META, "0");
     }
@@ -501,8 +581,17 @@ export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 // `extra.credential`: enable's new adapter credential, which the relay
-// receives from the server (Task 18).
-export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDeps, extra: { credential?: string } = {}): Promise<Answer> {
+// receives from the server (Task 18). `extra.deadline` (epoch ms on the real
+// clock) and `extra.signal` say how long the server will still wait for the
+// answer: remove, which reads the whole feed, must not start the removal once
+// either has passed.
+export interface ActionContext {
+  credential?: string;
+  deadline?: number;
+  signal?: AbortSignal;
+}
+
+export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDeps, extra: ActionContext = {}): Promise<Answer> {
   const { store } = d;
   const state = await localState(store);
   switch (a) {
@@ -513,6 +602,14 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       // The new one replaces the stored one, which the server may never have
       // committed.
       if (state !== "off" && state !== "error" && state !== "enabling") return invalidState(state);
+      // Without a token the first pass could only fail; after a revoked
+      // credential the old token is gone and a new one must be saved first.
+      if (!(await secretOrNull(store, "token"))) return { status: 422, body: { error: "token_missing" } };
+      // A fresh install gets its install id (ids.ts); one that has synced
+      // keeps the ids it has, and a retried enable keeps its own.
+      if (!(await store.getMeta(INSTALL_ID_META)) && (await store.snapshots()).length === 0) {
+        await store.putMeta(INSTALL_ID_META, [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join(""));
+      }
       if (extra.credential) await store.putSecret("credential", extra.credential);
       // The server's enable leaves it enabling: the next report must go out.
       await forgetReport(store);
@@ -534,7 +631,7 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       return ok({ state: "active" });
     }
     case "test_token": {
-      const token = await store.getSecret("token");
+      const token = await secretOrNull(store, "token");
       if (!token) return { status: 422, body: { error: "token_missing" } };
       try {
         const teams = await d.ninety(token).teams();
@@ -561,35 +658,64 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       return ok({ state: state === "error" ? "active" : state });
     }
     case "remove":
-      return remove(body, d, state);
+      return remove(body, d, state, extra);
     default:
       return { status: 422, body: { error: "unknown_action" } };
   }
 }
 
-async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName): Promise<Answer> {
+const busy = (): Answer => ({ status: 409, body: { error: "busy", retry: true } });
+
+async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName, ctx: ActionContext): Promise<Answer> {
   const { store } = d;
   if (state === "removing") return ok({ state: "removing" });
   const b = isObject(body) ? body : {};
-  const credential = await store.getSecret("credential");
+  // An unreadable credential isn't an absent one: the adapter may well own
+  // tasks on the server, so nothing is wiped and nothing is claimed. The owner
+  // pastes the token again or removes the adapter from the server alone.
+  let credential: string | null;
+  try {
+    credential = await store.getSecret("credential");
+  } catch (e) {
+    if (!(e instanceof UnreadableSecret)) throw e;
+    return { status: 422, body: { error: "secrets_unreadable" } };
+  }
+  const late = () => (ctx.deadline !== undefined && Date.now() >= ctx.deadline) || ctx.signal?.aborted === true;
   let plan: RemovePlan | null = null;
   // The server refused the credential: it may have forgotten the adapter
   // (nothing left to delete) or still hold it under a newer credential; the
   // owner is told, since then only the server's own remove clears it there.
   let revoked = false;
   if (credential) {
+    // Raced against the deadline: a feed read that hangs must not keep the
+    // answer past the server's own.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const over = new Promise<"late">((r) => {
+      if (ctx.deadline !== undefined) timer = setTimeout(() => r("late"), Math.max(0, ctx.deadline - Date.now()));
+    });
+    const planning = removePlan(store, d.potem(credential), late);
+    planning.catch(() => undefined);
     try {
-      plan = await removePlan(store, d.potem(credential));
+      const got = await Promise.race([planning, over]);
+      if (got === "late") return busy();
+      plan = got;
     } catch (e) {
+      if (e instanceof ActionLate) return busy();
       if (e instanceof CredentialRevoked) revoked = true;
       else if (!(e instanceof PotemError)) throw e;
       // Can't answer: nothing to count now.
+    } finally {
+      clearTimeout(timer);
     }
   }
   const preview = { tasks: plan?.tasks.length ?? 0, lists: plan?.lists.length ?? 0 };
   const flag = revoked ? { credential_revoked: true } : {};
-  if (!Object.hasOwn(b, "confirm")) return ok({ preview, ...flag });
+  if (!Object.hasOwn(b, "confirm")) return late() ? busy() : ok({ preview, ...flag });
   if (b.confirm !== (d.name ?? DEFAULT_NAME)) return { status: 422, body: { error: "confirmation_mismatch", preview, ...flag } };
+  // The server has given up (or the budget is spent): a removal begun now
+  // would run on a consent whose answer never arrived, and the owner would
+  // see a failure for something that is happening.
+  if (late()) return busy();
   await setState(store, "removing");
   await flagAll(store);
   // Without a plan (the server didn't answer), removeStep reads one.

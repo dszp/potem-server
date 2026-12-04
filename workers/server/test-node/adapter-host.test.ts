@@ -1,6 +1,7 @@
 // The Ninety adapter inside the Node process (hosts/node/adapter-host.ts):
 // started only when ADAPTERS names it, reached by the server's relay in
 // process, calling Potem through the adapter door and never the network.
+import { DEFAULT_BUDGET } from "@potem/adapters/ninety/budget";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,6 +114,25 @@ describe("adapter host", () => {
     expect(self).toBeDefined();
     // A credential the server doesn't know is refused by the same door.
     await expect(deps.potem("pad_not-a-real-credential").info()).rejects.toBeInstanceOf(Error);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("passes a larger call budget than the free-plan default, and the client's request hook", async () => {
+    const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchSpy);
+    let deps!: AdapterDeps;
+    await world(undefined, {
+      createAdapter: (d) => {
+        deps = d;
+        return { relay: async () => new Response(null, { status: 204 }), tick: async () => {} } satisfies NinetyAdapter;
+      },
+    });
+    expect(deps.budget).toBeDefined();
+    expect(deps.budget!.potem).toBeGreaterThan(DEFAULT_BUDGET.potem);
+    expect(deps.budget!.ninety).toBeGreaterThan(DEFAULT_BUDGET.ninety);
+    // The hook reaches the real client: a throw from it ends the request before fetch.
+    const client = deps.ninety("tok", { beforeRequest: () => { throw new Error("budget"); } });
+    await expect(client.teams()).rejects.toThrow("budget");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -250,6 +270,34 @@ describe("adapter host", () => {
     expect(apiCalls.length).toBe(before);
     expect(fetchSignals[0].aborted).toBe(true);
     expect(() => w.host!.db.prepare("SELECT 1").get()).toThrow();
+  });
+
+  it("quiesce() ends the ticks but keeps the database open for requests still in flight; close() closes it", async () => {
+    vi.useFakeTimers();
+    const ticks: Date[] = [];
+    const w = await world(undefined, {
+      createAdapter: (d) => ({
+        // An owner's action that is still running when shutdown begins reads the store.
+        relay: async () => {
+          await d.store.getMeta("k");
+          return new Response(null, { status: 204 });
+        },
+        tick: async (now) => void ticks.push(now),
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ticks).toHaveLength(1);
+    await w.host!.quiesce();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(ticks).toHaveLength(1);
+    expect(() => w.host!.db.prepare("SELECT 1").get()).not.toThrow();
+    const r = await w.handler.adapterApi(new Request(`${ORIGIN}/api/v1/adapter/self`));
+    expect(r).toBeDefined();
+    await w.host!.close();
+    expect(() => w.host!.db.prepare("SELECT 1").get()).toThrow();
+    // Closing again, or stopping afterwards, is harmless.
+    await w.host!.close();
+    await w.host!.stop();
   });
 
   it("the adapter database is copied by the daily backup beside the server's, under its own name and clock", async () => {

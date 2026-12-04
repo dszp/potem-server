@@ -1,3 +1,4 @@
+import { retryPendingForgets } from "@potem/core/api/adapters";
 import { MSToDoSession } from "./mcp-agent";
 import { TodoIndex } from "./todo-index-do";
 import { AdapterApi } from "./adapter-api";
@@ -64,6 +65,8 @@ export default {
   ): Promise<void> {
     const index = ownerIndex(appEnv(env));
     ctx.waitUntil(index.ensureSyncing());
+    // A forget the adapter hasn't confirmed (an identity change) is retried here.
+    ctx.waitUntil(retryPendingForgets(appEnv(env)));
     // Once a day, the first cron run after 08:00 UTC: the blob sweep
     // (docs/SYNC-API.md section 4.9).
     const at = new Date(controller.scheduledTime);

@@ -125,7 +125,7 @@ export async function setup(o: { settings?: NinetySettings; scope?: string[] } =
   const minted = await core.mintAdapterCredential("ninety");
   await core.commitAdapterCredential("ninety", minted.pendingHash);
   await core.addAdapterScope("ninety", o.scope ?? [LIST_A, LIST_B]);
-  const { store } = createMemoryStore({ sealKey: "test-seal-key-0123456789abcdef-0123456789" });
+  const { store, corrupt } = createMemoryStore({ sealKey: "test-seal-key-0123456789abcdef-0123456789" });
   await store.putSettings(o.settings ?? settingsWith(), 0);
 
   const requests: string[] = [];
@@ -168,7 +168,7 @@ export async function setup(o: { settings?: NinetySettings; scope?: string[] } =
     return tasks.filter((t) => t.list_id === list);
   };
   const ops = () => sent.flat();
-  return { db, core, handler, store, potem, ninety, run, task, tasksIn, ops, sent, cursors, requests, token: minted.token };
+  return { db, core, handler, store, corrupt, potem, ninety, run, task, tasksIn, ops, sent, cursors, requests, token: minted.token };
 }
 
 export const createdFor = (n: number) => createdSid(`todo-${todoId(n)}`);

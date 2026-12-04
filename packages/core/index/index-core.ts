@@ -305,6 +305,10 @@ const LISTS_CONFIG_PENDING_MS = 90_000;
 const SYNC_SOURCE_KEY = "sync:source";
 // Per adapter: where its settings form names lists (adapterListRefPaths).
 const ADAPTER_LIST_REFS_KEY = "adapter:list_refs:";
+// Per adapter: set when an identity change must still reach the adapter's own
+// store (it holds the previous owner's token). Not part of deleteAdapter: it
+// has to outlive the wipe, and only the adapter's confirmed forget clears it.
+const ADAPTER_FORGET_KEY = "adapter:forget_pending";
 
 export class IndexCore implements TokenProvider {
   readonly #sql: SqlDb;
@@ -476,12 +480,18 @@ export class IndexCore implements TokenProvider {
   }
 
   // Invalidate every outstanding MCP grant and every adapter credential (the
-  // revoke_all_connections tool). Adapter scope and state stay, so an adapter
-  // is re-enabled with a new credential rather than set up again. Returns the
-  // new epoch.
+  // revoke_all_connections tool). Adapter scope stays, and every adapter that
+  // was not off goes to error: it has no credential now, and enable starts
+  // only from off or error, so an adapter left active or paused could never
+  // be enabled again with a new credential. Returns the new epoch.
   async revokeAllGrants(): Promise<string> {
     const epoch = await this.#newEpoch();
-    this.#sql.exec("DELETE FROM adapter_credentials");
+    this.#transact(() => {
+      this.#sql.exec("DELETE FROM adapter_credentials");
+      for (const row of this.#sql.exec<{ adapter_id: string; synced_fields: string }>("SELECT adapter_id, synced_fields FROM adapter_state WHERE state != 'off'").toArray()) {
+        this.#writeAdapterState(row.adapter_id, { state: "error", synced_fields: JSON.parse(row.synced_fields) as string[] });
+      }
+    });
     log.warn("mcp_grants_revoked", {});
     this.#notifier?.closeAll("revoked");
     return epoch;
@@ -895,6 +905,41 @@ export class IndexCore implements TokenProvider {
     requireAdapterId(id);
     if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) throw new Error("adapter_list_ref_paths_invalid");
     await this.#state.put(`${ADAPTER_LIST_REFS_KEY}${id}`, paths);
+  }
+
+  // -- Forgetting after an identity change -------------------------------------------
+  // The owner's adapter requests are refused while any is pending (core/api/adapters.ts).
+  // The set is one stored array, read and written across awaits, so two
+  // changes at once (a mark from an identity change, a clear from a retried
+  // forget) would each start from the same old array and one would be lost
+  // (the Node host runs them in one process with no input gate). Every change
+  // runs on this chain, one after another.
+  #forgetChain: Promise<unknown> = Promise.resolve();
+  #forgetChange<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#forgetChain.then(fn, fn);
+    this.#forgetChain = run.catch(() => undefined);
+    return run;
+  }
+
+  markAdapterForgetPending(ids: string[]): Promise<void> {
+    for (const id of ids) requireAdapterId(id);
+    return this.#forgetChange(async () => {
+      const now = (await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? [];
+      await this.#state.put(ADAPTER_FORGET_KEY, [...new Set([...now, ...ids])].sort());
+    });
+  }
+
+  async adapterForgetPending(): Promise<string[]> {
+    return (await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? [];
+  }
+
+  clearAdapterForgetPending(id: string): Promise<void> {
+    requireAdapterId(id);
+    return this.#forgetChange(async () => {
+      const left = ((await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? []).filter((x) => x !== id);
+      if (left.length === 0) await this.#state.delete(ADAPTER_FORGET_KEY);
+      else await this.#state.put(ADAPTER_FORGET_KEY, left);
+    });
   }
 
   // Everything the server holds for one adapter. Its tasks stay; only the
@@ -3893,7 +3938,11 @@ export class IndexCore implements TokenProvider {
     this.#sql.exec("DELETE FROM subscriptions");
     // The adapters wrote into the old owner's lists with credentials the old
     // owner enabled; the new owner sets them up again.
-    for (const id of this.#storedAdapterIds()) await this.deleteAdapter(id);
+    // And what the adapter itself stored (the previous owner's token) must be
+    // forgotten: marked here, with the wipe, so a crash can't lose it.
+    const stored = this.#storedAdapterIds();
+    await this.markAdapterForgetPending(stored);
+    for (const id of stored) await this.deleteAdapter(id);
     // A different owner: no client may continue from a cursor into the old
     // owner's data. Drop the change log and stable IDs (the deletes above
     // logged tombstones) and replace the epoch.

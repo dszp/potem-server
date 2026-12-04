@@ -193,6 +193,9 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   reportAdapterSelf(...a: Parameters<IndexCore["reportAdapterSelf"]>) { return this.#core.reportAdapterSelf(...a); }
   abortAdapterEnable(...a: Parameters<IndexCore["abortAdapterEnable"]>) { return this.#core.abortAdapterEnable(...a); }
   deleteAdapter(...a: Parameters<IndexCore["deleteAdapter"]>) { return this.#core.deleteAdapter(...a); }
+  markAdapterForgetPending(...a: Parameters<IndexCore["markAdapterForgetPending"]>) { return this.#core.markAdapterForgetPending(...a); }
+  adapterForgetPending(...a: Parameters<IndexCore["adapterForgetPending"]>) { return this.#core.adapterForgetPending(...a); }
+  clearAdapterForgetPending(...a: Parameters<IndexCore["clearAdapterForgetPending"]>) { return this.#core.clearAdapterForgetPending(...a); }
   adapterListChoices(...a: Parameters<IndexCore["adapterListChoices"]>) { return this.#core.adapterListChoices(...a); }
   adapterListRefPaths(...a: Parameters<IndexCore["adapterListRefPaths"]>) { return this.#core.adapterListRefPaths(...a); }
   rememberAdapterListRefPaths(...a: Parameters<IndexCore["rememberAdapterListRefPaths"]>) { return this.#core.rememberAdapterListRefPaths(...a); }

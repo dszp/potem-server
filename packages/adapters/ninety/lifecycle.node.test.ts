@@ -3,7 +3,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NinetyError } from "@potem/ninety/client";
 import type { NinetyTodo } from "@potem/ninety/types";
-import { createdSid } from "./ids";
+import { INSTALL_ID_META, createdSid } from "./ids";
+import { IDENTITY_META } from "./identity";
 import { localState, reconcileReport, removeStep, runAction, syncPass } from "./lifecycle";
 import { createPotemApi } from "./potem-api";
 import { ninetyWorld } from "./lifecycle-harness.test-support";
@@ -210,12 +211,37 @@ describe("the Potem credential", () => {
     expect(r).toMatchObject({ ran: true, stopped: "credential_revoked" });
     expect(h.requests).toHaveLength(1);
     expect(await localState(h.store)).toBe("error");
-    expect(await h.store.getSecret("token")).toBe("tok");
+    // The Ninety token goes with the credential, so an enable can't bring the
+    // old token (and a previous owner's data) back; the snapshots and the
+    // confirmed identity stay for the removal and for a token of the same account.
+    expect(await h.store.getSecret("token")).toBeNull();
+    expect(await h.store.getMeta(IDENTITY_META)).not.toBeNull();
     expect(await h.store.snapshot(snapId(1))).not.toBeNull();
     // Stopped: the next pass doesn't try again.
     h.requests.length = 0;
     expect(await syncPass(n.deps())).toEqual({ ran: false, state: "error" });
     expect(h.requests).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("a revoked credential found by the report drops the token too", async () => {
+    const { h, n } = await active();
+    await h.core.deleteAdapter("ninety");
+    await h.store.putMeta("reported", "");
+    await reconcileReport(n.deps());
+    expect(await h.store.getSecret("token")).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("an enable after a revoked credential needs a fresh token", async () => {
+    const { h, n } = await active();
+    await h.core.deleteAdapter("ninety");
+    await syncPass(n.deps());
+    expect(await runAction("enable", {}, n.deps(), { credential: "pad_new" })).toEqual({ status: 422, body: { error: "token_missing" } });
+    expect(await localState(h.store)).toBe("error");
+    expect(await h.store.getSecret("credential")).toBe(h.token);
+    await h.store.putSecret("token", "tok-new");
+    expect((await runAction("enable", {}, n.deps(), { credential: "pad_new" })).status).toBe(200);
     await h.handler.drain();
   });
 
@@ -311,12 +337,161 @@ describe("the first pass after enable", () => {
   });
 });
 
+describe("remove, then enable again", () => {
+  const credentialsFor = (h: Awaited<ReturnType<typeof setup>>, n: ReturnType<typeof ninetyWorld>) => ({
+    ...n.deps(),
+    potem: (credential: string) => createPotemApi({ origin: ORIGIN, credential, send: (req: Request) => h.handler.adapterApi(req) }),
+  });
+  // What the server and the owner do to enable: mint and commit a credential, scope, a pasted token.
+  async function enableOnServer(h: Awaited<ReturnType<typeof setup>>, n: ReturnType<typeof ninetyWorld>) {
+    await h.store.putSecret("token", "tok");
+    const begun = await h.core.beginAdapterEnable("ninety");
+    if (!begun.ok) throw new Error("enable refused");
+    const minted = await h.core.mintAdapterCredential("ninety");
+    const deps = credentialsFor(h, n);
+    expect((await runAction("enable", {}, deps, { credential: minted.token })).status).toBe(200);
+    expect(await h.core.commitAdapterEnable("ninety", minted.pendingHash, begun.startedMs)).toBe(true);
+    await h.core.addAdapterScope("ninety", [LIST_A, LIST_B]);
+    return deps;
+  }
+  const titles = async (h: Awaited<ReturnType<typeof setup>>) => {
+    const feed = await h.core.syncChanges({ scope: "all" });
+    if (!feed.ok) throw new Error("feed");
+    return feed.page.changes.flatMap((c) => (c.kind === "task" && !c.deleted ? [(c.data as { title: string }).title] : [])).sort();
+  };
+
+  it("creates the to-dos again: the second install's ids are not the first's", async () => {
+    const h = await setup({ scope: [] });
+    const n = ninetyWorld(h, [todo(1), todo(2)]);
+    let deps = await enableOnServer(h, n);
+    const first = await h.store.getMeta(INSTALL_ID_META);
+    expect(first).toMatch(/^[0-9a-f]{12}$/);
+    expect((await syncPass(deps)).inbound?.created).toBe(2);
+    expect(await titles(h)).toEqual(["To-do 1", "To-do 2"]);
+
+    // Remove: the tasks go, the server forgets the adapter, the adapter wipes.
+    expect((await runAction("remove", { confirm: "Ninety.io" }, deps)).body).toMatchObject({ state: "removing" });
+    while ((await removeStep(deps)) === "more");
+    expect(await titles(h)).toEqual([]);
+    expect(await localState(h.store)).toBe("off");
+    // wipe() takes the install id with everything else.
+    expect(await h.store.getMeta(INSTALL_ID_META)).toBeNull();
+
+    // The owner maps the lists again: a removal wiped the settings too.
+    await h.store.putSettings(settingsWith(), 0);
+    deps = await enableOnServer(h, n);
+    const second = await h.store.getMeta(INSTALL_ID_META);
+    expect(second).toMatch(/^[0-9a-f]{12}$/);
+    expect(second).not.toBe(first);
+    const pass = await syncPass(deps);
+    expect(pass.inbound?.created).toBe(2);
+    expect(pass.inbound?.errors).toEqual([]);
+    expect(await titles(h)).toEqual(["To-do 1", "To-do 2"]);
+    await h.handler.drain();
+  });
+
+  it("a retried enable keeps the install id", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, []);
+    await h.store.putSecret("token", "tok");
+    await runAction("enable", {}, n.deps(), { credential: h.token });
+    const first = await h.store.getMeta(INSTALL_ID_META);
+    await runAction("enable", {}, n.deps(), { credential: h.token });
+    expect(await h.store.getMeta(INSTALL_ID_META)).toBe(first);
+    await h.handler.drain();
+  });
+
+  it("an install that has synced without an install id keeps its ids: enable doesn't add one", async () => {
+    const { h, n } = await active([todo(1)]);
+    expect(await h.store.getMeta(INSTALL_ID_META)).toBeNull();
+    await h.store.putMeta("state", "error");
+    expect((await runAction("enable", {}, n.deps(), { credential: h.token })).status).toBe(200);
+    expect(await h.store.getMeta(INSTALL_ID_META)).toBeNull();
+    // The create id is the old form, so the existing task is still found.
+    expect(h.task(createdFor(1))).not.toBeNull();
+    await h.handler.drain();
+  });
+});
+
+describe("a tick's call budget", () => {
+  const counted = (h: Awaited<ReturnType<typeof setup>>, n: ReturnType<typeof ninetyWorld>, budget: { potem: number; ninety: number }) => {
+    const calls = { n: 0 };
+    const deps = {
+      ...n.deps(),
+      budget,
+      potem: (credential: string) =>
+        createPotemApi({ origin: ORIGIN, credential, send: (req: Request) => ((calls.n += new URL(req.url).pathname === "/api/v1/adapter/self" && req.method === "POST" ? 0 : 1), h.handler.adapterApi(req)) }),
+    };
+    return { deps, calls };
+  };
+
+  it("a big first import finishes over several passes, none past its share, with no duplicates", async () => {
+    const h = await setup({ scope: [LIST_A, LIST_B] });
+    const todos = Array.from({ length: 60 }, (_, i) => todo(i + 1));
+    const n = ninetyWorld(h, todos);
+    await n.enabled("enabling");
+    const { deps, calls } = counted(h, n, { potem: 4, ninety: 1000 });
+    const stopped: string[][] = [];
+    for (let pass = 0; pass < 40; pass++) {
+      calls.n = 0;
+      const r = await syncPass(deps);
+      // The pass's own calls, the closing report excluded, stay inside the share.
+      expect(calls.n, `pass ${pass}`).toBeLessThanOrEqual(4 + 2);
+      stopped.push(r.inbound?.errors ?? []);
+      if (r.state === "active") break;
+    }
+    expect(await localState(h.store)).toBe("active");
+    expect(stopped.length).toBeGreaterThan(2);
+    expect(stopped[0]).toContain("budget_exhausted");
+    expect(stopped.at(-1)).not.toContain("budget_exhausted");
+    const feed = await h.core.syncChanges({ scope: "all" });
+    if (!feed.ok) throw new Error("feed");
+    const titles = feed.page.changes.flatMap((c) => (c.kind === "task" && !c.deleted ? [(c.data as { title: string }).title] : []));
+    expect(titles).toHaveLength(60);
+    expect(new Set(titles).size).toBe(60);
+    await h.handler.drain();
+  });
+
+  it("a pass that is cut off and gets nowhere says so; one that moves forward doesn't", async () => {
+    const h = await setup({ scope: [LIST_A, LIST_B] });
+    const n = ninetyWorld(h, Array.from({ length: 30 }, (_, i) => todo(i + 1)));
+    await n.enabled("enabling");
+    const stuck = await syncPass({ ...n.deps(), budget: { potem: 0, ninety: 1000 } });
+    expect(stuck.inbound?.errors).toContain("budget_exhausted");
+    expect(stuck.progressed).toBe(false);
+    const moving = await syncPass({ ...n.deps(), budget: { potem: 4, ninety: 1000 } });
+    expect(moving.inbound?.errors).toContain("budget_exhausted");
+    expect(moving.progressed).toBe(true);
+    const done = await syncPass({ ...n.deps(), budget: { potem: 1000, ninety: 1000 } });
+    expect(done.progressed).toBe(true);
+    await h.handler.drain();
+  });
+
+  it("the Ninety side is cut off by the same budget, through the client's hook", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, [todo(1)]);
+    await n.enabled("enabling");
+    const seen: (() => void)[] = [];
+    const deps = { ...n.deps(), budget: { potem: 50, ninety: 3 }, ninety: ((t: string, o?: { beforeRequest?: () => void }) => (o?.beforeRequest && seen.push(o.beforeRequest), n.factory(t, o))) as typeof n.factory };
+    await syncPass(deps);
+    const spend = seen[0];
+    expect(spend).toBeTypeOf("function");
+    // Three requests, then the fourth is refused.
+    spend();
+    spend();
+    spend();
+    expect(spend).toThrow("budget_exhausted_ninety");
+    await h.handler.drain();
+  });
+});
+
 describe("the state report", () => {
   it("a re-enable after a server-only removal reports active again", async () => {
     const { h, n } = await active();
     await h.core.deleteAdapter("ninety");
     expect((await syncPass(n.deps())).stopped).toBe("credential_revoked");
-    // The owner enables again on the server: it leaves the state enabling.
+    // The owner pastes the token again, and enables on the server: it leaves the state enabling.
+    await h.store.putSecret("token", "tok");
     const begun = await h.core.beginAdapterEnable("ninety");
     if (!begun.ok) throw new Error("enable refused");
     const minted = await h.core.mintAdapterCredential("ninety");
@@ -446,6 +621,7 @@ describe("actions", () => {
   it("enable only from off, error or enabling", async () => {
     const h = await setup();
     const n = ninetyWorld(h, []);
+    await h.store.putSecret("token", "tok");
     expect(await runAction("enable", {}, n.deps(), { credential: h.token })).toEqual({ status: 200, body: { state: "enabling" } });
     expect(await h.store.getSecret("credential")).toBe(h.token);
     await h.store.putMeta("state", "active");

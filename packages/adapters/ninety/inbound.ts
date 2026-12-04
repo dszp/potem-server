@@ -44,7 +44,8 @@ import type { NinetyComment, NinetyUser } from "@potem/ninety/types";
 import { Feed, type MirrorTask } from "./feed";
 import { deleteGone } from "./gone";
 import { checkTickIdentity, readOwnTodos } from "./identity";
-import { ADAPTER, createdSid, pendingKey, rejectionsKey, snapMutationId, uuidFrom } from "./ids";
+import { BudgetExhausted } from "./budget";
+import { ADAPTER, adoptId, createId, createdSid, installSalt, pendingKey, rejectionsKey, snapMutationId, uuidFrom } from "./ids";
 import { todoUpstream, type Upstream } from "./mapping";
 import { htmlToText } from "./markdown";
 import type { AdapterStore, FeedComment, FeedTask, ListRef, Mutation, MutationResult, NinetySettings, PotemApi, Snapshot, SyncedField } from "./ports";
@@ -179,10 +180,16 @@ class InboundRun {
   private done = new Set<string>();
   private newLists = new Map<string, string>();
   private names: Map<string, string> | null = null;
-  // No creates or adoptions this run (blockLists).
-  private createsBlocked = true;
+  // The scope lists whose creates and adoptions wait this run (blockLists); a
+  // to-do bound for any other list goes on.
+  private blocked = new Set<string>();
+  // No creates or adoptions anywhere: the server reads no sub-resources, or
+  // has backfill the feed doesn't show (any list could hold such a task).
+  private globalBlock = true;
   private settings!: NinetySettings;
   private settingsRev = 0;
+  // The install id (ids.ts): salts every sid and fixed mutation id.
+  private salt = "";
   // Built once per planning round from the mirror (index()).
   private byUrl = new Map<string, { task: string; link: string }[]>();
   private byExternal = new Map<string, string>();
@@ -198,6 +205,7 @@ class InboundRun {
   async run(): Promise<void> {
     const { store, potem, ninety } = this.d;
     ({ settings: this.settings, rev: this.settingsRev } = await store.getSettings());
+    this.salt = await installSalt(store);
     // Nothing happens unless the token is still the owner's (identity.ts).
     const todos = await readOwnTodos(ninety);
     const who = await checkTickIdentity(ninety, store, this.settings.ninety_email, todos);
@@ -246,7 +254,7 @@ class InboundRun {
       }
       records.push(todoUpstream(todo, this.settings));
     }
-    if (rocks?.ok) records.push(...rockRecords(rocks, this.settings));
+    if (rocks?.ok) records.push(...rockRecords(rocks, this.settings, this.salt));
     const prepared: Prepared[] = [];
     for (const u of records) prepared.push(await this.prepare(u));
     await this.createLists(prepared);
@@ -466,7 +474,7 @@ class InboundRun {
   // #runChecklistScanBatch; the same filter as backfillRemaining in
   // core index/change-feed.ts). A task waiting there would block its list
   // for good.
-  private blockLists(prepared: Prepared[], info: { sub_resources: boolean; backfill_remaining: number }): void {
+  private blockLists(prepared: Prepared[], info: { sub_resources: boolean; backfill_remaining: number; backfill_failing?: number }): void {
     const blocked = new Set<string>();
     let waiting = 0;
     for (const t of Object.values(this.mirror.tasks)) {
@@ -480,11 +488,15 @@ class InboundRun {
     // sight, and any list could hold it.
     const unseen = info.backfill_remaining > waiting;
     if (!info.sub_resources) this.report.errors.push("sub_resources_unavailable");
+    // Tasks Graph keeps refusing: they hold nothing back (the server counts
+    // them out of the backfill), but the owner should be able to see them.
+    if ((info.backfill_failing ?? 0) > 0) this.report.errors.push("backfill_failing");
     if (unseen) this.report.errors.push("backfill_pending");
     if (!info.sub_resources || unseen) {
       for (const p of prepared) if (typeof p.target === "string") blocked.add(p.target);
     }
-    this.createsBlocked = blocked.size > 0 || !info.sub_resources || unseen;
+    this.blocked = blocked;
+    this.globalBlock = !info.sub_resources || unseen;
     this.report.blocked_lists = [...blocked].sort();
   }
 
@@ -550,7 +562,7 @@ class InboundRun {
     const task = await this.task(sid);
     if (!task) return null;
     const base = hashPotem(task);
-    const ninety = sid === createdSid(p.snapId) ? base : { ...base, completed: p.hashes.completed };
+    const ninety = sid === createdSid(p.snapId, this.salt) ? base : { ...base, completed: p.hashes.completed };
     const snap = this.newSnapshot(p, sid, task.list_id?.toLowerCase() ?? p.target ?? "", ninety, base);
     await this.save(snap);
     return snap;
@@ -598,7 +610,7 @@ class InboundRun {
         snap = { ...snap, linked: true };
         await this.save(snap);
       } else {
-        const link = uuidFrom(`${p.snapId}|link|${snap.counter + 1}`);
+        const link = uuidFrom(`${p.snapId}|link|${snap.counter + 1}`, this.salt);
         return this.afterRejection(p.snapId, snap.list_sid, () =>
           this.stored(p, snap, { kind: "link" }, [{ op: "link.create", sid: link, fields: { task_id: snap.task_sid, url: rockLink.url } }]),
         );
@@ -630,7 +642,7 @@ class InboundRun {
     return this.afterRejection(p.snapId, list, async () => {
       const counter = snap.counter + 1;
       await this.save({ ...snap, counter });
-      const mut = this.mutation(snapMutationId(snap, counter), "link.update", link.id, { external_id: p.mark, url: p.url });
+      const mut = this.mutation(snapMutationId(snap, counter, this.salt), "link.update", link.id, { external_id: p.mark, url: p.url });
       return {
         snapId: p.snapId,
         mutations: [mut],
@@ -703,7 +715,7 @@ class InboundRun {
 
   private async planNew(p: Prepared): Promise<Item | null> {
     if (p.archived || typeof p.target !== "string") return null;
-    if (this.createsBlocked) return null;
+    if (this.globalBlock || this.blocked.has(p.target)) return null;
     if (p.step) return this.planNewStep(p);
     const candidates = p.url ? (this.byUrl.get(p.url) ?? []) : [];
     if (candidates.length > 1) return this.leave(p.snapId, "ambiguous_adoption");
@@ -763,7 +775,7 @@ class InboundRun {
   }
 
   private createItem(p: Prepared, suffix: string): Item {
-    const sid = createdSid(p.snapId);
+    const sid = createdSid(p.snapId, this.salt);
     const list = p.target as string;
     const fields: Record<string, unknown> = { list_id: list, title: titleOf(p), source_external_id: p.mark };
     // No marked link (a milestone): the task is owned through the mark alone.
@@ -771,7 +783,7 @@ class InboundRun {
     if (p.body.trim() !== "") fields.body = p.body;
     if (p.due) fields.due = p.due;
     if (p.completed) fields.status = "completed";
-    const m = this.mutation(`${ADAPTER}-create-${p.snapId}${suffix}`, "task.create", sid, fields);
+    const m = this.mutation(createId(p.snapId, suffix, this.salt), "task.create", sid, fields);
     return {
       snapId: p.snapId,
       mutations: [m],
@@ -807,7 +819,7 @@ class InboundRun {
     // Its own id form: the same milestone may later be created as a task
     // (its rock reassigned), and an id the server has seen is answered from
     // the stored result.
-    const m = this.mutation(`${ADAPTER}-create-${p.snapId}-step${suffix}`, "step.create", sid, { task_id: rock.task_sid, title: stepTitle(titleOf(p), p.due), checked: p.completed });
+    const m = this.mutation(createId(p.snapId, `-step${suffix}`, this.salt), "step.create", sid, { task_id: rock.task_sid, title: stepTitle(titleOf(p), p.due), checked: p.completed });
     return {
       snapId: p.snapId,
       mutations: [m],
@@ -849,7 +861,7 @@ class InboundRun {
   // the next round and never touches status: the baseline takes Potem's
   // values, with Ninety's completion, so only the other fields differ.
   private adoptItem(p: Prepared, c: { task: string; link: string }, suffix: string): Item {
-    const m = this.mutation(`${ADAPTER}-adopt-${p.snapId}${suffix}`, "link.update", c.link, { external_id: p.mark, url: p.url });
+    const m = this.mutation(adoptId(p.snapId, suffix, this.salt), "link.update", c.link, { external_id: p.mark, url: p.url });
     return {
       snapId: p.snapId,
       mutations: [m],
@@ -896,7 +908,7 @@ class InboundRun {
     const existing = m.links.find((l) => l.url === p.url);
     const mark = { external_id: p.mark, url: p.url };
     if (existing) return this.stored(p, snap, { kind: "repair" }, [{ op: "link.update", sid: existing.id, fields: mark }]);
-    const link = uuidFrom(`${p.snapId}|link|${snap.counter + 1}`);
+    const link = uuidFrom(`${p.snapId}|link|${snap.counter + 1}`, this.salt);
     return this.stored(p, snap, { kind: "repair" }, [
       { op: "link.create", sid: link, fields: { task_id: snap.task_sid, url: p.url } },
       { op: "link.update", sid: link, fields: mark },
@@ -912,7 +924,7 @@ class InboundRun {
     ops: { op: Mutation["op"]; sid: string; fields: Record<string, unknown> }[],
   ): Promise<Item> {
     const counter = snap.counter + ops.length;
-    const mutations = ops.map((o, i) => this.mutation(snapMutationId(snap, snap.counter + i + 1), o.op, o.sid, o.fields));
+    const mutations = ops.map((o, i) => this.mutation(snapMutationId(snap, snap.counter + i + 1, this.salt), o.op, o.sid, o.fields));
     await this.save({ ...snap, counter });
     const pending: Pending = { ...what, mutations };
     await this.d.store.putMeta(pendingKey(p.snapId), JSON.stringify(pending));
@@ -1009,7 +1021,10 @@ export async function syncInbound(d: InboundDeps): Promise<InboundReport> {
     await run.run();
   } catch (e) {
     // The credential no longer opens anything: stop here, never retry in a loop.
-    if (e instanceof CredentialRevoked) {
+    if (e instanceof BudgetExhausted) {
+      // The tick's share of calls is spent (budget.ts): the rest waits for the next tick.
+      run.report.errors.push("budget_exhausted");
+    } else if (e instanceof CredentialRevoked) {
       run.report.errors.push("credential_revoked");
       run.report.stopped = "credential_revoked";
     } else if (e instanceof PotemError) {

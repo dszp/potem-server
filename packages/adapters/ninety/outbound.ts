@@ -47,6 +47,7 @@
 // list is accepted only while that equals the current generation and writes
 // is dry_run (lifecycle.ts dryRunCompleted).
 
+import { BudgetExhausted } from "./budget";
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
 import type { NinetyTodo, UpdateTodo } from "@potem/ninety/types";
 import { FEED_META, type Mirror } from "./feed";
@@ -423,7 +424,9 @@ export async function syncOutbound(d: OutboundDeps): Promise<OutboundResult> {
   try {
     await run.run();
   } catch (e) {
-    if (e instanceof CredentialRevoked) {
+    if (e instanceof BudgetExhausted) {
+      run.result.errors.push("budget_exhausted");
+    } else if (e instanceof CredentialRevoked) {
       run.result.errors.push("credential_revoked");
       run.result.stopped = "credential_revoked";
     } else if (e instanceof NinetyError && e.code === "unauthorized") {

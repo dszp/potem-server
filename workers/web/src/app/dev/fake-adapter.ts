@@ -142,6 +142,12 @@ export function createFakeAdapter(listChoices: () => Array<{ sid: string; name: 
         const preview = { tasks: 3, lists: 1 };
         if (!isObject(body) || !Object.hasOwn(body, "confirm")) return { status: 200, body: { preview } };
         if (body.confirm !== NAME) return { status: 422, body: { error: "confirmation_mismatch", preview } };
+        if (body.server_only === true) {
+          state = "off";
+          tokenSet = false;
+          rev += 1;
+          return { status: 200, body: { removed: "server_only" } };
+        }
         state = "off";
         tokenSet = false;
         rev += 1;

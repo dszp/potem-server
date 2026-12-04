@@ -46,7 +46,7 @@ export class NinetyAdapterState extends DurableObject<AdapterEnv> {
       store,
       potem: (credential) => createPotemApi({ send: (req) => env.SERVER.fetch(req), credential }),
       // The host never sets allowWrites; outbound.ts asks for the writing client.
-      ninety: (token, o): NinetyClient => createNinetyClient({ token, fetch: (url, init) => fetch(url, init), allowWrites: o?.allowWrites === true, ...(o?.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(o?.signal ? { signal: o.signal } : {}) }),
+      ninety: (token, o): NinetyClient => createNinetyClient({ token, fetch: (url, init) => fetch(url, init), allowWrites: o?.allowWrites === true, ...(o?.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(o?.signal ? { signal: o.signal } : {}), ...(o?.beforeRequest ? { beforeRequest: o.beforeRequest } : {}) }),
       now: () => new Date(),
       log,
     });

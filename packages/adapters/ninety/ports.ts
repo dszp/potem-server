@@ -2,6 +2,7 @@
 // adapter Worker, the Node process) implements these; the adapter's own code
 // reaches Potem and its storage only through them.
 
+import type { BudgetLimits } from "./budget";
 import type { NinetyClient } from "@potem/ninety/client";
 import type { AdapterStateName } from "@potem/core/adapters/registry";
 import type { FeedComment, FeedList, FeedPage, FeedStep, FeedTask } from "@potem/core/index/feed-types";
@@ -18,7 +19,7 @@ export interface PotemApi {
   mutate(batch: Mutation[]): Promise<MutationResult[]>;
   task(sid: string): Promise<FeedTask | null>;
   // From GET /adapter/self.
-  info(): Promise<{ sub_resources: boolean; backfill_remaining: number }>;
+  info(): Promise<{ sub_resources: boolean; backfill_remaining: number; backfill_failing?: number }>;
   reportSelf(s: { state: AdapterStateName; synced_fields: string[]; removed?: boolean }): Promise<void>;
 }
 
@@ -66,7 +67,9 @@ export interface Snapshot {
 // (allowWrites set); the hosts pass the option through and never set it.
 // timeoutMs is each request's deadline (the client's default when absent);
 // signal cancels every request, in flight or later.
-export type NinetyFactory = (token: string, o?: { allowWrites?: boolean; timeoutMs?: number; signal?: AbortSignal }) => NinetyClient;
+// beforeRequest runs before each request the client makes (the host passes it
+// to createNinetyClient): the tick's call budget (budget.ts).
+export type NinetyFactory = (token: string, o?: { allowWrites?: boolean; timeoutMs?: number; signal?: AbortSignal; beforeRequest?: () => void }) => NinetyClient;
 
 // Structured log lines: ids, counts and codes, never titles or text.
 export type Logger = (event: string, fields: Record<string, unknown>) => void;
@@ -79,6 +82,8 @@ export interface AdapterDeps {
   ninety: NinetyFactory;
   now: () => Date;
   log: Logger;
+  // What one tick may spend (budget.ts); DEFAULT_BUDGET when the host passes none.
+  budget?: BudgetLimits;
   // The adapter's name as ADAPTERS gives it, which remove's confirm must
   // equal; "Ninety.io" when the host doesn't pass one.
   name?: string;
@@ -92,6 +97,16 @@ export class StaleSettings extends Error {
   }
 }
 
+// A stored secret that can't be opened: sealed under another ADAPTER_SEAL_KEY,
+// or damaged. Named so callers can tell it from a missing secret and from a
+// store failure; the value is never in the message.
+export class UnreadableSecret extends Error {
+  constructor(readonly secret: SecretName) {
+    super("secret_unreadable");
+    this.name = "UnreadableSecret";
+  }
+}
+
 // The adapter's own state, one per host (SQLite in a Durable Object on
 // Cloudflare, node:sqlite on Node). Secrets are sealed at rest with the host's
 // ADAPTER_SEAL_KEY (../at-rest.ts); the backing tables never hold them in
@@ -101,6 +116,7 @@ export interface AdapterStore {
   // Saves at `rev` (the rev the caller read) and returns the new rev; throws
   // StaleSettings when `rev` isn't the stored one.
   putSettings(s: NinetySettings, rev: number): Promise<number>;
+  // Throws UnreadableSecret when the stored value can't be opened.
   getSecret(n: SecretName): Promise<string | null>;
   putSecret(n: SecretName, v: string): Promise<void>;
   deleteSecret(n: SecretName): Promise<void>;

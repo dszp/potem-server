@@ -192,8 +192,8 @@ proxy; setting `HOST=0.0.0.0` exposes plain-HTTP OAuth and MCP traffic to your n
 
 Run it under a service manager such as systemd so that it restarts after a failure. On `SIGTERM`
 or `SIGINT`, the server stops taking requests, finishes in-flight work, and closes the database,
-within about 25 seconds. Give the service manager a stop timeout of at least 30 seconds; the
-Compose file sets `stop_grace_period: 30s`.
+within 29 seconds at the most. Give the service manager a stop timeout of at least 35 seconds;
+the Compose file sets `stop_grace_period: 40s`.
 
 ## Connect an MCP client
 
@@ -308,7 +308,7 @@ Treat backups as secrets. They contain sealed Microsoft tokens and the MCP clien
 
 The setup, settings and staged writes are in [ADAPTERS.md](ADAPTERS.md). When `ADAPTERS` names `ninety`, the Ninety adapter runs inside the server process. It calls the server in process, never over the network, and syncs once a minute on its own timer. Its settings, sealed secrets and snapshots live in `ADAPTER_DB`, separate from the server's database.
 
-Set `ADAPTER_SEAL_KEY` to a random string of at least 32 characters and keep it with your other secrets. If you change it, the adapter can no longer open what it stored: remove the adapter from the app and set it up again. The daily database copy (see [Back up the database](#back-up-the-database)) includes `ADAPTER_DB` whenever the adapter runs and backups are on.
+Set `ADAPTER_SEAL_KEY` to a random string of at least 32 characters and keep it with your other secrets. If you change it, the adapter can no longer open what it stored. It doesn't crash: the settings show the token as not set with `secrets_unreadable`, the sync stops in `error`, and you can paste the token again, or remove the adapter from the server only (the adapter can't remove what it can no longer open) and set it up again. The daily database copy (see [Back up the database](#back-up-the-database)) includes `ADAPTER_DB` whenever the adapter runs and backups are on.
 
 ## Differences from the Cloudflare Worker
 

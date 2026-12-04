@@ -7,7 +7,7 @@ const SEAL_KEY = "test-seal-key-not-real-0123456789abcdef";
 
 storeContract("in-memory", async () => {
   const m = createMemoryStore({ sealKey: SEAL_KEY });
-  return { store: m.store, dump: async () => m.dump() };
+  return { store: m.store, dump: async () => m.dump(), corrupt: async (n) => m.corrupt(n) };
 });
 
 describe("in-memory store", () => {

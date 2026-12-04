@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseMark, formatMark, isReservedExternalId } from "@potem/core/adapters/mark";
+import { parseMark, formatMark, isReservedExternalId, externalIdRefused } from "@potem/core/adapters/mark";
 import { parseAdapters } from "@potem/core/adapters/registry";
 
 const adapters = parseAdapters(
@@ -41,5 +41,36 @@ describe("mark grammar", () => {
     expect(isReservedExternalId("  ninety:abc", adapters)).toBe(true);
     // a longer id sharing the start is not the prefix
     expect(isReservedExternalId("ninety2:abc", adapters)).toBe(false);
+  });
+});
+
+describe("externalIdRefused with an ADAPTERS value that doesn't parse", () => {
+  const good = JSON.stringify([{ id: "ninety", name: "Ninety", icon: "n", link_pattern: "^https://app\\.example\\.com/" }]);
+  const bad = ["not json", "{}", '[{"id":"Bad Id"}]'];
+
+  it("reads a good value as the configured ids do", () => {
+    expect(externalIdRefused(good, "ninety:abc")).toBe(true);
+    expect(externalIdRefused(good, "other:abc")).toBe(false);
+    expect(externalIdRefused(good, "ninety:abc", "ninety")).toBe(false);
+    expect(externalIdRefused(undefined, "ninety:abc")).toBe(false);
+  });
+
+  it("fails closed for a value that could carry an adapter's prefix, whichever the bad value", () => {
+    for (const raw of bad) {
+      for (const v of ["ninety:abc", "Ninety:abc", "  ninety:abc", "other_adapter:1"]) expect(externalIdRefused(raw, v), `${raw} ${v}`).toBe(true);
+    }
+  });
+
+  it("lets everything else through: no prefix shape, no colon, no value", () => {
+    for (const raw of bad) {
+      for (const v of ["123e4567-e89b-12d3-a456-426614174000", "plain", "", "12:30", "two words: x", null, undefined]) {
+        expect(externalIdRefused(raw, v), `${raw} ${String(v)}`).toBe(false);
+      }
+    }
+  });
+
+  it("an adapter's own prefix still passes for that adapter", () => {
+    expect(externalIdRefused("not json", "ninety:abc", "ninety")).toBe(false);
+    expect(externalIdRefused("not json", "other:abc", "ninety")).toBe(true);
   });
 });

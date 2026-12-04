@@ -4,8 +4,9 @@
 // sent it and decides exactly what it answers. Returns named facts.
 import { vi } from "vitest";
 import type { AdapterTransport, AppEnv, IndexBackend } from "@potem/core/ports";
-import { adapterAction, callAdapter, ENABLE_STALE_MS } from "@potem/core/api/adapters";
+import { adapterAction, callAdapter, ENABLE_STALE_MS, retryPendingForgets } from "@potem/core/api/adapters";
 import { ownerIndex } from "@potem/core/owner-index";
+import { wipeIdentityScopedState } from "@potem/core/auth/microsoft";
 import { oauthClient, stubMicrosoft } from "../test-node/_oauth-client";
 import type { AdapterApiHarness } from "./_adapter-checks";
 
@@ -480,7 +481,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
       answer = fail;
       seen.length = 0;
       const res = await call("/adapters/example/actions/enable", { method: "POST" });
-      const sent = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+      const sent = seen[0]?.headers["x-potem-adapter-token"] ?? "";
       failedAll &&=
         res.status !== 200 &&
         /^pad_/.test(sent) &&
@@ -493,7 +494,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     answer = () => new Response(null, { status: 204 });
     seen.length = 0;
     const ok = await call("/adapters/example/actions/enable", { method: "POST" });
-    const sent = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+    const sent = seen[0]?.headers["x-potem-adapter-token"] ?? "";
     const st = (await index.adapterStates()).find((s) => s.id === "example");
     out["enable commits the new credential on the adapter's 2xx and sets enabling"] =
       ok.status === 204 &&
@@ -507,7 +508,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     answer = () => Response.json({});
     await index.setAdapterState("example", { state: "paused", synced_fields: [] });
     await call("/adapters/example/actions/resume", { method: "POST" });
-    out["only enable carries a credential"] = seen.length === 1 && !("x-potem-adapter-credential" in seen[0].headers);
+    out["only enable carries a credential"] = seen.length === 1 && !("x-potem-adapter-token" in seen[0].headers);
 
     // Two enables at once: the second finds the adapter already enabling.
     const stateOf = async () => (await index.adapterStates()).find((s) => s.id === "example");
@@ -528,7 +529,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     await new Promise((r) => setTimeout(r, 50));
     release();
     const [firstRes, second] = await Promise.all([first, pending]);
-    const committed = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+    const committed = seen[0]?.headers["x-potem-adapter-token"] ?? "";
     out["two concurrent enables: one is 409 invalid_state and mints nothing"] =
       firstRes.status === 200 &&
       second.status === 409 &&
@@ -554,7 +555,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
 
     // A timed-out enable (the 10 s deadline, shortened): the old credential
     // stays, the state goes back, the call is aborted, and a retry works.
-    const kept = seen.at(-1)?.headers["x-potem-adapter-credential"] ?? "";
+    const kept = seen.at(-1)?.headers["x-potem-adapter-token"] ?? "";
     await index.setAdapterState("example", { state: "error", synced_fields: [] });
     let aborted: AbortSignal | null = null;
     const hang: AdapterTransport = (_id, req) => {
@@ -703,6 +704,155 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     out["a transport that doesn't answer in time is 503 adapter_unavailable"] =
       timedOut.kind === "failed" && timedOut.response.status === 503 && timedOut.response.headers.get("retry-after") === "30";
     out["a timed-out call is aborted"] = (signal as AbortSignal | null)?.aborted === true;
+  }
+
+  // -- An owner switch makes the adapter forget ---------------------------------------------------
+  {
+    const seed = async () => {
+      await index.addAdapterScope("example", [L1]);
+      await index.setAdapterState("example", { state: "active", synced_fields: ["title"] });
+      const c = await index.mintAdapterCredential("example");
+      await index.commitAdapterCredential("example", c.pendingHash);
+    };
+    const gone = async () => (await index.adapterScope("example")).length === 0 && (await index.adapterStates()).length === 0;
+
+    // No owner route reaches /forget: the relay's action list is closed. Checked
+    // first, since the wipe ends the owner's own grant.
+    seen.length = 0;
+    answer = () => Response.json({ ok: true });
+    const viaOwner = await call("/adapters/example/actions/forget", { method: "POST" });
+    out["the owner can't reach forget through the actions"] = viaOwner.status === 404 && seen.length === 0;
+
+    await seed();
+    seen.length = 0;
+    answer = () => new Response(null, { status: 204 });
+    await wipeIdentityScopedState(on);
+    out["an identity wipe tells the adapter to forget, through the relay"] =
+      seen.length === 1 && seen[0].id === "example" && seen[0].method === "POST" && seen[0].url === "https://adapter.internal/forget";
+    out["the forget request carries no owner token and nothing but the request id"] =
+      Object.keys(seen[0]?.headers ?? {}).sort().join() === "x-potem-request-id" && !JSON.stringify(seen[0]?.headers).includes(ownerToken);
+    out["an identity wipe still deletes the server's adapter rows"] = await gone();
+
+    await seed();
+    answer = () => {
+      throw new Error("adapter down");
+    };
+    let threw = false;
+    await wipeIdentityScopedState(on).catch(() => (threw = true));
+    out["an unreachable adapter never fails the identity wipe"] = !threw && (await gone());
+
+    await seed();
+    answer = () => new Response("oops", { status: 500 });
+    threw = false;
+    await wipeIdentityScopedState(on).catch(() => (threw = true));
+    out["a bad answer to forget never fails the identity wipe"] = !threw && (await gone());
+
+    await seed();
+    seen.length = 0;
+    answer = () => Response.json({ ok: true });
+    threw = false;
+    await wipeIdentityScopedState({ ...on, ADAPTERS: "{not json" }).catch(() => (threw = true));
+    out["an invalid ADAPTERS never fails the identity wipe, and nothing is forgotten"] = !threw && seen.length === 0 && (await gone());
+
+    await seed();
+    answer = () => new Promise<Response>(() => undefined);
+    const t0 = Date.now();
+    await wipeIdentityScopedState(on, { forgetTimeoutMs: 30 });
+    out["an adapter that never answers forget holds the wipe only for the timeout"] = Date.now() - t0 < 2_000 && (await gone());
+
+    await index.deleteAdapter("example");
+  }
+
+  // -- A forget that fails stays pending and blocks the owner ----------------------------------
+  {
+    await index.clearAdapterForgetPending("example");
+    const seed = async () => {
+      await index.addAdapterScope("example", [L1]);
+      await index.setAdapterState("example", { state: "active", synced_fields: [] });
+      const c = await index.mintAdapterCredential("example");
+      await index.commitAdapterCredential("example", c.pendingHash);
+    };
+    const pending = async () => (await index.adapterForgetPending()).join();
+    const isForget = (req: Request) => new URL(req.url).pathname === "/forget";
+    const down = () => {
+      throw new Error("adapter down");
+    };
+    const blockedBody = async (res: Response) => {
+      const b = await body(res);
+      return res.status === 409 && b?.error === "invalid_state" && b?.reason === "forget_pending";
+    };
+
+    await seed();
+    answer = down;
+    await wipeIdentityScopedState(on);
+    out["a failed forget stays pending after the wipe"] = (await pending()) === "example" && (await index.adapterStates()).length === 0;
+    const tok = (await owner.connect(`${API_ORIGIN}/api/v1`)).access_token;
+    const attempts: Array<[string, string]> = [
+      ["POST", "/adapters/example/actions/enable"],
+      ["POST", "/adapters/example/actions/pause"],
+      ["POST", "/adapters/example/actions/remove"],
+      ["GET", "/adapters/example/settings"],
+      ["PUT", "/adapters/example/settings"],
+    ];
+    const blockedWith = async () => {
+      seen.length = 0;
+      let all = true;
+      for (const [method, path] of attempts) all &&= await blockedBody(await call(path, { method }, on, tok));
+      // The only calls the adapter saw are the retried forgets.
+      return all && seen.length === attempts.length && seen.every((x) => x.url === "https://adapter.internal/forget");
+    };
+    out["a forget that timed out or failed blocks enable, every action and both settings relays"] = await blockedWith();
+    answer = () => Response.json({ error: "busy", retry: true }, { status: 409 });
+    out["a forget the adapter answers 409 to blocks them too, and stays pending"] = (await blockedWith()) && (await pending()) === "example";
+    const list = await call("/adapters", {}, on, tok);
+    out["listing the adapters isn't blocked"] = list.status === 200;
+
+    answer = (req) => (isForget(req) ? new Response(null, { status: 204 }) : Response.json({ ok: true }));
+    await index.setAdapterState("example", { state: "off", synced_fields: [] });
+    const enabled = await call("/adapters/example/actions/enable", { method: "POST" }, on, tok);
+    out["a retried forget that succeeds clears the block, and enable works"] = enabled.status === 200 && (await pending()) === "";
+
+    // The heartbeat, with no owner request.
+    await index.markAdapterForgetPending(["example"]);
+    seen.length = 0;
+    const left = await retryPendingForgets(on);
+    out["the heartbeat retry clears a pending forget with no owner request"] =
+      left?.length === 0 && (await pending()) === "" && seen.length === 1 && isForget(new Request(seen[0].url));
+
+    // The pending state can't be read: the owner's requests fail closed, the heartbeat doesn't crash.
+    const unreadable: AppEnv = {
+      ...on,
+      ownerIndex: () =>
+        new Proxy(index, {
+          get: (t, k) =>
+            k === "adapterForgetPending"
+              ? () => Promise.reject(new Error("storage unavailable"))
+              : (Reflect.get(t, k) as unknown),
+        }) as IndexBackend,
+    };
+    answer = () => Response.json({ ok: true });
+    seen.length = 0;
+    const refusedEnable = await call("/adapters/example/actions/enable", { method: "POST" }, unreadable, tok);
+    const refusedBody = await body(refusedEnable);
+    out["enable is refused with 503 when the pending forget can't be read"] =
+      refusedEnable.status === 503 && refusedBody?.error === "adapter_unavailable" && refusedBody?.retry === true && refusedEnable.headers.has("retry-after");
+    const refusedSettings = await call("/adapters/example/settings", {}, unreadable, tok);
+    out["the settings relay is refused the same way"] = refusedSettings.status === 503 && (await body(refusedSettings))?.error === "adapter_unavailable";
+    out["nothing reached the adapter while the pending state was unreadable"] = seen.length === 0;
+    let swallowed: string[] | null | undefined;
+    let threw = false;
+    try {
+      swallowed = await retryPendingForgets(unreadable);
+    } catch {
+      threw = true;
+    }
+    out["the heartbeat retry reports an unreadable state as null and does not throw"] = !threw && swallowed === null;
+
+    await index.markAdapterForgetPending(["example"]);
+    const missing = await retryPendingForgets({ ...on, ADAPTERS: "" });
+    out["an adapter missing from ADAPTERS keeps its pending forget"] = missing?.join() === "example" && (await pending()) === "example";
+    await index.clearAdapterForgetPending("example");
+    await index.deleteAdapter("example");
   }
 
   // -- Adapter credentials ------------------------------------------------------------------

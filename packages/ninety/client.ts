@@ -25,6 +25,9 @@ export interface NinetyClientOptions {
   // included). A request that runs past it is aborted and reported as
   // network, like an unreachable server.
   timeoutMs?: number;
+  // Called before every request, the 429 retry included; a throw from it
+  // ends the request before fetch is reached (a host's call budget).
+  beforeRequest?: () => void;
   // An outside abort: every request in flight is cut off when it fires, and
   // none starts after (reported as network, like a deadline).
   signal?: AbortSignal;
@@ -144,13 +147,15 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
     if (isWrite && !allowWrites) throw new NinetyError("write_refused", `Ninety ${method} ${path} refused: writes are off`);
     const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query).toString()}` : "";
     const headers: Record<string, string> = { Authorization: `Bearer ${o.token}`, Accept: "application/json" };
-    const init: RequestInit = { method, headers, signal };
+    // A redirect would carry the Bearer token to wherever it points: refused, never followed.
+    const init: RequestInit = { method, headers, signal, redirect: "error" };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
     const url = `${base}${path}${qs}`;
     if (new URL(url).origin !== origin) throw new NinetyError("bad_request", `Ninety ${method} ${path} resolves outside the pinned origin`);
+    o.beforeRequest?.();
     let res: Response;
     try {
       res = await o.fetch(url, init);

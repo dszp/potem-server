@@ -6,8 +6,8 @@ import { LinkedResourceSchema, TodoTaskSchema, type Attachment, type TodoTask } 
 import { createChecklistItem, createLinkedResource, getFileAttachment, getTaskWithSubresources, listAttachments } from "../graph/todo-resources";
 import { loadAttachmentConfig, loadLinkRules } from "../config/loader";
 import { runLinkRules, type LinkRuleMatch } from "../config/link-rules-engine";
-import { refusesExternalId } from "../adapters/mark";
-import { adapterNames, parseAdapters } from "../adapters/registry";
+import { externalIdRefused } from "../adapters/mark";
+import { adapterNames } from "../adapters/registry";
 import { composeGraphBody, cutGraphBody } from "../adapters/comments-body";
 import type { SourceComment } from "../adapters/comments";
 import type { AppEnv } from "../ports";
@@ -140,9 +140,8 @@ async function applyLinkRules(ctx: OpsContext, listId: string, task: TodoTask): 
 // The link rules' guard: a rule's link whose externalId carries a configured
 // adapter's prefix is skipped and logged, so no rule writes a look-alike mark.
 export function linkRuleGuard(env: AppEnv, skipped: LinkRulesOutcome["skipped"]) {
-  const adapters = parseAdapters(env.ADAPTERS);
   return {
-    reserved: (v: string) => refusesExternalId(v, adapters),
+    reserved: (v: string) => externalIdRefused(env.ADAPTERS, v),
     onReserved: (match: LinkRuleMatch) => {
       skipped.push({ match, reason: "adapter_reserved_prefix" });
       log.warn("link_rule_reserved_prefix", { rule_id: match.rule_id });

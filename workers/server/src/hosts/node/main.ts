@@ -1,3 +1,4 @@
+import { retryPendingForgets } from "@potem/core/api/adapters";
 import { serve } from "@hono/node-server";
 import { log } from "@potem/core/log";
 import { chmodSync, mkdirSync } from "node:fs";
@@ -41,8 +42,10 @@ const port = Number(process.env.PORT ?? 8787);
 // until HOST says so. The container image sets HOST=0.0.0.0, and Compose still
 // publishes the port on 127.0.0.1 only.
 const hostname = process.env.HOST || "127.0.0.1";
-// Shutdown budget, under Compose's 30 s stop_grace_period: in-flight requests
-// 10 s, a running sync alarm 10 s, deferred webhook work 4 s.
+// Shutdown budget, at most 29 s, under Compose's 40 s stop_grace_period: the
+// adapter's tick 5 s, in-flight requests 10 s, a running sync alarm 10 s,
+// deferred webhook work 4 s.
+const ADAPTER_STOP_TIMEOUT_MS = 5_000;
 const SERVER_CLOSE_TIMEOUT_MS = 10_000;
 const SCHEDULER_STOP_TIMEOUT_MS = 10_000;
 const DRAIN_TIMEOUT_MS = 4_000;
@@ -109,6 +112,8 @@ const scheduler = startScheduler(core, state, {
     await backupDaily();
     await backupAdapterDaily();
     await sweepBlobsDaily();
+    // A forget the adapter hasn't confirmed (an identity change) is retried here.
+    await retryPendingForgets(env);
   },
 });
 const handler = createHandler(env, { publicOrigin });
@@ -167,11 +172,13 @@ function closeServer(): Promise<void> {
 // database so the WAL is checkpointed.
 async function shutdown(signal: string) {
   log.info("shutdown", { signal });
-  // The adapter is a client of this server: stop it first, so its tick isn't
-  // calling a server that is closing. Its backup stops with it.
+  // The adapter is a client of this server: end its ticks first, so none is
+  // calling a server that is closing. Its backup stops with them. Its database
+  // stays open until the server has finished its in-flight requests, which
+  // include the owner's settings and actions relayed to the adapter.
   backupAdapterDaily = async () => {};
-  await withTimeout(adapterHost?.stop() ?? Promise.resolve(), SCHEDULER_STOP_TIMEOUT_MS, () =>
-    log.warn("shutdown_adapter_timeout", { timeout_ms: SCHEDULER_STOP_TIMEOUT_MS }),
+  await withTimeout(adapterHost?.quiesce() ?? Promise.resolve(), ADAPTER_STOP_TIMEOUT_MS, () =>
+    log.warn("shutdown_adapter_timeout", { timeout_ms: ADAPTER_STOP_TIMEOUT_MS }),
   );
   await closeServer();
   await withTimeout(scheduler.stop(), SCHEDULER_STOP_TIMEOUT_MS, () =>
@@ -180,6 +187,7 @@ async function shutdown(signal: string) {
   await withTimeout(handler.drain(), DRAIN_TIMEOUT_MS, () =>
     log.warn("shutdown_drain_timeout", { timeout_ms: DRAIN_TIMEOUT_MS }),
   );
+  await adapterHost?.close();
   lock.release();
   db.close();
   process.exit(0);

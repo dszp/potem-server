@@ -41,7 +41,7 @@ import {
   syncPass,
   type LifecycleAction,
 } from "./lifecycle";
-import { StaleSettings, type AdapterDeps } from "./ports";
+import { StaleSettings, UnreadableSecret, type AdapterDeps } from "./ports";
 import { settingsSchema, validateSettings } from "./settings";
 
 export interface NinetyAdapter {
@@ -57,6 +57,10 @@ export interface NinetyAdapterOptions {
   tokenWaitMs?: number;
   tokenCheckTimeoutMs?: number;
   tokenCheckTotalMs?: number;
+  // How long from its arrival an owner's action may take before it answers
+  // busy instead of starting something the server has stopped waiting for;
+  // tests shorten it.
+  actionBudgetMs?: number;
 }
 
 // Below the server's 10 s relay deadline (core api/adapters.ts RELAY_TIMEOUT_MS),
@@ -74,13 +78,24 @@ const ACTION_WAIT_MS = 5_000;
 const TOKEN_WAIT_MS = 1_000;
 const TOKEN_CHECK_TIMEOUT_MS = 3_000;
 const TOKEN_CHECK_TOTAL_MS = 5_000;
+// An owner's action, from its arrival: waiting for a tick (at most
+// ACTION_WAIT_MS) and, for remove, reading the feed. Under the server's 10 s,
+// with room for the answer to travel.
+const ACTION_BUDGET_MS = 8_000;
 // The longest one tick spends on removal; the next tick goes on from there.
 const REMOVE_BUDGET_MS = 20_000;
 // A tick a little early still runs a due pass, so a 5-minute poll on a
 // 1-minute tick isn't pushed to 6 by the tick's own jitter.
 const DUE_SLACK_MS = 10_000;
 const LAST_PASS_META = "last_pass";
-const CREDENTIAL_HEADER = "x-potem-adapter-credential";
+// "1" while the last pass ran out of its call budget (budget.ts): the next
+// tick goes on at once instead of waiting out poll_minutes.
+const MORE_META = "pass_more";
+// "1" while the last pass ran out of budget and changed nothing: no number of
+// ticks will finish the import at this budget (status.budget_too_small).
+const TOO_SMALL_META = "budget_too_small";
+// Named for Cloudflare, whose tail redaction covers header names that contain "token".
+const CREDENTIAL_HEADER = "x-potem-adapter-token";
 const ACTIONS: readonly LifecycleAction[] = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"];
 const EC = { name: "ECDH", namedCurve: "P-256" } as const;
 
@@ -128,6 +143,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
   const tokenWaitMs = Math.min(o.tokenWaitMs ?? TOKEN_WAIT_MS, actionWaitMs);
   const tokenCheckTimeoutMs = o.tokenCheckTimeoutMs ?? TOKEN_CHECK_TIMEOUT_MS;
   const tokenCheckTotalMs = o.tokenCheckTotalMs ?? TOKEN_CHECK_TOTAL_MS;
+  const actionBudgetMs = o.actionBudgetMs ?? ACTION_BUDGET_MS;
 
   // --- one thing at a time ------------------------------------------------------
 
@@ -200,7 +216,24 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     // again, and no secret is accepted then (PUT is refused). Off still makes
     // one, since the first token is pasted before the first enable, and a
     // wiped adapter is indistinguishable from a new one.
-    const [{ settings, rev }, token, sealing] = await Promise.all([store.getSettings(), store.getSecret("token"), state === "removing" ? null : keys()]);
+    // A secret that can't be opened (another ADAPTER_SEAL_KEY, a damaged
+    // row) reads as unset, flagged so the app can say why; the owner can
+    // still paste a token over it, or remove the adapter.
+    let unreadable = false;
+    const orNull = async <T,>(read: () => Promise<T | null>): Promise<T | null> => {
+      try {
+        return await read();
+      } catch (e) {
+        if (!(e instanceof UnreadableSecret)) throw e;
+        unreadable = true;
+        return null;
+      }
+    };
+    const [{ settings, rev }, token, sealing] = await Promise.all([
+      store.getSettings(),
+      orNull(() => store.getSecret("token")),
+      state === "removing" ? null : orNull(keys),
+    ]);
     const raw = await store.getMeta(LAST_PASS_META);
     const status = {
       state,
@@ -211,6 +244,8 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       last_pass: raw ? withBlocked(JSON.parse(raw) as Partial<LastPass> & Omit<LastPass, "blocked_lists">) : null,
       removal: await removalProgress(store),
       role: await readRole(store),
+      secrets_unreadable: unreadable,
+      budget_too_small: (await store.getMeta(TOO_SMALL_META)) === "1",
       pending_deletions: await heldDeletions(store),
       planned_writes: settings.writes === "dry_run" ? await plannedRecords(store) : null,
     };
@@ -298,7 +333,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
 
   // --- actions --------------------------------------------------------------------
 
-  async function action(a: string, req: Request, text: string): Promise<Response> {
+  async function action(a: string, req: Request, text: string, deadline: number): Promise<Response> {
     if (!(ACTIONS as readonly string[]).includes(a)) return answer(422, { error: "unknown_action" });
     let body: unknown = {};
     if (text.trim() !== "") {
@@ -310,25 +345,51 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     }
     // Enable's one-time hand-over of a new credential; no other action takes one.
     const credential = a === "enable" ? (req.headers.get(CREDENTIAL_HEADER) ?? undefined) : undefined;
-    const r = await runAction(a as LifecycleAction, body, deps, credential ? { credential } : {});
+    const r = await runAction(a as LifecycleAction, body, deps, { ...(credential ? { credential } : {}), deadline, signal: req.signal });
     return answer(r.status, r.body);
+  }
+
+  // --- forget ---------------------------------------------------------------------
+
+  // The server's identity change (the owner of the index is someone else now):
+  // wipes the adapter's whole store, the Ninety token and everything synced
+  // under it. Reached only through the relay's transport, by a request the
+  // server builds itself; no owner route names it (the server's action list is
+  // closed). It calls neither Potem nor Ninety: the server's rows are already
+  // gone. It waits for a pass in progress, which would otherwise write into the
+  // wiped store, and is busy when it can't start in time.
+  async function forget(req: Request): Promise<Response> {
+    const done = await exclusive(
+      async () => {
+        await store.wipe();
+        return answer(200, { forgotten: true });
+      },
+      { ms: actionWaitMs, signal: req.signal },
+    );
+    return done ?? busy();
   }
 
   // --- the tick -------------------------------------------------------------------
 
   async function pass(d: AdapterDeps, now: Date): Promise<void> {
     let last: LastPass = { at: now.toISOString(), state: "error", stopped: "exception", errors: 0, blocked_lists: [] };
+    let more = false;
+    let progressed = true;
     try {
       const r = await syncPass(d);
       last = { at: now.toISOString(), state: r.state, stopped: r.stopped ?? null, errors: (r.inbound?.errors.length ?? 0) + (r.outbound?.errors.length ?? 0), blocked_lists: r.inbound?.blocked_lists ?? [] };
+      progressed = r.progressed !== false;
+      more = [...(r.inbound?.errors ?? []), ...(r.outbound?.errors ?? [])].includes("budget_exhausted");
     } finally {
       await store.putMeta(LAST_PASS_META, JSON.stringify(last));
+      await store.putMeta(MORE_META, more ? "1" : "");
+      await store.putMeta(TOO_SMALL_META, more && !progressed ? "1" : "");
     }
   }
 
   async function due(now: Date): Promise<boolean> {
     const raw = await store.getMeta(LAST_PASS_META);
-    if (!raw) return true;
+    if (!raw || (await store.getMeta(MORE_META)) === "1") return true;
     const { poll_minutes } = (await store.getSettings()).settings;
     return now.getTime() - Date.parse((JSON.parse(raw) as LastPass).at) >= poll_minutes * 60_000 - DUE_SLACK_MS;
   }
@@ -356,14 +417,16 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     async relay(req) {
       const path = new URL(req.url).pathname;
       if (path === "/settings" && req.method === "GET") return readForm();
+      if (path === "/forget" && req.method === "POST") return forget(req);
       const owner = path === "/settings" && req.method === "PUT" ? "settings" : path.startsWith("/actions/") && req.method === "POST" ? "action" : null;
       if (!owner) return answer(404, { error: "not_found" });
+      const deadline = Date.now() + actionBudgetMs;
       const text = await req.text();
       // A save that carries a token waits less (see TOKEN_WAIT_MS).
       const waitMs = owner === "settings" && carriesToken(text) ? tokenWaitMs : actionWaitMs;
       const r = await exclusive(
         async () => {
-          if (owner === "action") return action(path.slice("/actions/".length), req, text);
+          if (owner === "action") return action(path.slice("/actions/".length), req, text, deadline);
           let body: unknown;
           try {
             body = JSON.parse(text);

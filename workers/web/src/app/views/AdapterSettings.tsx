@@ -28,6 +28,7 @@ import {
   afterPoll,
   afterRemoveConfirm,
   afterRemovePreview,
+  removeRequestBody,
   afterSave,
   dropRow,
   edit,
@@ -514,6 +515,8 @@ export function AdapterActions({
           </button>
         )}
       </div>
+      {s.budget_too_small && <p role="alert">The sync can't finish within its limit of calls per run. Ask whoever runs the server to raise it.</p>}
+      {s.secrets_unreadable && <p role="alert">A saved secret can't be read. Paste the Ninety token again, or remove the adapter.</p>}
       {s.pending_deletions > 0 && (
         <div className="adapter-hold">
           <p>{plural(s.pending_deletions, "deletion is", "deletions are")} on hold until you confirm.</p>
@@ -739,17 +742,18 @@ export function AdapterSettings({
   const previewRemove = () =>
     run(async () => {
       update((s) => ({ ...s, notice: null }));
-      const r = afterRemovePreview(await runAdapterAction(api, id, "remove"));
+      const r = afterRemovePreview(await runAdapterAction(api, id, "remove"), name);
       if (!mounted.current) return;
       setRemove(r.flow);
       const notice = r.notice;
       if (notice) update((s) => ({ ...s, notice }));
+      if (r.reload) await reloadStatus();
     });
 
   const confirmRemove = () =>
     run(async () => {
       if (remove === null) return;
-      const r = afterRemoveConfirm(remove, await runAdapterAction(api, id, "remove", { confirm: remove.typed }, refreshInfo), name);
+      const r = afterRemoveConfirm(remove, await runAdapterAction(api, id, "remove", removeRequestBody(remove), refreshInfo), name);
       if (!mounted.current) return;
       setRemove(r.flow);
       update((s) => ({ ...s, notice: r.notice }));

@@ -21,7 +21,8 @@ storeContract("node:sqlite", async () => {
     for (const t of ADAPTER_TABLES) out[t] = db.prepare(`SELECT * FROM ${t}`).all();
     return JSON.stringify(out);
   };
-  return { store, dump };
+  const corrupt = async (n: string) => void db.prepare("UPDATE secrets SET sealed = ? WHERE name = ?").run("v1:AAAA", n);
+  return { store, dump, corrupt };
 });
 
 describe("node adapter store", () => {

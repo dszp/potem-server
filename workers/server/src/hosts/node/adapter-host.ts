@@ -4,6 +4,7 @@
 // socket reaches), the server's settings relay reaches it through the
 // in-process transport, and its own 60-second timer drives the sync tick (the
 // 15-minute heartbeat is the server's, not this).
+import type { BudgetLimits } from "@potem/adapters/ninety/budget";
 import { parseAdapters, AdaptersConfigError } from "@potem/core/adapters/registry";
 import { log as hostLog } from "@potem/core/log";
 import type { NinetyClient } from "@potem/ninety/client";
@@ -21,6 +22,8 @@ import type { AdapterRelay } from "./adapter-transport";
 
 export const ADAPTER_ID = "ninety";
 export const TICK_MS = 60_000;
+// What one tick may spend (adapters/ninety/budget.ts); not limited by a platform here, only bounded.
+export const NODE_BUDGET: BudgetLimits = { potem: 1000, ninety: 1000 };
 
 // Beside the server's database and named after it, so two servers in one
 // directory don't share an adapter database.
@@ -47,9 +50,14 @@ export interface AdapterHost {
   // The adapter's database and file, for the daily backup (db-backup.ts).
   db: DatabaseSync;
   dbPath: string;
-  // Stops the timer, cuts off a tick in progress (its Ninety requests abort
-  // and it makes no further call to the server), waits for it to settle and
-  // closes the adapter's database.
+  // Stops the timer and cuts off a tick in progress (its Ninety requests abort
+  // and it makes no further call to the server), and waits for it to settle.
+  // The database stays open: an owner's request still in flight needs it.
+  quiesce(): Promise<void>;
+  // Closes the adapter's database. After quiesce(), and after the server has
+  // finished its in-flight requests.
+  close(): Promise<void>;
+  // quiesce(), then close().
   stop(): Promise<void>;
 }
 
@@ -101,10 +109,13 @@ export function startAdapterHost(o: AdapterHostOptions): AdapterHost | null {
         fetch: (url, init) => fetch(url, init),
         allowWrites: opts?.allowWrites === true,
         ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts?.beforeRequest ? { beforeRequest: opts.beforeRequest } : {}),
         signal: opts?.signal ? AbortSignal.any([opts.signal, stopping.signal]) : stopping.signal,
       }),
     now: o.now ?? (() => new Date()),
     log,
+    // A process has no subrequest limit: a big import finishes in few ticks.
+    budget: NODE_BUDGET,
     name: entry.name,
   });
 
@@ -132,17 +143,27 @@ export function startAdapterHost(o: AdapterHostOptions): AdapterHost | null {
   (timer as { unref?: () => void }).unref?.();
   log("adapter_started", { adapter: ADAPTER_ID, db: dbPath });
 
-  let stopped = false;
-  return {
-    db,
-    dbPath,
-    async stop() {
-      if (stopped) return;
-      stopped = true;
+  let quiesced: Promise<void> | null = null;
+  let closed = false;
+  const quiesce = () =>
+    (quiesced ??= (async () => {
       clear(timer);
       stopping.abort();
       await running;
-      db.close();
+    })());
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    db.close();
+  };
+  return {
+    db,
+    dbPath,
+    quiesce,
+    close,
+    async stop() {
+      await quiesce();
+      await close();
     },
   };
 }

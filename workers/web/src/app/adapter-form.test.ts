@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { type ApiFetch, NetworkError } from "./host.ts";
 import { type SettingsAnswer, codeText, fieldsLocked, formRows, parseSettingsAnswer, removeConfirmed, tokenWarning, writesMode } from "./adapter-form.ts";
-import { loadSettings, refreshQuietly, runAdapterAction, saveSettings } from "./adapter-api.ts";
+import { failureOf, loadSettings, refreshQuietly, runAdapterAction, saveSettings } from "./adapter-api.ts";
 import { adaptersOn } from "./loader.ts";
 import { AdapterActions, AdapterForm, AdapterLinks, AdapterStatus } from "./views/AdapterSettings.tsx";
 
@@ -235,6 +235,36 @@ describe("saving", () => {
     expect(r.answer).not.toBeNull();
   });
 
+  it("a 502 or 503 without an adapter code is the edge's: no read-back that would drop the edits", async () => {
+    for (const [status, body] of [[503, { error: "service_unavailable" }], [502, null], [503, null]] as const) {
+      const methods: string[] = [];
+      const api: ApiFetch = async (_p, init) => {
+        methods.push(init?.method ?? "GET");
+        return body === null ? new Response("<html>bad gateway</html>", { status }) : json(body, status);
+      };
+      const a = parsed();
+      const r = await saveSettings({ api, sealSecret: vi.fn() }, "ninety", a, a.values, {});
+      expect(methods).toEqual(["PUT"]);
+      expect(r.outcome).toMatchObject({ kind: "failed", reason: "other" });
+      expect(r.answer).toBeNull();
+    }
+  });
+
+  it("words a forget_pending refusal", () => {
+    const f = failureOf(409, { error: "invalid_state", reason: "forget_pending", state: "error" });
+    expect(f).toMatchObject({ reason: "invalid_state" });
+    expect(f.message).toMatch(/account change/);
+  });
+
+  it("classifies a failure by the adapter's code, not the status", () => {
+    expect(failureOf(503, { error: "adapter_unavailable", retry: true })).toMatchObject({ reason: "unavailable" });
+    expect(failureOf(502, { error: "adapter_bad_response" })).toMatchObject({ reason: "bad_answer" });
+    expect(failureOf(503, null)).toMatchObject({ reason: "other" });
+    expect(failureOf(502, { error: "something_else" })).toMatchObject({ reason: "other" });
+    // Whatever status carries an adapter code, the code decides.
+    expect(failureOf(500, { error: "adapter_unavailable" })).toMatchObject({ reason: "unavailable" });
+  });
+
   it("reports a lost connection without throwing", async () => {
     const api: ApiFetch = async () => {
       throw new NetworkError("down");
@@ -400,6 +430,10 @@ describe("status block", () => {
     }).status;
     expect(s).toMatchObject({ role: "member", pending_deletions: 4, planned_writes: null, last_pass: { blocked_lists: [], stopped: "deletions_held" } });
     // null from the adapter reads as none held, role unknown, and an old last_pass has no blocked lists.
+    expect(parsed({ status: { state: "error", secrets_unreadable: true } }).status.secrets_unreadable).toBe(true);
+    expect(parsed({ status: { state: "error" } }).status.secrets_unreadable).toBe(false);
+    expect(parsed({ status: { state: "enabling", budget_too_small: true } }).status.budget_too_small).toBe(true);
+    expect(parsed({ status: { state: "enabling" } }).status.budget_too_small).toBe(false);
     const old = parsed({ status: { state: "active", role: null, pending_deletions: null, last_pass: { at: "2026-12-03T14:30:00.000Z", state: "active", stopped: null, errors: 0 } } }).status;
     expect(old).toMatchObject({ role: null, pending_deletions: 0, last_pass: { blocked_lists: [] } });
   });

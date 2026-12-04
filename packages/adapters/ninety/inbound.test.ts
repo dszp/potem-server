@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createdSid, mutationId } from "./inbound";
+import { adoptId, createId, uuidFrom } from "./ids";
 import { CredentialRevoked, POTEM_MUTATIONS_TIMEOUT_MS, POTEM_TIMEOUT_MS, createPotemApi } from "./potem-api";
 
 // The server's sid grammar (packages/core/sync/mutations.ts SID_RE) and its
@@ -22,6 +23,33 @@ describe("ids", () => {
     const snap = "milestone-cccccccccccccccccccc0001";
     for (const id of [mutationId(snap, 1), mutationId(snap, 123456), `ninety-create-${snap}`]) expect(id).toMatch(SERVER_MUTATION_ID);
     expect(mutationId("todo-cccccccccccccccccccc0001", 3)).toBe("ninety-todo-cccccccccccccccccccc0001-3");
+  });
+
+  it("an install id salts every id; no install id keeps the ids an existing install already used", () => {
+    const snap = "milestone-cccccccccccccccccccc0001";
+    const salt = "a1b2c3d4e5f6";
+    expect(createdSid(snap, salt)).toMatch(SERVER_SID);
+    expect(createdSid(snap, salt)).not.toBe(createdSid(snap));
+    expect(createdSid(snap, salt)).toBe(createdSid(snap, salt));
+    expect(createdSid(snap, "")).toBe(createdSid(snap));
+    expect(mutationId(snap, 3, salt)).not.toBe(mutationId(snap, 3));
+    for (const id of [mutationId(snap, 1, salt), mutationId(`${snap}-step`, 123456, salt), createId(snap, "-step-r12", salt), adoptId(snap, "-r12", salt)]) {
+      expect(id).toMatch(SERVER_MUTATION_ID);
+    }
+    expect(createId(snap, "", "")).toBe(`ninety-create-${snap}`);
+    expect(adoptId(snap, "-r2", "")).toBe(`ninety-adopt-${snap}-r2`);
+    expect(createId(snap, "", salt)).not.toBe(createId(snap, ""));
+    expect(adoptId(snap, "", salt)).not.toBe(adoptId(snap, ""));
+    expect(uuidFrom(`${snap}|link|1`, salt)).not.toBe(uuidFrom(`${snap}|link|1`));
+  });
+});
+
+describe("createPotemApi info", () => {
+  const info = (b: unknown) => createPotemApi({ credential: "pad_x", send: async () => Response.json(b) }).info();
+  it("reads backfill_failing, and takes a missing or malformed count as none", async () => {
+    expect(await info({ sub_resources: true, backfill_remaining: 0, backfill_failing: 3 })).toEqual({ sub_resources: true, backfill_remaining: 0, backfill_failing: 3 });
+    expect((await info({ sub_resources: true, backfill_remaining: 0 })).backfill_failing).toBe(0);
+    expect((await info({ sub_resources: true, backfill_remaining: 0, backfill_failing: "x" })).backfill_failing).toBe(0);
   });
 });
 
@@ -47,7 +75,7 @@ describe("createPotemApi", () => {
   });
 
   it("reads a malformed backfill count as work left", async () => {
-    expect(await api(200, { sub_resources: true }).info()).toEqual({ sub_resources: true, backfill_remaining: 1 });
+    expect(await api(200, { sub_resources: true }).info()).toEqual({ sub_resources: true, backfill_remaining: 1, backfill_failing: 0 });
   });
 
   it("sends the credential and asks for every task", async () => {
