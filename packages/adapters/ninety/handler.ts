@@ -57,6 +57,10 @@ export interface NinetyAdapterOptions {
   tokenWaitMs?: number;
   tokenCheckTimeoutMs?: number;
   tokenCheckTotalMs?: number;
+  // How long from its arrival an owner's action may take before it answers
+  // busy instead of starting something the server has stopped waiting for;
+  // tests shorten it.
+  actionBudgetMs?: number;
 }
 
 // Below the server's 10 s relay deadline (core api/adapters.ts RELAY_TIMEOUT_MS),
@@ -74,6 +78,10 @@ const ACTION_WAIT_MS = 5_000;
 const TOKEN_WAIT_MS = 1_000;
 const TOKEN_CHECK_TIMEOUT_MS = 3_000;
 const TOKEN_CHECK_TOTAL_MS = 5_000;
+// An owner's action, from its arrival: waiting for a tick (at most
+// ACTION_WAIT_MS) and, for remove, reading the feed. Under the server's 10 s,
+// with room for the answer to travel.
+const ACTION_BUDGET_MS = 8_000;
 // The longest one tick spends on removal; the next tick goes on from there.
 const REMOVE_BUDGET_MS = 20_000;
 // A tick a little early still runs a due pass, so a 5-minute poll on a
@@ -129,6 +137,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
   const tokenWaitMs = Math.min(o.tokenWaitMs ?? TOKEN_WAIT_MS, actionWaitMs);
   const tokenCheckTimeoutMs = o.tokenCheckTimeoutMs ?? TOKEN_CHECK_TIMEOUT_MS;
   const tokenCheckTotalMs = o.tokenCheckTotalMs ?? TOKEN_CHECK_TOTAL_MS;
+  const actionBudgetMs = o.actionBudgetMs ?? ACTION_BUDGET_MS;
 
   // --- one thing at a time ------------------------------------------------------
 
@@ -299,7 +308,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
 
   // --- actions --------------------------------------------------------------------
 
-  async function action(a: string, req: Request, text: string): Promise<Response> {
+  async function action(a: string, req: Request, text: string, deadline: number): Promise<Response> {
     if (!(ACTIONS as readonly string[]).includes(a)) return answer(422, { error: "unknown_action" });
     let body: unknown = {};
     if (text.trim() !== "") {
@@ -311,7 +320,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     }
     // Enable's one-time hand-over of a new credential; no other action takes one.
     const credential = a === "enable" ? (req.headers.get(CREDENTIAL_HEADER) ?? undefined) : undefined;
-    const r = await runAction(a as LifecycleAction, body, deps, credential ? { credential } : {});
+    const r = await runAction(a as LifecycleAction, body, deps, { ...(credential ? { credential } : {}), deadline, signal: req.signal });
     return answer(r.status, r.body);
   }
 
@@ -359,12 +368,13 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       if (path === "/settings" && req.method === "GET") return readForm();
       const owner = path === "/settings" && req.method === "PUT" ? "settings" : path.startsWith("/actions/") && req.method === "POST" ? "action" : null;
       if (!owner) return answer(404, { error: "not_found" });
+      const deadline = Date.now() + actionBudgetMs;
       const text = await req.text();
       // A save that carries a token waits less (see TOKEN_WAIT_MS).
       const waitMs = owner === "settings" && carriesToken(text) ? tokenWaitMs : actionWaitMs;
       const r = await exclusive(
         async () => {
-          if (owner === "action") return action(path.slice("/actions/".length), req, text);
+          if (owner === "action") return action(path.slice("/actions/".length), req, text, deadline);
           let body: unknown;
           try {
             body = JSON.parse(text);

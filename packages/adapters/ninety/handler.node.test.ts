@@ -558,6 +558,54 @@ describe("one thing at a time", () => {
   });
 });
 
+describe("remove inside the server's deadline", () => {
+  // The feed read the removal plan makes, held for `ms`.
+  const slowFeed = (h: Awaited<ReturnType<typeof setup>>, ms: number) => {
+    const changes = h.potem.changes;
+    h.potem.changes = async (c) => {
+      await new Promise((r) => setTimeout(r, ms));
+      return changes(c);
+    };
+  };
+
+  it("a confirm whose plan outlasts the action budget is busy and never enters removing", async () => {
+    const { h, n } = await active();
+    slowFeed(h, 150);
+    const a = createNinetyAdapter(n.deps(), { actionBudgetMs: 50 });
+    expect(await call(a, "POST", "/actions/remove", { confirm: "Ninety.io" })).toEqual({ status: 409, body: { error: "busy", retry: true } });
+    expect(await localState(h.store)).toBe("active");
+    expect(await h.store.getMeta("remove_plan")).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("a preview whose plan outlasts the action budget is busy", async () => {
+    const { h, n } = await active();
+    slowFeed(h, 150);
+    const a = createNinetyAdapter(n.deps(), { actionBudgetMs: 50 });
+    expect(await call(a, "POST", "/actions/remove", {})).toEqual({ status: 409, body: { error: "busy", retry: true } });
+    await h.handler.drain();
+  });
+
+  it("a confirm whose request was given up while the plan was read never enters removing", async () => {
+    const { h, n } = await active();
+    slowFeed(h, 100);
+    const a = createNinetyAdapter(n.deps());
+    const abort = new AbortController();
+    const acting = a.relay(request("POST", "/actions/remove", { confirm: "Ninety.io" }, {}, abort.signal));
+    setTimeout(() => abort.abort(), 20);
+    expect((await read(await acting)).status).toBe(409);
+    expect(await localState(h.store)).toBe("active");
+    await h.handler.drain();
+  });
+
+  it("a confirm inside the budget still removes", async () => {
+    const { h, n } = await active();
+    const a = createNinetyAdapter(n.deps(), { actionBudgetMs: 5_000 });
+    expect((await call(a, "POST", "/actions/remove", { confirm: "Ninety.io" })).body).toMatchObject({ state: "removing" });
+    await h.handler.drain();
+  });
+});
+
 describe("enable again after the server removed the adapter alone", () => {
   it("adopts the tasks again by their marked links and syncs them", async () => {
     const { h, n } = await active([todo(1), todo(2)]);

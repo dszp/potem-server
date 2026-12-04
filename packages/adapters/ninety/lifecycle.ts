@@ -44,6 +44,8 @@ const REMOVE_PLAN_META = "remove_plan";
 export const REMOVE_CURSOR_META = "remove_cursor";
 const REPORTED_META = "reported";
 const REMOVE_BATCH = 25;
+// The longest one removal plan spends paging the feed in a tick.
+const PLAN_BUDGET_MS = 20_000;
 const WARNING_MARK = `${ADAPTER}:warning-token`;
 const WARN_DAYS = 14;
 const DAY_MS = 86_400_000;
@@ -385,13 +387,25 @@ interface RemovePlan {
   lists: string[];
 }
 
+// The owner's request ran past what it may take: the server's relay gives up
+// after 10 s, so an answer built after that reaches no one.
+class ActionLate extends Error {
+  constructor() {
+    super("action_late");
+    this.name = "ActionLate";
+  }
+}
+
 // What removal deletes, read now: the tasks the feed shows as the adapter's,
-// and the lists it made that the feed still carries.
-async function removePlan(store: AdapterStore, potem: PotemApi): Promise<RemovePlan> {
+// and the lists it made that the feed still carries. `late` is asked before
+// each feed page; a plan that can't finish in time throws ActionLate instead
+// of paging on after the owner's request is over.
+async function removePlan(store: AdapterStore, potem: PotemApi, late: () => boolean = () => false): Promise<RemovePlan> {
   const tasks = new Set<string>();
   const lists = new Set<string>();
   let cursor: string | null = null;
   for (let resets = 0; ; ) {
+    if (late()) throw new ActionLate();
     const page = await potem.changes(cursor);
     if ("reset" in page) {
       if (++resets > 2) throw new PotemError(410, "cursor_reset_loop");
@@ -452,7 +466,14 @@ export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
     await flagAll(store);
     let plan = JSON.parse((await store.getMeta(REMOVE_PLAN_META)) || "null") as RemovePlan | null;
     if (!plan) {
-      plan = await removePlan(store, potem);
+      // A feed that never ends can't hold the tick: the next tick reads again.
+      const stop = Date.now() + PLAN_BUDGET_MS;
+      try {
+        plan = await removePlan(store, potem, () => Date.now() >= stop);
+      } catch (e) {
+        if (e instanceof ActionLate) throw new PotemError(503, "plan_timeout");
+        throw e;
+      }
       await store.putMeta(REMOVE_PLAN_META, JSON.stringify(plan));
       await store.putMeta(REMOVE_CURSOR_META, "0");
     }
@@ -501,8 +522,17 @@ export async function removeStep(d: AdapterDeps): Promise<"done" | "more"> {
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 // `extra.credential`: enable's new adapter credential, which the relay
-// receives from the server (Task 18).
-export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDeps, extra: { credential?: string } = {}): Promise<Answer> {
+// receives from the server (Task 18). `extra.deadline` (epoch ms on the real
+// clock) and `extra.signal` say how long the server will still wait for the
+// answer: remove, which reads the whole feed, must not start the removal once
+// either has passed.
+export interface ActionContext {
+  credential?: string;
+  deadline?: number;
+  signal?: AbortSignal;
+}
+
+export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDeps, extra: ActionContext = {}): Promise<Answer> {
   const { store } = d;
   const state = await localState(store);
   switch (a) {
@@ -561,35 +591,55 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       return ok({ state: state === "error" ? "active" : state });
     }
     case "remove":
-      return remove(body, d, state);
+      return remove(body, d, state, extra);
     default:
       return { status: 422, body: { error: "unknown_action" } };
   }
 }
 
-async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName): Promise<Answer> {
+const busy = (): Answer => ({ status: 409, body: { error: "busy", retry: true } });
+
+async function remove(body: unknown, d: AdapterDeps, state: AdapterStateName, ctx: ActionContext): Promise<Answer> {
   const { store } = d;
   if (state === "removing") return ok({ state: "removing" });
   const b = isObject(body) ? body : {};
   const credential = await store.getSecret("credential");
+  const late = () => (ctx.deadline !== undefined && Date.now() >= ctx.deadline) || ctx.signal?.aborted === true;
   let plan: RemovePlan | null = null;
   // The server refused the credential: it may have forgotten the adapter
   // (nothing left to delete) or still hold it under a newer credential; the
   // owner is told, since then only the server's own remove clears it there.
   let revoked = false;
   if (credential) {
+    // Raced against the deadline: a feed read that hangs must not keep the
+    // answer past the server's own.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const over = new Promise<"late">((r) => {
+      if (ctx.deadline !== undefined) timer = setTimeout(() => r("late"), Math.max(0, ctx.deadline - Date.now()));
+    });
+    const planning = removePlan(store, d.potem(credential), late);
+    planning.catch(() => undefined);
     try {
-      plan = await removePlan(store, d.potem(credential));
+      const got = await Promise.race([planning, over]);
+      if (got === "late") return busy();
+      plan = got;
     } catch (e) {
+      if (e instanceof ActionLate) return busy();
       if (e instanceof CredentialRevoked) revoked = true;
       else if (!(e instanceof PotemError)) throw e;
       // Can't answer: nothing to count now.
+    } finally {
+      clearTimeout(timer);
     }
   }
   const preview = { tasks: plan?.tasks.length ?? 0, lists: plan?.lists.length ?? 0 };
   const flag = revoked ? { credential_revoked: true } : {};
-  if (!Object.hasOwn(b, "confirm")) return ok({ preview, ...flag });
+  if (!Object.hasOwn(b, "confirm")) return late() ? busy() : ok({ preview, ...flag });
   if (b.confirm !== (d.name ?? DEFAULT_NAME)) return { status: 422, body: { error: "confirmation_mismatch", preview, ...flag } };
+  // The server has given up (or the budget is spent): a removal begun now
+  // would run on a consent whose answer never arrived, and the owner would
+  // see a failure for something that is happening.
+  if (late()) return busy();
   await setState(store, "removing");
   await flagAll(store);
   // Without a plan (the server didn't answer), removeStep reads one.
