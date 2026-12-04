@@ -88,6 +88,18 @@ async function forgetReport(store: AdapterStore): Promise<void> {
   await store.putMeta(REPORTED_META, "");
 }
 
+// The server answered 401 to the adapter's credential: it no longer holds the
+// adapter, or holds it under a newer credential. The Ninety token goes too,
+// so a later enable can't take up the old token again (it may be a previous
+// owner's, when the server told this adapter nothing: an identity change
+// wipes the server's rows and relays a forget that can fail). The owner pastes
+// a token and saves before enabling. Snapshots and the confirmed identity
+// stay: removal needs them, and a token of another account is still refused.
+async function dropToken(store: AdapterStore): Promise<void> {
+  await forgetReport(store);
+  await store.deleteSecret("token");
+}
+
 // Tells the server the state and synced fields when they changed since the
 // last report. A refusal (409 invalid_state while the owner's enable runs, or
 // any other) is not an error: reconcileReport sends it again at the next
@@ -121,7 +133,7 @@ export async function reconcileReport(d: AdapterDeps): Promise<void> {
     await report(d, potem, state);
   } catch (e) {
     if (e instanceof CredentialRevoked) {
-      await forgetReport(d.store);
+      await dropToken(d.store);
       d.log("credential_revoked", { during: "reconcile" });
     } else if (e instanceof PotemError) {
       d.log("reconcile_failed", { status: e.status, code: e.code });
@@ -139,7 +151,7 @@ async function reportQuietly(d: AdapterDeps, state: AdapterStateName): Promise<v
     await report(d, d.potem(credential), state);
   } catch (e) {
     if (!(e instanceof CredentialRevoked)) throw e;
-    await forgetReport(d.store);
+    await dropToken(d.store);
     d.log("credential_revoked", { during: "report" });
   }
 }
@@ -261,14 +273,14 @@ async function stop(
   d.log("sync_stopped", { reason: why });
   // The server no longer takes this credential: nothing more is sent to it.
   if (why === "credential_revoked") {
-    await forgetReport(d.store);
+    await dropToken(d.store);
   } else {
     try {
       if (why === "token_refused") await warnRefused(d, potem, token);
       await report(d, potem, "error");
     } catch (e) {
       if (e instanceof CredentialRevoked) {
-        await forgetReport(d.store);
+        await dropToken(d.store);
         d.log("credential_revoked", { during: "stop" });
       } else if (e instanceof PotemError) {
         // reconcileReport sends the warning and the report later.
@@ -543,6 +555,9 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       // The new one replaces the stored one, which the server may never have
       // committed.
       if (state !== "off" && state !== "error" && state !== "enabling") return invalidState(state);
+      // Without a token the first pass could only fail; after a revoked
+      // credential the old token is gone and a new one must be saved first.
+      if (!(await store.getSecret("token"))) return { status: 422, body: { error: "token_missing" } };
       if (extra.credential) await store.putSecret("credential", extra.credential);
       // The server's enable leaves it enabling: the next report must go out.
       await forgetReport(store);

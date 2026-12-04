@@ -382,8 +382,18 @@ describe("PUT /settings", () => {
 });
 
 describe("POST /actions", () => {
+  it("enable without a saved token is 422 token_missing and changes nothing", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    expect(await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-token": "pad_first" })).toEqual({ status: 422, body: { error: "token_missing" } });
+    expect(await h.store.getSecret("credential")).toBeNull();
+    expect(await localState(h.store)).toBe("off");
+    await h.handler.drain();
+  });
+
   it("a retried enable replaces the stored credential", async () => {
     const { h, n } = await world();
+    await h.store.putSecret("token", "tok");
     const a = createNinetyAdapter(n.deps());
     expect(await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-token": "pad_first" })).toEqual({ status: 200, body: { state: "enabling" } });
     expect(await h.store.getSecret("credential")).toBe("pad_first");
@@ -395,6 +405,7 @@ describe("POST /actions", () => {
 
   it("enable forgets the last report, so the next one is sent", async () => {
     const { h, n } = await active();
+    await h.store.putSecret("token", "tok");
     await h.store.putMeta("state", "error");
     await h.store.putMeta("reported", JSON.stringify({ state: "active", synced_fields: [] }));
     const a = createNinetyAdapter(n.deps());
@@ -606,6 +617,64 @@ describe("remove inside the server's deadline", () => {
   });
 });
 
+describe("POST /forget", () => {
+  it("wipes the adapter's whole store without calling Potem or Ninety", async () => {
+    const { h, n } = await active([todo(1), todo(2)]);
+    await h.store.putMeta("last_pass", "{}");
+    const a = createNinetyAdapter(n.deps());
+    h.requests.length = 0;
+    const builds = n.builds.length;
+    const r = await call(a, "POST", "/forget");
+    expect(r.status).toBe(200);
+    expect(h.requests).toEqual([]);
+    expect(n.builds.length).toBe(builds);
+    expect(await h.store.getSecret("token")).toBeNull();
+    expect(await h.store.getSecret("credential")).toBeNull();
+    expect(await h.store.getSecret("private_key")).toBeNull();
+    expect(await h.store.snapshots()).toEqual([]);
+    expect(await h.store.getMeta("last_pass")).toBeNull();
+    expect(await localState(h.store)).toBe("off");
+    expect((await h.store.getSettings()).rev).toBe(0);
+    await h.handler.drain();
+  });
+
+  it("waits for a pass in progress, so the pass can't write into a wiped store", async () => {
+    const { h, n, inPass, go } = await heldPass();
+    const a = createNinetyAdapter(n.deps());
+    const ticking = a.tick(NOW);
+    await inPass;
+    const forgetting = a.relay(request("POST", "/forget"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect((await h.store.snapshots()).length).toBe(1);
+    go();
+    await ticking;
+    expect((await read(await forgetting)).status).toBe(200);
+    expect(await h.store.snapshots()).toEqual([]);
+    expect(await h.store.getSecret("token")).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("is busy, and wipes nothing, when it can't start in time", async () => {
+    const { h, n, inPass, go } = await heldPass();
+    const a = createNinetyAdapter(n.deps(), { actionWaitMs: 20 });
+    const ticking = a.tick(NOW);
+    await inPass;
+    expect(await call(a, "POST", "/forget")).toEqual({ status: 409, body: { error: "busy", retry: true } });
+    go();
+    await ticking;
+    expect(await h.store.getSecret("token")).toBe("tok");
+    await h.handler.drain();
+  });
+
+  it("is not an owner action: /actions/forget is unknown", async () => {
+    const { h, n } = await active();
+    const a = createNinetyAdapter(n.deps());
+    expect((await call(a, "POST", "/actions/forget")).status).toBe(422);
+    expect(await h.store.getSecret("token")).toBe("tok");
+    await h.handler.drain();
+  });
+});
+
 describe("enable again after the server removed the adapter alone", () => {
   it("adopts the tasks again by their marked links and syncs them", async () => {
     const { h, n } = await active([todo(1), todo(2)]);
@@ -616,6 +685,10 @@ describe("enable again after the server removed the adapter alone", () => {
 
     // The owner deletes task 2's link meanwhile: nothing marks it as the to-do's.
     await h.core.applyStandalone({ op: "link.delete", link: h.task(createdFor(2))!.links[0].id });
+
+    // The adapter dropped its token with the credential; the owner pastes it again.
+    expect(await h.store.getSecret("token")).toBeNull();
+    await h.store.putSecret("token", "tok");
 
     // The owner enables it again on the server.
     const begun = await h.core.beginAdapterEnable("ninety");

@@ -3,6 +3,7 @@ import { ownerIndex } from "../owner-index";
 import { loadListsConfig } from "../config/loader";
 import { isSealed, seal, unseal } from "./crypto";
 import type { AppEnv } from "../ports";
+import { forgetAdapters } from "../api/adapters";
 
 // Microsoft Entra v2 OAuth — pure helpers. The handler (workers/server/src/hosts/shared/auth-handler.ts) owns
 // routing + KV state-bag lifecycle; this module owns the protocol shape and
@@ -438,11 +439,14 @@ export async function storeIdentity(env: AppEnv, ident: OwnerIdentity): Promise<
 //      re-detects the change and re-wipes (resetIdentity is idempotent) instead
 //      of silently skipping the wipe (prevIdentity === null) and letting the new
 //      baseline mix with leftover old-account rows.
-export async function wipeIdentityScopedState(env: AppEnv): Promise<void> {
+export async function wipeIdentityScopedState(env: AppEnv, opts: { forgetTimeoutMs?: number } = {}): Promise<void> {
   const index = ownerIndex(env);
   await index.resetIdentity();
   await env.TODO_CACHE.delete(TOKENS_KEY);
   await env.TODO_CACHE.delete(IDENTITY_KEY);
+  // Best-effort, after the critical deletes and never throwing: each adapter
+  // wipes its own store (the previous owner's third-party token and data).
+  await forgetAdapters(env, opts);
 
   // Feature A — best-effort: clear per-account aliases (they reference the PRIOR
   // account's Graph list IDs, so every alias would resolve to a dead ID -> Graph

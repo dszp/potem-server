@@ -324,6 +324,26 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     return answer(r.status, r.body);
   }
 
+  // --- forget ---------------------------------------------------------------------
+
+  // The server's identity change (the owner of the index is someone else now):
+  // wipes the adapter's whole store, the Ninety token and everything synced
+  // under it. Reached only through the relay's transport, by a request the
+  // server builds itself; no owner route names it (the server's action list is
+  // closed). It calls neither Potem nor Ninety: the server's rows are already
+  // gone. It waits for a pass in progress, which would otherwise write into the
+  // wiped store, and is busy when it can't start in time.
+  async function forget(req: Request): Promise<Response> {
+    const done = await exclusive(
+      async () => {
+        await store.wipe();
+        return answer(200, { forgotten: true });
+      },
+      { ms: actionWaitMs, signal: req.signal },
+    );
+    return done ?? busy();
+  }
+
   // --- the tick -------------------------------------------------------------------
 
   async function pass(d: AdapterDeps, now: Date): Promise<void> {
@@ -366,6 +386,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     async relay(req) {
       const path = new URL(req.url).pathname;
       if (path === "/settings" && req.method === "GET") return readForm();
+      if (path === "/forget" && req.method === "POST") return forget(req);
       const owner = path === "/settings" && req.method === "PUT" ? "settings" : path.startsWith("/actions/") && req.method === "POST" ? "action" : null;
       if (!owner) return answer(404, { error: "not_found" });
       const deadline = Date.now() + actionBudgetMs;

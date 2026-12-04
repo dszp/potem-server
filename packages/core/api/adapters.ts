@@ -167,6 +167,38 @@ export interface RelayOptions {
   timeoutMs?: number;
 }
 
+// How long the server waits for one adapter to forget on an identity change.
+export const FORGET_TIMEOUT_MS = 5_000;
+
+// The owner of the index changed (core/auth/microsoft.ts wipeIdentityScopedState):
+// tells every configured adapter to wipe its own store, so the previous
+// owner's token and data don't survive in it. Server-originated and best
+// effort: the owner's routes reach only the actions in ADAPTER_ACTIONS and
+// /settings, never /forget, and the adapter calls neither Potem nor its
+// service. Never throws and never waits longer than the timeout; an adapter
+// that can't be told is repaired by its own 401 (it drops its token, so an
+// enable needs a fresh one).
+export async function forgetAdapters(env: AppEnv, opts: { forgetTimeoutMs?: number } = {}): Promise<void> {
+  let known: AdapterEntry[];
+  try {
+    known = parseAdapters(env.ADAPTERS);
+  } catch (e) {
+    log.warn("adapter_forget_skipped", { error: e instanceof Error ? e.name : "unknown" });
+    return;
+  }
+  await Promise.all(
+    known.map(async (a) => {
+      try {
+        const r = await callAdapter(env.adapterTransport, a.id, adapterRequest("/forget", null, null, {}, "POST"), opts.forgetTimeoutMs ?? FORGET_TIMEOUT_MS);
+        const forgot = r.kind === "answer" && r.status !== 409;
+        log[forgot ? "info" : "warn"]("adapter_forget", { adapter: a.id, forgot });
+      } catch (e) {
+        log.warn("adapter_forget_failed", { adapter: a.id, error: e instanceof Error ? e.name : "unknown" });
+      }
+    }),
+  );
+}
+
 // POST /api/v1/adapters/{id}/actions/{action}.
 export async function adapterAction(
   req: Request,
@@ -355,11 +387,12 @@ function adapterRequest(
   owner: Request | null,
   body: Uint8Array<ArrayBuffer> | null,
   extra: Record<string, string> = {},
+  methodOverride?: string,
 ): Request {
   const headers = new Headers({ "x-potem-request-id": crypto.randomUUID(), ...extra });
   const type = owner?.headers.get("content-type");
   if (type) headers.set("content-type", type);
-  const method = owner?.method ?? "GET";
+  const method = methodOverride ?? owner?.method ?? "GET";
   return new Request(`${ADAPTER_ORIGIN}${path}`, {
     method,
     headers,

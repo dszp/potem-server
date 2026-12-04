@@ -6,6 +6,7 @@ import { vi } from "vitest";
 import type { AdapterTransport, AppEnv, IndexBackend } from "@potem/core/ports";
 import { adapterAction, callAdapter, ENABLE_STALE_MS } from "@potem/core/api/adapters";
 import { ownerIndex } from "@potem/core/owner-index";
+import { wipeIdentityScopedState } from "@potem/core/auth/microsoft";
 import { oauthClient, stubMicrosoft } from "../test-node/_oauth-client";
 import type { AdapterApiHarness } from "./_adapter-checks";
 
@@ -703,6 +704,63 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     out["a transport that doesn't answer in time is 503 adapter_unavailable"] =
       timedOut.kind === "failed" && timedOut.response.status === 503 && timedOut.response.headers.get("retry-after") === "30";
     out["a timed-out call is aborted"] = (signal as AbortSignal | null)?.aborted === true;
+  }
+
+  // -- An owner switch makes the adapter forget ---------------------------------------------------
+  {
+    const seed = async () => {
+      await index.addAdapterScope("example", [L1]);
+      await index.setAdapterState("example", { state: "active", synced_fields: ["title"] });
+      const c = await index.mintAdapterCredential("example");
+      await index.commitAdapterCredential("example", c.pendingHash);
+    };
+    const gone = async () => (await index.adapterScope("example")).length === 0 && (await index.adapterStates()).length === 0;
+
+    // No owner route reaches /forget: the relay's action list is closed. Checked
+    // first, since the wipe ends the owner's own grant.
+    seen.length = 0;
+    answer = () => Response.json({ ok: true });
+    const viaOwner = await call("/adapters/example/actions/forget", { method: "POST" });
+    out["the owner can't reach forget through the actions"] = viaOwner.status === 404 && seen.length === 0;
+
+    await seed();
+    seen.length = 0;
+    answer = () => new Response(null, { status: 204 });
+    await wipeIdentityScopedState(on);
+    out["an identity wipe tells the adapter to forget, through the relay"] =
+      seen.length === 1 && seen[0].id === "example" && seen[0].method === "POST" && seen[0].url === "https://adapter.internal/forget";
+    out["the forget request carries no owner token and nothing but the request id"] =
+      Object.keys(seen[0]?.headers ?? {}).sort().join() === "x-potem-request-id" && !JSON.stringify(seen[0]?.headers).includes(ownerToken);
+    out["an identity wipe still deletes the server's adapter rows"] = await gone();
+
+    await seed();
+    answer = () => {
+      throw new Error("adapter down");
+    };
+    let threw = false;
+    await wipeIdentityScopedState(on).catch(() => (threw = true));
+    out["an unreachable adapter never fails the identity wipe"] = !threw && (await gone());
+
+    await seed();
+    answer = () => new Response("oops", { status: 500 });
+    threw = false;
+    await wipeIdentityScopedState(on).catch(() => (threw = true));
+    out["a bad answer to forget never fails the identity wipe"] = !threw && (await gone());
+
+    await seed();
+    seen.length = 0;
+    answer = () => Response.json({ ok: true });
+    threw = false;
+    await wipeIdentityScopedState({ ...on, ADAPTERS: "{not json" }).catch(() => (threw = true));
+    out["an invalid ADAPTERS never fails the identity wipe, and nothing is forgotten"] = !threw && seen.length === 0 && (await gone());
+
+    await seed();
+    answer = () => new Promise<Response>(() => undefined);
+    const t0 = Date.now();
+    await wipeIdentityScopedState(on, { forgetTimeoutMs: 30 });
+    out["an adapter that never answers forget holds the wipe only for the timeout"] = Date.now() - t0 < 2_000 && (await gone());
+
+    await index.deleteAdapter("example");
   }
 
   // -- Adapter credentials ------------------------------------------------------------------

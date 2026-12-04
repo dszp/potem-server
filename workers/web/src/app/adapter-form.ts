@@ -344,7 +344,8 @@ export function fieldsLocked(status: Pick<AdapterStatusInfo, "dry_run_completed"
 
 const CODE_TEXT: Record<string, string> = {
   deletions_held: "Deletions are on hold. Check the count, then choose Confirm deletions.",
-  credential_revoked: "The server no longer accepts this adapter's credential. Choose Enable to give it a new one.",
+  credential_revoked: "The server no longer accepts this adapter's credential, and its saved token was cleared. Paste a token, save, then choose Enable.",
+  token_required: "Paste a token and save before enabling.",
   token_refused: "The service refused the saved token. Paste a new token and save.",
   identity_unknown: "No user has the sign-in email. Check the email and save.",
   identity_mismatch: "The token belongs to another user than the sign-in email. Paste that user's token, or fix the email, and save.",

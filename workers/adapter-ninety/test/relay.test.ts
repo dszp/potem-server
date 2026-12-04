@@ -41,6 +41,19 @@ describe("the relay entrypoint", () => {
     expect(body.public_key).toMatch(/^[A-Za-z0-9_-]{87}$/);
   });
 
+  it("forgets everything it stores when the server relays /forget, and calls no one", async () => {
+    await inside(async (s) => {
+      await s.putSecret("token", "tok-made-up");
+      await s.putSecret("credential", CREDENTIAL);
+      await s.putMeta(STATE_META, "active");
+    });
+    const res = await relay.fetch(new Request("https://adapter.internal/forget", { method: "POST" }));
+    expect(res.status).toBe(200);
+    expect(await inside((s) => Promise.all([s.getSecret("token"), s.getSecret("credential"), s.getMeta(STATE_META)]))).toEqual([null, null, null]);
+    // GET is not a forget.
+    expect((await relay.fetch("https://adapter.internal/forget")).status).toBe(404);
+  });
+
   it("answers 404 to a path it doesn't route", async () => {
     expect((await relay.fetch("https://adapter.internal/nope")).status).toBe(404);
   });
