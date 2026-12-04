@@ -186,6 +186,34 @@ describe("PUT /settings", () => {
     await h.handler.drain();
   });
 
+  it("a token save whose request was given up while Ninety answered stores nothing", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const { form, token } = await sealed(a, "tok-new");
+    const abort = new AbortController();
+    const d = n.deps();
+    // The server gives up (its 10 s deadline) while Ninety is still answering.
+    const slow = createNinetyAdapter({
+      ...d,
+      ninety: (t, o) => {
+        const c = d.ninety(t, o);
+        return {
+          ...c,
+          usersByEmail: async (email: string) => {
+            abort.abort();
+            return c.usersByEmail(email);
+          },
+        };
+      },
+    });
+    const put = request("PUT", "/settings", { rev: form.rev, values: { ...form.values, poll_minutes: 15 }, sealed_secrets: { token } }, {}, abort.signal);
+    expect((await slow.relay(put)).status).toBe(409);
+    expect(await h.store.getSecret("token")).toBeNull();
+    expect(await h.store.getMeta(IDENTITY_META)).toBeNull();
+    expect((await h.store.getSettings()).rev).toBe(form.rev);
+    await h.handler.drain();
+  });
+
   it("a save refused as stale stores no identity and no token", async () => {
     const { h, n } = await world();
     const a = createNinetyAdapter(n.deps());

@@ -17,7 +17,11 @@
 // start within ACTION_WAIT_MS answers 409 busy, and one whose request was
 // given up while it waited doesn't run: the server stops waiting after 10
 // seconds, and an enable or a save applied after that would hold a
-// credential or settings the server never committed.
+// credential or settings the server never committed. A save that carries a
+// token checks again after Ninety has answered, just before it commits. This
+// relies on the host handing relay the server's own abort as req.signal: the
+// Cloudflare host does through a service binding and its Durable Object when
+// the Worker sets enable_request_signal (workers/adapter-ninety).
 
 import { toBase64Url } from "../base64url";
 import { openSecret, type KeyPair, type SealedSecret } from "../seal";
@@ -181,7 +185,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     });
   }
 
-  async function saveForm(body: unknown): Promise<Response> {
+  async function saveForm(body: unknown, signal?: AbortSignal): Promise<Response> {
     if (!isObject(body)) return invalid([{ field: "", message: "Settings must be an object." }]);
     if ((await localState(store)) === "removing") return answer(409, { error: "invalid_state", state: "removing" });
     const { rev } = await store.getSettings();
@@ -221,6 +225,10 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
         return invalid([settings.ninety_email === "" && e.field === "ninety_email" ? { field: "ninety_email", message: "Enter the email you sign in to Ninety with." } : e]);
       }
       identity = found.identity;
+      // Ninety's answer can take seconds, and the server gives up after 10:
+      // a save applied after that would leave the adapter holding settings
+      // and a token the server never committed.
+      if (signal?.aborted) return busy();
     }
     let next: number;
     try {
@@ -309,7 +317,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
           } catch {
             return invalid([{ field: "", message: "Settings must be JSON." }]);
           }
-          return saveForm(body);
+          return saveForm(body, req.signal);
         },
         { ms: actionWaitMs, signal: req.signal },
       );
