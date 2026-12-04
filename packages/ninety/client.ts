@@ -147,7 +147,8 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
     if (isWrite && !allowWrites) throw new NinetyError("write_refused", `Ninety ${method} ${path} refused: writes are off`);
     const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query).toString()}` : "";
     const headers: Record<string, string> = { Authorization: `Bearer ${o.token}`, Accept: "application/json" };
-    const init: RequestInit = { method, headers, signal };
+    // A redirect would carry the Bearer token to wherever it points: refused, never followed.
+    const init: RequestInit = { method, headers, signal, redirect: "error" };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);

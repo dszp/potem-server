@@ -455,3 +455,21 @@ describe("beforeRequest", () => {
     expect(fetched).toBe(2);
   });
 });
+
+describe("redirects", () => {
+  it("never follows one with the bearer token: every request asks for redirect: error", async () => {
+    const inits: RequestInit[] = [];
+    const c = createNinetyClient({
+      token: TOKEN,
+      sleep: async () => undefined,
+      fetch: async (_url, init) => {
+        inits.push(init ?? {});
+        return json({ items: [], totalCount: 0 });
+      },
+    });
+    await c.users().catch(() => undefined);
+    await c.queryTodos({}).catch(() => undefined);
+    expect(inits.length).toBeGreaterThan(0);
+    for (const init of inits) expect(init.redirect).toBe("error");
+  });
+});

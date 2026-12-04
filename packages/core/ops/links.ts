@@ -3,8 +3,7 @@ import { createLinkedResource, getTaskWithSubresources } from "../graph/todo-res
 import { bestEffort, isGraphNotFound, reserveSid, type OpsContext } from "./context";
 import { err, ok, type ToolErr, type ToolResult } from "./result";
 import * as standalone from "./standalone/links";
-import { refusesExternalId } from "../adapters/mark";
-import { parseAdapters } from "../adapters/registry";
+import { externalIdRefused } from "../adapters/mark";
 
 // link.create / link.update / link.delete (docs/SYNC-API.md section 5.2). To Do
 // allows one linked resource per task. The index write-throughs keep a just-
@@ -36,7 +35,7 @@ export async function linkRefusal(
   const { list_id, task_id } = input;
   const v = input.external_id;
   // Only a value with a colon can carry a prefix; ADAPTERS is read only then.
-  if (v != null && v.includes(":") && refusesExternalId(v, parseAdapters(ctx.env.ADAPTERS), ctx.adapter?.id)) {
+  if (v != null && v.includes(":") && externalIdRefused(ctx.env.ADAPTERS, v, ctx.adapter?.id)) {
     return err("adapter_reserved_prefix", { list_id, task_id });
   }
   if (input.existing) {

@@ -5,7 +5,7 @@
 // be used to decide that a task or link belongs to an adapter. No survey of existing links
 // runs in the build (owner gate G2).
 
-import type { AdapterEntry } from "./registry";
+import { ADAPTER_ID_PATTERN, AdaptersConfigError, parseAdapters, type AdapterEntry } from "./registry";
 
 export const MARK_RE = /^([a-z][a-z0-9_]{1,31}):(.{1,200})$/;
 
@@ -38,4 +38,22 @@ export function refusesExternalId(v: string | null | undefined, adapters: readon
   if (v == null) return false;
   if (writer !== undefined && v.startsWith(`${writer}:`)) return false;
   return isReservedExternalId(v, adapters);
+}
+
+// refusesExternalId over the raw ADAPTERS value, for the link guards. When the
+// value doesn't parse, which prefixes are adapters can't be known, so a value
+// shaped like `<id>:...` (any adapter id's grammar, case and leading
+// whitespace ignored) is refused, and nothing else is: a broken ADAPTERS must
+// not stop the owner's ordinary links, nor let a look-alike mark through.
+export function externalIdRefused(rawAdapters: string | undefined, v: string | null | undefined, writer?: string): boolean {
+  if (v == null) return false;
+  try {
+    return refusesExternalId(v, parseAdapters(rawAdapters), writer);
+  } catch (e) {
+    if (!(e instanceof AdaptersConfigError)) throw e;
+    if (writer !== undefined && v.startsWith(`${writer}:`)) return false;
+    const s = v.trimStart();
+    const colon = s.indexOf(":");
+    return colon > 0 && ADAPTER_ID_PATTERN.test(s.slice(0, colon).toLowerCase());
+  }
 }
