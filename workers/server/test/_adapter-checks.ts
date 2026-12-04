@@ -157,14 +157,6 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     await core.markListCreatedByAdapter("example", "NeW");
     const lower = await byList("example");
     out["scope writes store sids lowercase"] = lower.mixed === false && lower.new === true && !("MiXeD" in lower) && !("NeW" in lower);
-    await core.removeAdapterScope("example", ["MIXED", "NEW"]);
-    const removed = await byList("example");
-    out["removeAdapterScope matches sids in any case"] = !("mixed" in removed) && !("new" in removed);
-
-    await core.removeAdapterScope("example", ["l1", "l5", "missing"]);
-    out["removeAdapterScope removes only the named lists of that adapter"] =
-      JSON.stringify(Object.keys(await byList("example")).sort()) === JSON.stringify(["l2", "l4"]) &&
-      (await core.adapterScope("other_one")).length === 1;
   }
 
   // -- State -----------------------------------------------------------------------
@@ -660,10 +652,9 @@ export async function runAdapterApiChecks(h: AdapterApiHarness): Promise<Record<
       otherSid?.status === "rejected" && otherSid.error === "mutation_id_conflict" &&
       otherOp?.status === "rejected" && otherOp.error === "mutation_id_conflict";
 
-    await index.removeAdapterScope("example", [REPLAY_LIST]);
+    const scopeBefore = JSON.stringify(await index.adapterScope("example"));
     const dup = await one(mine);
-    const after = (await index.adapterScope("example")).map((s) => s.list_sid);
-    out["duplicate never runs the list.create follow-up"] = dup?.status === "duplicate" && !after.includes(REPLAY_LIST);
+    out["duplicate never runs the list.create follow-up"] = dup?.status === "duplicate" && JSON.stringify(await index.adapterScope("example")) === scopeBefore;
   }
 
   // No answer tells an adapter whether a task outside its scope exists.
@@ -1439,7 +1430,7 @@ export async function runAdapterFeedChecks(h: AdapterApiHarness): Promise<Record
     const added = await adapterPull(at.cursor);
     const ownerAfter = await ownerPull(h.env, ownerAt.cursor);
     const restart = await adapterPull();
-    await index.removeAdapterScope("example", [LOUT]);
+    await index.beginAdapterScopeUpdate("example", [LIN]);
     const removed = await adapterPull(restart.cursor);
     out["a scope change answers 410 to the adapter's next pull"] =
       same.status === 200 && added.status === 410 && added.error === "cursor_reset" &&

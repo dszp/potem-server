@@ -179,7 +179,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   deleteAdapterCredential(...a: Parameters<IndexCore["deleteAdapterCredential"]>) { return this.#core.deleteAdapterCredential(...a); }
   adapterScope(...a: Parameters<IndexCore["adapterScope"]>) { return this.#core.adapterScope(...a); }
   addAdapterScope(...a: Parameters<IndexCore["addAdapterScope"]>) { return this.#core.addAdapterScope(...a); }
-  removeAdapterScope(...a: Parameters<IndexCore["removeAdapterScope"]>) { return this.#core.removeAdapterScope(...a); }
+  refuseAdapterScopeUpdate(...a: Parameters<IndexCore["refuseAdapterScopeUpdate"]>) { return this.#core.refuseAdapterScopeUpdate(...a); }
   beginAdapterScopeUpdate(...a: Parameters<IndexCore["beginAdapterScopeUpdate"]>) { return this.#core.beginAdapterScopeUpdate(...a); }
   confirmAdapterScopeUpdate(...a: Parameters<IndexCore["confirmAdapterScopeUpdate"]>) { return this.#core.confirmAdapterScopeUpdate(...a); }
   repairAdapterScope(...a: Parameters<IndexCore["repairAdapterScope"]>) { return this.#core.repairAdapterScope(...a); }

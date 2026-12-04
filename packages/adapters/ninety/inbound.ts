@@ -638,9 +638,11 @@ class InboundRun {
           const o = outcome(results.get(mut.id));
           if (o.ok) {
             await this.d.store.putMeta(rejectionsKey(p.snapId), "");
-            // The server logs the adoption, so the feed carries it; the task
-            // is read now only to take its fields as adopted.
-            const read = await this.feed.task(snap.task_sid);
+            // The server logs the adoption, but this run's pull has already
+            // passed: the feed carries the ownership change only on the next
+            // pull, and this run's copy of the task is the pre-adoption one
+            // (no `source`). So read the task itself, once.
+            const read = await this.d.potem.task(snap.task_sid);
             const task = read?.source?.adapter === ADAPTER ? read : null;
             const s = this.snaps.get(p.snapId);
             if (s && task) {

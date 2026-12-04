@@ -385,6 +385,35 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     await getForm({ personal: { todos: L2 } });
     out["a GET with no unconfirmed save changes nothing, and moves no feed"] = (await is(L2, L3)) && (await pull(c3)).status === 200;
 
+    // A save the adapter refused stays closed: no later GET adds its lists.
+    for (const [name, reply] of [
+      ["a 422", () => new Response(JSON.stringify({ errors: [] }), { status: 422 })],
+      ["a 409", () => new Response(JSON.stringify({ error: "invalid_state" }), { status: 409 })],
+      ["an unreadable answer", () => new Response("<html>", { status: 200, headers: { "set-cookie": "a=b" } })],
+      ["a status the relay doesn't allow", () => new Response("{}", { status: 500 })],
+    ] as const) {
+      await save(L1, saved);
+      answer = reply;
+      await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+      const c = await cursorNow();
+      await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+      out[`a save the adapter refused with ${name} adds nothing on a later GET`] = (await is(L1, L3)) && (await pull(c)).status === 200;
+    }
+
+    // Lists that no longer exist or are excluded drop out of the pending set.
+    await save(L1, saved);
+    answer = down;
+    await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    await index.updateListsConfig({ overrides: { RLX: "excluded", RL2: "excluded" } } as never);
+    const c7 = await cursorNow();
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    out["a GET adds no scope row for a list excluded since the save, and moves no feed"] = (await is(L1, L3)) && (await pull(c7)).status === 200;
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    await index.updateListsConfig({ overrides: { RLX: "excluded", RL2: "todo" } } as never);
+    out["a pending set whose only missing list is dead closes"] = await is(L1, L3);
+    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: L2 } } });
+    out["a closed set isn't revived when the list returns"] = await is(L1, L3);
+
     // The pending set stays open while part of it is missing.
     await save(L1, saved);
     answer = down;

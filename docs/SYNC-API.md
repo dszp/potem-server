@@ -1322,8 +1322,11 @@ the next `PUT`.
 
 The adapter's answer also carries `values` (the settings it holds). When an earlier `PUT`
 of the owner's never finished (the relay timed out, 503, after the adapter had saved), the
-server settles it here: the lists in `values` that the owner's `PUT` named join the scope,
-once. The adapter's `values` can confirm lists the owner chose and can never add another.
+server settles it here: the lists in `values` that the owner's `PUT` named join the scope.
+The unfinished `PUT` stays open, and each later `GET` adds what the adapter then reports of
+it, until every list it named is in scope, a newer `PUT` of the owner's replaces it, or the
+adapter refuses it. A list deleted or excluded since the `PUT` is dropped from it. The
+adapter's `values` can confirm lists the owner chose and can never add another.
 The app reloads the form with this `GET` after any 503, so the scope is right by the time
 the owner sees it. A `GET` with no unfinished `PUT` changes nothing.
 
@@ -1350,9 +1353,10 @@ The server keeps its own count of the owner's saves per adapter:
 - **Additions take effect when the adapter saves.** A list this `PUT` names that isn't in
   scope yet joins when the adapter answers 200 or 204 (a 204 confirms like a 200), and only
   while this is still the owner's latest `PUT`. A newer `PUT` supersedes it, and a late
-  answer to the older one adds nothing. If the adapter refuses (409, 422) or can't be
-  reached, the additions don't happen; after a timeout the next `GET` adds the ones the
-  adapter's `values` report. The app shows an added list once the save answers 200 or 204,
+  answer to the older one adds nothing. If the adapter refuses (409, 422, or any other
+  answer, even an unreadable one), the additions are dropped for good and no later `GET`
+  adds them. If it can't be reached or times out (503), the outcome is unknown: the additions
+  don't happen yet, and the next `GET` adds the ones the adapter's `values` report. The app shows an added list once the save answers 200 or 204,
   or after the next `GET` following a 503.
 - A list the adapter created itself stays in scope throughout.
 - A change of scope answers the adapter's next pull with 410 `cursor_reset` (section 5.7);

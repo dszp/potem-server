@@ -311,6 +311,10 @@ export async function putAdapterSettings(req: Request, env: AppEnv, caller: Call
   const save = await index.beginAdapterScopeUpdate(id, [...refs]);
   const result = await callAdapter(env.adapterTransport, id, adapterRequest("/settings", req, bytes));
   if (saved(result)) await index.confirmAdapterScopeUpdate(id, save);
+  // The adapter answered but refused (409, 422, an unreadable answer): its
+  // additions are dead. Only a 503 (unreachable or timed out) leaves the
+  // outcome unknown, so only that keeps the set open for the next GET.
+  else if (result.kind === "answer" || result.response.status !== 503) await index.refuseAdapterScopeUpdate(id, save);
   return answer(result);
 }
 
