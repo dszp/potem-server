@@ -33,7 +33,7 @@ exactly these four keys, all non-empty strings:
 | --- | --- |
 | `id` | Lowercase letters, digits and underscores, starting with a letter, 2 to 32 characters. Use `ninety`. |
 | `name` | The name the apps show, and the text you type to confirm a removal. |
-| `icon` | The icon key. The web app has an icon for `ninety` and a generic one for any other key. |
+| `icon` | The icon key. The web app does not read it: it picks the icon from the adapter's `id` (`source.adapter`), using its own icon for `ninety` and a generic plug icon for any other id. |
 | `link_pattern` | A regular expression. The server accepts an adapter's link only when its URL matches. |
 
 For Ninety:
@@ -49,14 +49,16 @@ its rock. An invalid `ADAPTERS` does not stop the server; adapter routes answer
 On Node, also set `ADAPTER_SEAL_KEY`; see [NODE-HOSTING.md](NODE-HOSTING.md#adapters).
 
 `ADOPT_PATCH_EXTERNAL_ID` (default `false`) chooses how the adapter takes over an existing
-task's link. With `false` the server deletes the link and creates it again; with `true` it
-changes the link's external ID in place. Set `true` only after you have confirmed that Microsoft
-Graph accepts that change (gate G1 below).
+task's link in Graph mode. With `false` the server deletes the link and creates it again; with
+`true` it changes the link's external ID in place, and falls back to delete and create when it
+doesn't find the link. Set `true` only after you have confirmed that Microsoft Graph accepts that
+change (gate G1 below). In standalone mode the server always changes the link in place, and the
+variable has no effect.
 
 ## Deploy on Cloudflare
 
-Each Worker has its own deployment folder under `deployments/` (see the Deployments section of
-`CLAUDE.md` for the folder layout and commands).
+Each Worker has its own deployment folder under `deployments/`. `deployment.example.jsonc` shows the
+layout of each deployment file.
 
 **The adapter Worker must be in the same Cloudflare account as the server.** Cloudflare's
 service-binding documentation says the bound Worker "must be on your Cloudflare account", and
@@ -88,7 +90,8 @@ one for one: the tool refuses a binding that `ADAPTERS` does not list and an ada
 **First-deploy order.** Do it in this order, so that each Worker's bindings point at something
 that exists:
 
-1. Deploy the server with `ADAPTERS` unset and no `adapters` entry.
+1. Deploy the server with `ADAPTERS` unset and no `adapters` entry. The adapter Worker's `SERVER`
+   binding needs the server's `AdapterApi` entrypoint to exist, so the server comes first.
 2. Deploy the adapter Worker, then run `pnpm run secrets <adapter deployment>` to set
    `ADAPTER_SEAL_KEY`.
 3. Deploy the server again with `vars.ADAPTERS` and the `adapters` entry.
@@ -99,12 +102,13 @@ Later deploys of either Worker can happen in any order.
 
 ## Microsoft To Do (Graph mode): turn on the checklist cache
 
-In Graph mode the adapter refuses a list until the server reports `sub_resources` as `true`,
-the sub-resource backfill is done and the links in that list are complete. The server only
-learns a task's links by scanning its sub-resources, and that scan runs only when
-`ENABLE_CHECKLIST_CACHE` is `true`. Set it before you enable the adapter, then wait until
-`backfill.remaining` is 0. Without it, the adapter reports `sub_resources_unavailable` and
-creates nothing, because it could not tell whether a to-do already has a task.
+In Graph mode, set `ENABLE_CHECKLIST_CACHE` to `true` before you enable the adapter. The
+checklist cache is the server's per-task scan of steps, links and attachments, and it is the only
+way the server learns a task's links. Without it `capabilities.sub_resources` stays `false`, the
+adapter reports `sub_resources_unavailable` and creates nothing, because it could not tell whether
+a to-do already has a task. With it on, wait until the backfill (the cache's first pass over
+every task) has finished: `backfill.remaining` is 0 in the feed. The adapter refuses a list until
+the backfill is done and that list's links are complete.
 
 A task Graph keeps refusing counts in `backfill.failing` instead of `remaining`, so it cannot
 hold the backfill open.
@@ -114,34 +118,33 @@ Standalone mode has no such requirement.
 ## Enable it from the apps
 
 An app shows adapter settings only when `capabilities.adapters` in `/sync/info` is `true`, which
-means `ADAPTERS` names at least one adapter. The server routes, the web backend-for-frontend's
-adapter routes and the web client's secret sealing exist in this release. The web settings screen
-and the Apple apps' screens do not yet, so until one ships, an app talks to the routes in
-[SYNC-API.md](SYNC-API.md) section 5.8 directly. An app does these steps:
+means `ADAPTERS` names at least one adapter. Until an app has a settings screen, you or the app
+call the routes in [SYNC-API.md](SYNC-API.md) section 5.8 directly. To enable the adapter:
 
-1. Paste your Ninety API token. The app encrypts it on your device to a key the adapter holds, so
+1. Paste your Ninety API token. Your app encrypts it on your device to a key the adapter holds, so
    the server never sees it.
 2. Enter the email you sign in to Ninety with. The adapter uses it to find your Ninety user and
-   checks it against your own to-dos. A token for another user, or another company, is refused.
+   checks it against your own to-dos. If the token belongs to another user or another company,
+   the adapter refuses it.
 3. Map your Ninety lists (personal to-dos, each team's to-dos and rocks, other teams' to-dos) to
-   Potem lists, or choose "New list…". Leave a list unmapped to leave it out. The lists you
-   choose here are the adapter's scope; nothing else changes it.
-4. Save, then choose Enable.
+   your Potem lists, or choose "New list…". Leave a list unmapped to leave it out. The lists you
+   map are the adapter's scope; nothing else changes it.
+4. Save your settings, then choose Enable.
 
-The adapter checks Ninety every `poll_minutes` (5 to 1440, default 5). Completed to-dos from the
-last `import_completed_days` days (0 to 365, default 0) are imported.
+The adapter checks Ninety every `poll_minutes` (5 to 1440, default 5). It imports completed
+to-dos from the last `import_completed_days` days (0 to 365, default 0).
 
-Other actions: Pause and Resume; Test token; Confirm deletions (below); Remove (below).
+You can also Pause, Resume, Test token, Confirm deletions (below) and Remove (below).
 
 ## Staged writes
 
 Inbound sync, Ninety into Potem, never writes to Ninety. Sending edits back is a separate
-setting, `writes`, and it is off by default. **Turning writes on is your decision**; no
+setting, `writes`, and it is off by default ("None" in the form). **Turning writes on is your decision**; no
 release, default or migration turns it on for you.
 
 | Setting | What the adapter does |
 | --- | --- |
-| Off | Sends nothing to Ninety. It makes only reads and the two paged queries. |
+| None (off) | Sends nothing to Ninety. It makes only reads and the two paged queries. |
 | Dry run | Works out what it would send and records it in the status: the last 50 planned writes, with the to-do ID and the field names only, never titles or text. It makes no write requests. |
 | Fields | Sends only the fields you choose, from title, note, due date, completed, and "deleted tasks archive the to-do". |
 
@@ -174,8 +177,8 @@ keeps a task it does not own and any list it did not create or that still holds 
 
 If the adapter cannot answer (503 `adapter_unavailable` or 502 `adapter_bad_response`), you can
 remove it from the server alone by sending the same name as `confirm`. The server then deletes
-the credential, scope and ownership rows. Tasks and lists stay, and the adapter's own copy of
-its settings is not touched. The credential no longer opens anything.
+its credential, scope, ownership rows, remembered form and state. Tasks and lists stay, and the
+adapter's own copy of its settings is not touched. The credential no longer opens anything.
 
 ## What the adapter owns
 
@@ -189,7 +192,7 @@ and adopts tasks only in its scope lists, and edits or deletes only tasks it own
 These need your real accounts, so nobody can do them for you. None blocks running the
 server with `ADAPTERS` empty.
 
-- **G1, before `ADAPTERS` is set anywhere.** On a test deployment, do one comments round trip
+- **G1 (Graph mode), before `ADAPTERS` is set anywhere.** On a test deployment, do one comments round trip
   through Graph (the adapter writes comments below a separator line in a task's note; the
   server cuts them off when the note comes back) and confirm the cut survives Graph's line
   endings. Do one adoption write to learn whether Graph accepts a change of a linked
@@ -199,11 +202,10 @@ server with `ADAPTERS` empty.
   `ninety:` and that their URLs match `link_pattern`.
 - **G3, before you enable rocks.** Confirm the rock URL shape
   `https://app.ninety.io/company/<companyId>/rocks/<id>` from one real rock link.
-- **G4, before you turn writes on in Graph mode.** Confirm that Graph does not rewrite a note on
-  a later delta than the adapter's read-back.
-
-Also, before the first push, add any team names you consider private to the leak-guard
-patterns (`gh secret set LEAK_PATTERNS < .git/leak-patterns`).
+- **G4 (Graph mode), before you turn writes on.** On a test deployment, choose the note field,
+  edit a synced task's note in Potem, and let the adapter send it. Then wait for the server's
+  next sync cycles and read the task's note again. A pass is a note that still holds exactly
+  what you sent; if Graph rewrites it after the adapter's read-back, leave the note field off.
 
 Test the first run on a secondary deployment, with writes off, and give test lists a
 recognizable prefix.

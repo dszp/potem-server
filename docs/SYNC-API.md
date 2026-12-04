@@ -1322,13 +1322,13 @@ owner gets 502 `adapter_bad_response`. A field of type `list_ref` names one of t
 owner's lists. The server remembers where the form's `list_ref` fields are, to check
 the next `PUT`.
 
-The answer has the adapter's own fields beside `schema` and `list_choices`: `values` (the
-settings it holds; a secret appears only as `{ "set", "expires" }`, never its value), `rev` (the
+The answer has the adapter's own fields beside `schema` and `list_choices`: `values` (a secret
+appears only as `{ "set", "expires" }`, never its value), `rev` (the
 settings revision a save must send back), `status` (the adapter's report, for the app to show)
 and `public_key` (a base64url P-256 point; the app seals each secret to it, binding the field id
 and `rev`; see `packages/adapters/seal-vector.json` for the shared test vector). `public_key` is
 `null` while the adapter is `removing`: it makes no key then and accepts no secret, and a `PUT`
-in that state is 409 `invalid_state` with `state` `removing`. The adapter's answer also carries `values` (the settings it holds). When an earlier `PUT`
+in that state is 409 `invalid_state` with `state` `removing`. When an earlier `PUT`
 of the owner's never finished (the relay timed out, 503, after the adapter had saved), the
 server settles it here: the lists in `values` that the owner's `PUT` named join the scope.
 The unfinished `PUT` stays open, and each later `GET` adds what the adapter then reports of

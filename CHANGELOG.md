@@ -57,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check that the two match `ADAPTERS`.
 - Web: a source badge, "Open in <adapter>" and a comments list on a task an adapter owns; the
   backend-for-frontend routes for adapter settings and actions; `Host.sealSecret`, which seals a
-  secret to an adapter's public key. The settings screen follows in a later release.
+  secret to an adapter's public key.
 - Node host: the adapter's database is copied into `BACKUP_DIR` with the server's.
 - Docs: `docs/ADAPTERS.md`, the operator guide.
 
