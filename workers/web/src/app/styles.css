@@ -957,4 +957,3 @@ dialog.name-prompt .confirm-buttons { margin-top: 16px; }
 .source-comments li { padding: 8px 0; border-top: 1px solid var(--separator); }
 .comment-head { margin: 0 0 2px; }
 .comment-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.shared-mark { display: inline-block; flex: none; padding: 0 6px; border-radius: 8px; font-size: 11px; line-height: 16px; color: var(--muted, #666); border: 1px solid currentColor; }

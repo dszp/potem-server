@@ -21,7 +21,8 @@ const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
  * are untrusted text; only http:, https: and mailto: URLs in them become links.
  * Read-only: the mark link and the comments can't be changed here.
  */
-export function SourceCard({ source, timeZone }: { source: FeedSource; timeZone: string }) {
+export function SourceCard({ source, timeZone, synced }: { source: FeedSource; timeZone: string; synced?: SyncedAdapter }) {
+  const line = synced ? syncedLine(synced.name, synced.fields) : null;
   const href = sourceOpenUrl(source);
   const Icon = adapterIcon(source.adapter);
   return (
@@ -38,6 +39,7 @@ export function SourceCard({ source, timeZone }: { source: FeedSource; timeZone:
           <SourceBadge source={source} />
         )}
       </p>
+      {line !== null && <p className="muted small">{line}</p>}
       {source.body_unreadable && <p className="muted small">The note couldn't be read, so it may be out of date.</p>}
       {source.comments.length > 0 && (
         <ul className="source-comments" aria-label="Comments">
@@ -67,15 +69,24 @@ export function SourceCard({ source, timeZone }: { source: FeedSource; timeZone:
   );
 }
 
-/**
- * The marker beside a field the task's adapter keeps in step with its source
- * (SYNC-API 5.8 `synced_fields`): an edit there reaches the source. `name` is
- * the adapter's display name.
- */
-export function SharedMark({ field, name }: { field: string; name: string }) {
-  return (
-    <span className="shared-mark" data-synced-field={field} aria-label={`Shared with ${name}`} title={`Shared with ${name}`}>
-      Shared
-    </span>
-  );
+/** The adapter a task's source belongs to, as /sync/info lists it: its display name and `synced_fields`. */
+export interface SyncedAdapter {
+  name: string;
+  fields: readonly string[];
+}
+
+// The fields an adapter can keep in step (SYNC-API 5.8), in the order the line names them.
+const SYNCED_LABELS: readonly (readonly [string, string])[] = [
+  ["title", "title"],
+  ["status", "status"],
+  ["due", "due date"],
+  ["body", "note"],
+];
+
+/** "Title, due date and note are kept in step with <name>."; null when none of the fields is one the page knows. */
+export function syncedLine(name: string, fields: readonly string[]): string | null {
+  const names = SYNCED_LABELS.filter(([id]) => fields.includes(id)).map(([, label]) => label);
+  if (names.length === 0) return null;
+  const list = names.length === 1 ? names[0]! : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  return `${list.charAt(0).toUpperCase()}${list.slice(1)} ${names.length === 1 ? "is" : "are"} kept in step with ${name}.`;
 }

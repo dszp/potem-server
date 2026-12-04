@@ -67,9 +67,9 @@ export function adaptersOf(v: unknown): AdapterSummary[] {
   const out: AdapterSummary[] = [];
   for (const a of v as unknown[]) {
     if (typeof a !== "object" || a === null) continue;
-    const { id, name, synced_fields } = a as Record<string, unknown>;
+    const { id, name, state, synced_fields } = a as Record<string, unknown>;
     if (typeof id !== "string" || typeof name !== "string") continue;
-    out.push({ id, name, synced_fields: Array.isArray(synced_fields) ? synced_fields.filter((f): f is string => typeof f === "string") : [] });
+    out.push({ id, name, state: typeof state === "string" ? state : "off", synced_fields: Array.isArray(synced_fields) ? synced_fields.filter((f): f is string => typeof f === "string") : [] });
   }
   return out;
 }
@@ -115,6 +115,8 @@ export interface Loader {
   pullAfter(): Promise<void>;
   /** Runs `fn` after each pull that succeeds: load, reload or pullAfter, whoever started it. Returns a function that stops it. */
   onPulled(fn: () => void): () => void;
+  /** Re-reads /sync/info: replaces the info, the store's adapters and the saved copy. No feed pull. Throws when the read fails. */
+  refreshInfo(): Promise<void>;
   /** What /sync/info said: the saved read until a load reads it live. */
   info(): ServerInfo | null;
   /** Today in the server's zone, as YYYY-MM-DD. */
@@ -291,7 +293,16 @@ export function createLoader(
     return reloading;
   }
 
+  async function refreshInfo(): Promise<void> {
+    info = await readInfo();
+    store.setAdapters(info.adapters);
+    await storage.setMeta(INFO_META, JSON.stringify(info)).catch((e: unknown) => {
+      if (!session.signedOut) console.warn("could not save the server info", e);
+    });
+  }
+
   return {
+    refreshInfo,
     load() {
       const run = (async () => {
         info = await readInfo().catch((e: unknown) => {

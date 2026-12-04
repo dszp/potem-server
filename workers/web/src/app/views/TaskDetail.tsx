@@ -53,7 +53,7 @@ import {
   XIcon,
 } from "./icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
-import { SharedMark, SourceCard } from "./SourceCard.tsx";
+import { SourceCard } from "./SourceCard.tsx";
 import { MarkdownNote, useFormatMarkdown } from "./MarkdownNote.tsx";
 import { MAX_EVERY, PRESETS, formValid, type RepeatRule, type RepeatUnit, type Weekday, WEEKDAYS, presetRule, ruleOf, weekdayOf } from "../repeat.ts";
 import { nextItem } from "./SidebarMenu.tsx";
@@ -163,9 +163,8 @@ export function TaskDetail({
     );
   }
 
-  // The fields the task's adapter keeps in step with its source: none for a task with no source or an adapter the server doesn't list.
-  const adapter = t.source === null ? undefined : store.adapters().find((a) => a.id === t.source!.adapter);
-  const shared = (field: string) => (adapter?.synced_fields.includes(field) ? <SharedMark field={field} name={adapter.name} /> : null);
+  // The task's adapter as /sync/info lists it; only an active one is shown (a paused or errored adapter isn't keeping anything in step).
+  const adapter = t.source === null ? undefined : store.adapters().find((a) => a.id === t.source!.adapter && a.state === "active");
   const done = t.status === "completed";
   const important = t.importance === "high";
   const steps = orderedSteps(t.steps);
@@ -224,7 +223,6 @@ export function TaskDetail({
         <section className="card">
           <div className="detail-title-row">
             <CompleteButton done={done} onToggle={edits && (() => edits.setCompleted(t.id, !done))} />
-            {shared("status")}
             <h2 className={`detail-title${done ? " done" : ""}`}>
               {edits ? (
                 <EditableText key={t.id} value={t.title} label="Rename task" onCommit={(title) => edits.rename(t.id, title)} />
@@ -232,7 +230,6 @@ export function TaskDetail({
                 t.title
               )}
             </h2>
-            {shared("title")}
             <StarButton on={important} onToggle={edits && (() => edits.setImportant(t.id, !important))} />
           </div>
           {steps.length > 0 && (
@@ -316,7 +313,6 @@ export function TaskDetail({
               <BellIcon /> {reminder ? `Remind me ${reminder}` : "No reminder"}
             </p>
           )}
-          {shared("due")}
           {edits ? (
             <DueRow
               key={`d-${t.id}`}
@@ -345,7 +341,7 @@ export function TaskDetail({
           )}
         </section>
 
-        {t.source !== null && <SourceCard source={t.source} timeZone={timeZone} />}
+        {t.source !== null && <SourceCard source={t.source} timeZone={timeZone} synced={adapter && { name: adapter.name, fields: adapter.synced_fields }} />}
 
         <FilesCard
           attachmentUrl={attachmentUrl}
@@ -362,7 +358,6 @@ export function TaskDetail({
           online={online}
         />
 
-        {shared("body")}
         {noteEditable ? (
           <NoteEditor key={t.id} text={note} onSave={(text) => edits!.setNotes(t.id, text)} />
         ) : (

@@ -19,6 +19,8 @@ export type StoreKey = { task: string } | "tasks" | "lists" | "adapters";
 export interface AdapterSummary {
   id: string;
   name: string;
+  /** off, enabling, active, paused, error or removing; the app shows nothing for an adapter that isn't active. */
+  state: string;
   /** The task fields the adapter keeps in step with its source: from title, body, due and status. */
   synced_fields: readonly string[];
 }
@@ -153,7 +155,12 @@ export class MirrorStore {
    */
   seal(): void {
     this.#sealed = true;
-    this.#notify(this.#dropOverlay());
+    const dirty = this.#dropOverlay();
+    if (this.#adapters.length > 0) {
+      this.#adapters = [];
+      dirty.add("adapters");
+    }
+    this.#notify(dirty);
   }
 
   /**
@@ -239,10 +246,10 @@ export class MirrorStore {
       next.length === this.#adapters.length &&
       next.every((a, i) => {
         const b = this.#adapters[i]!;
-        return a.id === b.id && a.name === b.name && a.synced_fields.join("\0") === b.synced_fields.join("\0");
+        return a.id === b.id && a.name === b.name && a.state === b.state && a.synced_fields.join("\0") === b.synced_fields.join("\0");
       });
     if (same) return;
-    this.#adapters = next.map((a) => ({ id: a.id, name: a.name, synced_fields: [...a.synced_fields] }));
+    this.#adapters = next.map((a) => ({ id: a.id, name: a.name, state: a.state, synced_fields: [...a.synced_fields] }));
     this.#notify(new Set(["adapters"]));
   }
 
