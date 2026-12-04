@@ -22,6 +22,7 @@ import {
   orderedSteps,
   reminderFromInput,
   reminderInputValue,
+  plainLinks,
   safeHref,
   sidebarTree,
   sizeLabel,
@@ -52,6 +53,7 @@ import {
   XIcon,
 } from "./icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
+import { SourceCard } from "./SourceCard.tsx";
 import { MarkdownNote, useFormatMarkdown } from "./MarkdownNote.tsx";
 import { MAX_EVERY, PRESETS, formValid, type RepeatRule, type RepeatUnit, type Weekday, WEEKDAYS, presetRule, ruleOf, weekdayOf } from "../repeat.ts";
 import { nextItem } from "./SidebarMenu.tsx";
@@ -334,9 +336,11 @@ export function TaskDetail({
           )}
         </section>
 
+        {t.source !== null && <SourceCard source={t.source} timeZone={timeZone} />}
+
         <FilesCard
           attachmentUrl={attachmentUrl}
-          links={t.links}
+          links={plainLinks(t)}
           attachments={t.attachments}
           uploads={allUploads.filter((u) => u.taskId === t.id)}
           refused={refused.filter((r) => r.taskId === t.id)}
