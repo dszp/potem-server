@@ -100,11 +100,13 @@ describe("an owner's request the server gave up on", () => {
 
 describe("a relay failure", () => {
   it("answers a generic 500 and logs only the error's name", async () => {
-    // A stored secret that doesn't open (sealed under another key) makes the
-    // form's read throw an error; its text must go nowhere.
+    // Stored settings that aren't JSON make the form's read throw an error
+    // whose text can echo the stored value; it must go nowhere. (A secret
+    // that doesn't open is no longer such a failure: the form names it,
+    // `secrets_unreadable`.)
     await runInDurableObject(object(), async (_i, state) => {
       new DoAdapterStore(state.storage.sql, e.ADAPTER_SEAL_KEY); // makes the tables
-      state.storage.sql.exec("INSERT INTO secrets (name, sealed) VALUES ('private_key', 'v1:AAAA-made-up-not-a-real-seal-AAAAAAAAAAAAAAAAAAAAAAAAAAAA')");
+      state.storage.sql.exec("INSERT INTO settings (id, json, rev) VALUES (1, 'made-up-not-a-real-seal{', 1)");
     });
     const info = vi.spyOn(console, "info");
     const res = await relay.fetch("https://adapter.internal/settings");
@@ -112,7 +114,7 @@ describe("a relay failure", () => {
     expect(await res.json()).toEqual({ error: "relay_failed" });
     const logged = info.mock.calls.map((c) => String(c[0])).join("\n");
     expect(logged).toContain('"event":"relay_failed"');
-    expect(logged).not.toMatch(/sealed_value_unreadable|made-up-not-a-real-seal/);
+    expect(logged).not.toMatch(/Unexpected token|made-up-not-a-real-seal/);
     info.mockRestore();
   });
 });
