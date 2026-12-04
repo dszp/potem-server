@@ -80,7 +80,8 @@ const REMOVE_BUDGET_MS = 20_000;
 // 1-minute tick isn't pushed to 6 by the tick's own jitter.
 const DUE_SLACK_MS = 10_000;
 const LAST_PASS_META = "last_pass";
-const CREDENTIAL_HEADER = "x-potem-adapter-credential";
+// Named for Cloudflare, whose tail redaction covers header names that contain "token".
+const CREDENTIAL_HEADER = "x-potem-adapter-token";
 const ACTIONS: readonly LifecycleAction[] = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"];
 const EC = { name: "ECDH", namedCurve: "P-256" } as const;
 

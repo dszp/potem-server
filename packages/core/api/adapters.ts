@@ -41,7 +41,8 @@ const RELAYED_STATUSES = new Set([200, 204, 409, 422]);
 // The adapter's side of the relay. Never resolved: the transport delivers it.
 const ADAPTER_ORIGIN = "https://adapter.internal";
 // Enable's one-time hand-over of the adapter's new credential.
-const CREDENTIAL_HEADER = "x-potem-adapter-credential";
+// Named for Cloudflare, whose tail redaction covers header names that contain "token".
+const CREDENTIAL_HEADER = "x-potem-adapter-token";
 
 export type AdapterAnswer = { kind: "answer"; status: number; body: unknown } | { kind: "failed"; response: Response };
 
@@ -184,17 +185,22 @@ export async function adapterAction(
   const forward = (headers: Record<string, string> = {}) =>
     callAdapter(env.adapterTransport, adapter.id, adapterRequest(`/actions/${action}`, req, body, headers), opts.timeoutMs);
   if (action === "remove") {
-    const result = await forward();
-    // The owner's way out when the adapter can't answer: with the adapter's
-    // name typed as confirm, the server forgets the adapter on its own. Tasks
-    // and lists stay; the adapter's own copy of its credential and settings
-    // isn't reached, and the credential no longer opens anything.
-    if (result.kind === "failed" && confirmsName(body, adapter.name)) {
+    // The owner's way out when the adapter can't answer is its own explicit
+    // request: `server_only: true` with the adapter's name typed as confirm.
+    // The server forgets the adapter on its own and never forwards it, so a
+    // server-only consent can't run the adapter's full removal. A plain
+    // confirm is only forwarded, whatever the adapter answers: it never turns
+    // into a server-only removal behind the owner's back. Tasks and lists
+    // stay; the adapter's own copy of its credential and settings isn't
+    // reached, and the credential no longer opens anything.
+    const asked = ownerObject(body);
+    if (asked?.server_only === true) {
+      if (asked.confirm !== adapter.name) return json({ error: "confirmation_mismatch" }, 422);
       await ownerIndex(env).deleteAdapter(adapter.id);
       log.warn("adapter_removed_server_only", { adapter: adapter.id });
       return json({ removed: "server_only" });
     }
-    return answer(result);
+    return answer(await forward());
   }
   if (action !== "enable") return answer(await forward());
 
@@ -229,14 +235,14 @@ export async function adapterAction(
   return answer(result);
 }
 
-// Whether the owner's body is a JSON object whose `confirm` is `name`.
-function confirmsName(body: Uint8Array<ArrayBuffer> | null, name: string): boolean {
-  if (!body) return false;
+// The owner's body as a JSON object, or null.
+function ownerObject(body: Uint8Array<ArrayBuffer> | null): Record<string, unknown> | null {
+  if (!body) return null;
   try {
     const v = JSON.parse(new TextDecoder().decode(body)) as unknown;
-    return typeof v === "object" && v !== null && (v as { confirm?: unknown }).confirm === name;
+    return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
-    return false;
+    return null;
   }
 }
 

@@ -480,7 +480,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
       answer = fail;
       seen.length = 0;
       const res = await call("/adapters/example/actions/enable", { method: "POST" });
-      const sent = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+      const sent = seen[0]?.headers["x-potem-adapter-token"] ?? "";
       failedAll &&=
         res.status !== 200 &&
         /^pad_/.test(sent) &&
@@ -493,7 +493,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     answer = () => new Response(null, { status: 204 });
     seen.length = 0;
     const ok = await call("/adapters/example/actions/enable", { method: "POST" });
-    const sent = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+    const sent = seen[0]?.headers["x-potem-adapter-token"] ?? "";
     const st = (await index.adapterStates()).find((s) => s.id === "example");
     out["enable commits the new credential on the adapter's 2xx and sets enabling"] =
       ok.status === 204 &&
@@ -507,7 +507,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     answer = () => Response.json({});
     await index.setAdapterState("example", { state: "paused", synced_fields: [] });
     await call("/adapters/example/actions/resume", { method: "POST" });
-    out["only enable carries a credential"] = seen.length === 1 && !("x-potem-adapter-credential" in seen[0].headers);
+    out["only enable carries a credential"] = seen.length === 1 && !("x-potem-adapter-token" in seen[0].headers);
 
     // Two enables at once: the second finds the adapter already enabling.
     const stateOf = async () => (await index.adapterStates()).find((s) => s.id === "example");
@@ -528,7 +528,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     await new Promise((r) => setTimeout(r, 50));
     release();
     const [firstRes, second] = await Promise.all([first, pending]);
-    const committed = seen[0]?.headers["x-potem-adapter-credential"] ?? "";
+    const committed = seen[0]?.headers["x-potem-adapter-token"] ?? "";
     out["two concurrent enables: one is 409 invalid_state and mints nothing"] =
       firstRes.status === 200 &&
       second.status === 409 &&
@@ -554,7 +554,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
 
     // A timed-out enable (the 10 s deadline, shortened): the old credential
     // stays, the state goes back, the call is aborted, and a retry works.
-    const kept = seen.at(-1)?.headers["x-potem-adapter-credential"] ?? "";
+    const kept = seen.at(-1)?.headers["x-potem-adapter-token"] ?? "";
     await index.setAdapterState("example", { state: "error", synced_fields: [] });
     let aborted: AbortSignal | null = null;
     const hang: AdapterTransport = (_id, req) => {

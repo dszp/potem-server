@@ -385,10 +385,10 @@ describe("POST /actions", () => {
   it("a retried enable replaces the stored credential", async () => {
     const { h, n } = await world();
     const a = createNinetyAdapter(n.deps());
-    expect(await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": "pad_first" })).toEqual({ status: 200, body: { state: "enabling" } });
+    expect(await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-token": "pad_first" })).toEqual({ status: 200, body: { state: "enabling" } });
     expect(await h.store.getSecret("credential")).toBe("pad_first");
     // The server didn't keep that enable; the owner's next one reaches an adapter still enabling.
-    expect(await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": "pad_second" })).toEqual({ status: 200, body: { state: "enabling" } });
+    expect(await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-token": "pad_second" })).toEqual({ status: 200, body: { state: "enabling" } });
     expect(await h.store.getSecret("credential")).toBe("pad_second");
     await h.handler.drain();
   });
@@ -398,7 +398,7 @@ describe("POST /actions", () => {
     await h.store.putMeta("state", "error");
     await h.store.putMeta("reported", JSON.stringify({ state: "active", synced_fields: [] }));
     const a = createNinetyAdapter(n.deps());
-    expect((await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": h.token })).status).toBe(200);
+    expect((await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-token": h.token })).status).toBe(200);
     expect(await h.store.getMeta("reported")).toBe("");
     await h.handler.drain();
   });
@@ -407,7 +407,7 @@ describe("POST /actions", () => {
     const { h, n } = await active();
     await h.store.putMeta("state", "error");
     const a = createNinetyAdapter(n.deps());
-    expect((await call(a, "POST", "/actions/pause", {}, { "x-potem-adapter-credential": "pad_other" })).body).toEqual({ state: "paused" });
+    expect((await call(a, "POST", "/actions/pause", {}, { "x-potem-adapter-token": "pad_other" })).body).toEqual({ state: "paused" });
     expect(await h.store.getSecret("credential")).toBe(h.token);
     await h.handler.drain();
   });
@@ -573,7 +573,7 @@ describe("enable again after the server removed the adapter alone", () => {
     const begun = await h.core.beginAdapterEnable("ninety");
     if (!begun.ok) throw new Error("enable refused");
     const minted = await h.core.mintAdapterCredential("ninety");
-    expect((await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": minted.token })).status).toBe(200);
+    expect((await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-token": minted.token })).status).toBe(200);
     expect(await h.core.commitAdapterEnable("ninety", minted.pendingHash, begun.startedMs)).toBe(true);
 
     // Its scope is empty until the owner saves the settings again: every

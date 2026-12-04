@@ -124,7 +124,7 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
     answer = () => Response.json({ ok: true });
     seen.length = 0;
     const enabled = await asOwner("/adapters/example/actions/enable", { method: "POST" });
-    const token = seen[0]?.headers.get("x-potem-adapter-credential") ?? "";
+    const token = seen[0]?.headers.get("x-potem-adapter-token") ?? "";
     const reported = await putSelf({ state: "active", synced_fields: ["title"] }, token);
     out["adapter self-report moves a committed enable out of enabling"] =
       enabled.status === 200 &&
@@ -142,7 +142,7 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
     };
     seen.length = 0;
     const enabledAgain = await asOwner("/adapters/example/actions/enable", { method: "POST" });
-    const fresh = seen[0]?.headers.get("x-potem-adapter-credential") ?? "";
+    const fresh = seen[0]?.headers.get("x-potem-adapter-token") ?? "";
     answer = () => Response.json({ ok: true });
     out["a self-report during an uncommitted enable is refused and the enable still commits"] =
       during?.status === 409 &&
@@ -238,31 +238,47 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
       throw new Error("unreachable");
     };
     answer = unreachable;
+    // A plain confirm is only ever forwarded: the adapter's unreachable
+    // answer is the owner's answer, with no server-only fallback.
     const statuses = [
       (await remove()).status,
-      (await remove({ confirm: "example" })).status,
+      (await remove({ confirm: "Example" })).status,
       (await remove({ confirm: "Other" })).status,
     ];
-    out["remove with the adapter unreachable and without a matching confirm changes nothing"] =
+    out["remove with the adapter unreachable never falls back to a server-only removal"] =
       statuses.every((s) => s === 503) && (await intact(token));
-
-    const gone = await remove({ confirm: "Example" });
-    const goneBody = (await gone.json()) as { removed?: string };
-    const unreachableCleared = gone.status === 200 && goneBody.removed === "server_only" && (await cleared(token));
-    token = await seed();
     answer = () => new Response("oops", { status: 500 });
-    const bad = await remove({ confirm: "Example" });
-    out["remove with the adapter unreachable and a matching confirm clears scope, sources and credential"] =
-      unreachableCleared && bad.status === 200 && (await cleared(token));
+    const badAnswer = await remove({ confirm: "Example" });
+    out["remove with a bad adapter answer is 502 and changes nothing"] = badAnswer.status === 502 && (await intact(token));
+    answer = unreachable;
+
+    // server_only: the server's own removal, never forwarded, name required.
+    seen.length = 0;
+    const refused = [
+      await remove({ server_only: true }),
+      await remove({ confirm: "Other", server_only: true }),
+      await remove({ confirm: "example", server_only: true }),
+    ];
+    out["server_only without the typed name is 422 confirmation_mismatch and changes nothing"] =
+      (await Promise.all(refused.map(async (r) => r.status === 422 && ((await r.json()) as { error?: string }).error === "confirmation_mismatch"))).every(Boolean) &&
+      (await intact(token));
+    const gone = await remove({ confirm: "Example", server_only: true });
+    const goneBody = (await gone.json()) as { removed?: string };
+    out["server_only with the typed name clears scope, sources and credential"] =
+      gone.status === 200 && goneBody.removed === "server_only" && (await cleared(token));
+    out["server_only is never forwarded to the adapter"] = seen.length === 0;
 
     token = await seed();
+    seen.length = 0;
+    answer = () => Response.json({ ok: true });
     const answered: number[] = [];
     for (const a of [() => Response.json({ ok: true }), () => Response.json({ error: "busy" }, { status: 409 })]) {
       answer = a;
       answered.push((await remove({ confirm: "Example" })).status);
     }
-    out["remove with the adapter answering never takes the server-only path"] =
+    out["remove with the adapter answering relays its answer and keeps the server's rows"] =
       answered.join() === "200,409" && (await intact(token));
+    out["a plain confirm reaches the adapter with its body"] = seen.length === 2 && (await seen[0].clone().text()) === '{"confirm":"Example"}';
     answer = () => Response.json({ ok: true });
 
     // A server-only removal that lands while an enable waits on the adapter.
@@ -270,8 +286,7 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
     await index.setAdapterState("example", { state: "off", synced_fields: [] });
     let removal: Response | undefined;
     answer = async () => {
-      if (new URL(seen[seen.length - 1]!.url).pathname === "/actions/remove") throw new Error("unreachable");
-      removal = await remove({ confirm: "Example" });
+      removal = await remove({ confirm: "Example", server_only: true });
       return Response.json({ ok: true });
     };
     seen.length = 0;
