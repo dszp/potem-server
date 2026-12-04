@@ -88,6 +88,19 @@ describe("change feed matches section 4.2", () => {
     });
   }
 
+  it("the backfill object has exactly the keys the doc shows", () => {
+    const documented = (example as unknown as { backfill: Record<string, unknown> }).backfill;
+    expect(documented, "the 4.2 example shows backfill").toBeDefined();
+    const db = openDatabase(":memory:");
+    const state = stateStore(db);
+    const c = new IndexCore({ sql: sqlDb(db), transact: transactor(db), state, alarms: state, env: { TIMEZONE: "UTC" } as never });
+    c.bootstrap();
+    const r = c.syncChanges({ limit: 10 });
+    if (!r.ok) throw new Error(r.error);
+    expect(Object.keys(r.page.backfill).sort()).toEqual(Object.keys(documented).sort());
+    expect(Object.keys(documented).sort()).toEqual(["failing", "remaining"]);
+  });
+
   it("every source field is documented", () => {
     type WithSource = { data: { source: unknown } };
     const documented = example.changes.find((c) => c.kind === "task" && c.deleted === false) as unknown as WithSource;

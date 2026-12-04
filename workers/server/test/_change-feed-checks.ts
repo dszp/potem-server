@@ -176,3 +176,65 @@ export function runManyListFilterChecks(c: IndexCore) {
     "an unskipped list's tasks are in it": c.selectDueChecklistTasks(10, many.slice(1), []).some((t) => t.task_id === "MT"),
   };
 }
+
+// A task whose sub-resource fetch keeps failing stops being retried after
+// CHECKLIST_SCAN_MAX_FAILURES and moves from backfill.remaining to
+// backfill.failing, until it changes again or a fetch succeeds.
+export function runBackfillFailureChecks(c: IndexCore) {
+  c.upsertList({ id: "BF", displayName: "Backfill" } as never);
+  for (const id of ["BF1", "BF2", "BF3", "BF4", "BF5"]) c.upsertTask(task(id, id.toLowerCase()), "BF");
+  const counts = () => page(c, { cursor: null, scope: "all", limit: 1 }).backfill;
+  const due = (id: string) => c.selectDueChecklistTasks(500, [], []).some((t) => t.task_id === id);
+  const start = counts();
+
+  const first = [c.recordChecklistScanFailure("BF1"), c.recordChecklistScanFailure("BF1")];
+  const afterTwo = counts();
+  const dueAfterTwo = due("BF1");
+  const third = c.recordChecklistScanFailure("BF1");
+  const afterThree = counts();
+  const dueAfterThree = due("BF1");
+  // The task changes again (delta marks it dirty): eligible and counted again.
+  c.markChecklistDirty("BF1");
+  const afterChange = counts();
+
+  // A success after failures clears the count: three more failures are needed.
+  c.recordChecklistScanFailure("BF2");
+  c.recordChecklistScanFailure("BF2");
+  c.replaceChecklistItems("BF2", "BF", []);
+  c.markChecklistDirty("BF2");
+  c.recordChecklistScanFailure("BF2");
+  c.recordChecklistScanFailure("BF2");
+  const dueAfterSuccess = due("BF2");
+
+  // forgetSubresources makes a given-up task eligible again.
+  for (let i = 0; i < 3; i++) c.recordChecklistScanFailure("BF3");
+  const bf3GaveUp = !due("BF3");
+  const failingBeforeForget = counts().failing;
+  c.forgetSubresources("BF3");
+  const forgetFixed = due("BF3") && counts().failing === failingBeforeForget - 1;
+
+  // A write-through edit (the server's own PATCH response, stored before the
+  // delta row for it arrives, so markChecklistDirty never sees a change) resets
+  // the count too: the task is due again.
+  for (let i = 0; i < 3; i++) c.recordChecklistScanFailure("BF4");
+  const bf4GaveUp = !due("BF4");
+  c.upsertTask(task("BF4", "bf4 edited", { lastModifiedDateTime: "2026-11-24T11:00:00Z" }), "BF");
+  const bf4Due = due("BF4");
+  // Storing the same copy again (a delta page repeating it) is not a change.
+  for (let i = 0; i < 3; i++) c.recordChecklistScanFailure("BF5");
+  c.upsertTask(task("BF5", "bf5"), "BF");
+  const bf5StillGivenUp = !due("BF5");
+
+  return {
+    "a write-through edit makes a given-up task due again": bf4GaveUp && bf4Due,
+    "re-storing an unchanged task keeps a given-up task given up": bf5StillGivenUp,
+    "a failing task is counted as remaining at first": start.remaining >= 5 && start.failing === 0,
+    "two failures keep it remaining and due": first.every((f) => !f.gave_up) && afterTwo.remaining === start.remaining && afterTwo.failing === 0 && dueAfterTwo,
+    "the third failure gives up on it": third.gave_up && third.failures === 3,
+    "a given-up task moves from remaining to failing": afterThree.remaining === start.remaining - 1 && afterThree.failing === 1,
+    "a given-up task isn't due": !dueAfterThree,
+    "a change makes it due and counted again": due("BF1") && afterChange.failing === 0 && afterChange.remaining === start.remaining,
+    "a success clears the failure count": dueAfterSuccess,
+    "forgetSubresources makes a given-up task due again": bf3GaveUp && forgetFixed,
+  };
+}

@@ -119,6 +119,7 @@ export class TodoIndex extends DurableObject<Env> implements IndexCoreMethods {
   applyStandalone(change: StandaloneChange) { return this.#core.applyStandalone(change); }
   createCandidates(...a: Parameters<IndexCore["createCandidates"]>) { return this.#core.createCandidates(...a); }
   forgetSubresources(...a: Parameters<IndexCore["forgetSubresources"]>) { return this.#core.forgetSubresources(...a); }
+  recordChecklistScanFailure(...a: Parameters<IndexCore["recordChecklistScanFailure"]>) { return this.#core.recordChecklistScanFailure(...a); }
   setStepOrder(...a: Parameters<IndexCore["setStepOrder"]>) { return this.#core.setStepOrder(...a); }
   putAttachment(...a: Parameters<IndexCore["putAttachment"]>) { return this.#core.putAttachment(...a); }
   deleteAttachment(...a: Parameters<IndexCore["deleteAttachment"]>) { return this.#core.deleteAttachment(...a); }

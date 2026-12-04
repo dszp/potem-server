@@ -8,7 +8,7 @@ import type { Props } from "@potem/core/types";
 
 const EPOCH = "e1";
 const PROPS: Partial<Props> = { epoch: EPOCH, authorized_at: Date.now() };
-const PAGE = { cursor: "ab.3", has_more: false, changes: [], backfill: { remaining: 0 } };
+const PAGE = { cursor: "ab.3", has_more: false, changes: [], backfill: { remaining: 0, failing: 0 } };
 
 function fakeEnv(overrides: Record<string, unknown> = {}) {
   const index = {

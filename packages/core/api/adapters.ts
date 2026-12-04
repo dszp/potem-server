@@ -117,6 +117,7 @@ export async function getAdapterSelf(env: AppEnv, caller: Caller): Promise<Respo
     synced_fields: mine?.synced_fields ?? [],
     sub_resources: info.capabilities.sub_resources,
     backfill_remaining: status.backfill_remaining,
+    backfill_failing: status.backfill_failing,
     look_alike: status.look_alike,
   });
 }

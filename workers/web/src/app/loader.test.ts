@@ -21,7 +21,7 @@ const page = (changes: FeedChange[], cursor: string, has_more = false): FeedPage
   cursor,
   has_more,
   changes,
-  backfill: { remaining: 0 },
+  backfill: { remaining: 0, failing: 0 },
 });
 
 /** What storage saved: one list row by default, and no server info. */
@@ -61,7 +61,7 @@ describe("todayIn", () => {
 
 describe("changesFetchPage", () => {
   it("asks for every task under scope all", async () => {
-    const p = { cursor: "c1", has_more: false, changes: [], backfill: { remaining: 0 } };
+    const p = { cursor: "c1", has_more: false, changes: [], backfill: { remaining: 0, failing: 0 } };
     const { fn, paths } = stub(() => json(p));
     await changesFetchPage(fn, LIVE, "all")(null);
     await changesFetchPage(fn, LIVE, "all")("c1");

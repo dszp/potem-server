@@ -165,7 +165,7 @@ export function pageOf(all: FeedChange[], cursor: string | null, limit: number):
   const start = cursor === null ? 0 : Math.min(Math.max(0, Number(cursor) | 0), all.length);
   const changes: FeedChange[] = [];
   // Reserve the wrapper (cursor, has_more, backfill) so the whole page fits.
-  let bytes = JSON.stringify({ cursor: String(all.length), has_more: true, changes: [], backfill: { remaining: 0 } }).length;
+  let bytes = JSON.stringify({ cursor: String(all.length), has_more: true, changes: [], backfill: { remaining: 0, failing: 0 } }).length;
   let i = start;
   while (i < all.length && changes.length < limit) {
     const size = JSON.stringify(all[i]).length + 1;
@@ -174,5 +174,5 @@ export function pageOf(all: FeedChange[], cursor: string | null, limit: number):
     bytes += size;
     i++;
   }
-  return { cursor: String(i), has_more: i < all.length, changes, backfill: { remaining: 0 } };
+  return { cursor: String(i), has_more: i < all.length, changes, backfill: { remaining: 0, failing: 0 } };
 }

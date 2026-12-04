@@ -22,7 +22,7 @@ const defaultList: FeedChange = {
   data: { name: "Tasks", sync: "todo", wellknown: "defaultList", is_owner: true, is_shared: false, group_id: null, sort_key: null, theme: { color: null, background: null }, image_id: null, image_style: null },
 };
 const image = (id: string): FeedChange => ({ kind: "theme_image", id, seq: 1, deleted: false, data: IMAGE });
-const page = (changes: FeedChange[], cursor: string, has_more: boolean): FeedPage => ({ cursor, has_more, changes, backfill: { remaining: 0 } });
+const page = (changes: FeedChange[], cursor: string, has_more: boolean): FeedPage => ({ cursor, has_more, changes, backfill: { remaining: 0, failing: 0 } });
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 /** A feed served as `pages` under scope=all; any other path is a test failure. */
