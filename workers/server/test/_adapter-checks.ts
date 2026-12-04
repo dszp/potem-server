@@ -77,6 +77,21 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     throwsNamingAdapters(JSON.stringify([{ ...entry("example"), name: "" }])) &&
     throwsNamingAdapters(JSON.stringify([entry("example"), entry("example")]));
 
+  // -- The pending-forget set: a mark is never lost to a concurrent clear ------------
+  {
+    const { core } = await make();
+    await core.markAdapterForgetPending(["bb"]);
+    await Promise.all([core.markAdapterForgetPending(["aa"]), core.clearAdapterForgetPending("bb")]);
+    out["a mark racing a clear is kept"] = (await core.adapterForgetPending()).join() === "aa";
+    await Promise.all([core.clearAdapterForgetPending("aa"), core.markAdapterForgetPending(["cc"]), core.markAdapterForgetPending(["dd"])]);
+    out["marks and a clear issued together all land"] = (await core.adapterForgetPending()).join() === "cc,dd";
+    const ids = Array.from({ length: 12 }, (_, i) => `ad${i.toString().padStart(2, "0")}`);
+    await Promise.all(ids.map((id) => core.markAdapterForgetPending([id])));
+    await Promise.all(ids.filter((_, i) => i % 2).map((id) => core.clearAdapterForgetPending(id)));
+    out["twelve marks and six clears interleaved leave exactly the six"] =
+      (await core.adapterForgetPending()).filter((x) => x.startsWith("ad")).join() === ids.filter((_, i) => i % 2 === 0).join();
+  }
+
   // -- Credentials -------------------------------------------------------------
   {
     const { core, sql } = await make();

@@ -909,21 +909,37 @@ export class IndexCore implements TokenProvider {
 
   // -- Forgetting after an identity change -------------------------------------------
   // The owner's adapter requests are refused while any is pending (core/api/adapters.ts).
-  async markAdapterForgetPending(ids: string[]): Promise<void> {
+  // The set is one stored array, read and written across awaits, so two
+  // changes at once (a mark from an identity change, a clear from a retried
+  // forget) would each start from the same old array and one would be lost
+  // (the Node host runs them in one process with no input gate). Every change
+  // runs on this chain, one after another.
+  #forgetChain: Promise<unknown> = Promise.resolve();
+  #forgetChange<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#forgetChain.then(fn, fn);
+    this.#forgetChain = run.catch(() => undefined);
+    return run;
+  }
+
+  markAdapterForgetPending(ids: string[]): Promise<void> {
     for (const id of ids) requireAdapterId(id);
-    const now = (await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? [];
-    await this.#state.put(ADAPTER_FORGET_KEY, [...new Set([...now, ...ids])].sort());
+    return this.#forgetChange(async () => {
+      const now = (await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? [];
+      await this.#state.put(ADAPTER_FORGET_KEY, [...new Set([...now, ...ids])].sort());
+    });
   }
 
   async adapterForgetPending(): Promise<string[]> {
     return (await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? [];
   }
 
-  async clearAdapterForgetPending(id: string): Promise<void> {
+  clearAdapterForgetPending(id: string): Promise<void> {
     requireAdapterId(id);
-    const left = ((await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? []).filter((x) => x !== id);
-    if (left.length === 0) await this.#state.delete(ADAPTER_FORGET_KEY);
-    else await this.#state.put(ADAPTER_FORGET_KEY, left);
+    return this.#forgetChange(async () => {
+      const left = ((await this.#state.get<string[]>(ADAPTER_FORGET_KEY)) ?? []).filter((x) => x !== id);
+      if (left.length === 0) await this.#state.delete(ADAPTER_FORGET_KEY);
+      else await this.#state.put(ADAPTER_FORGET_KEY, left);
+    });
   }
 
   // Everything the server holds for one adapter. Its tasks stay; only the
