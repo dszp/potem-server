@@ -3,6 +3,7 @@
 // desktop host would answer it another way. Nothing in this file names a BFF
 // path or a platform API.
 
+import type { SealedSecret } from "@potem/adapters/seal";
 import type { SocketLike } from "../sync/push.ts";
 import type { StoredAccount, SyncStorage } from "../sync/storage.ts";
 import type { UploadRequest } from "./uploads.ts";
@@ -156,6 +157,13 @@ export interface Host {
   prefs: Prefs | null;
   /** Saves `parts`, joined, as a file named `name`, of media type `type`, where the person chooses or the platform's downloads go. */
   saveFile(name: string, parts: BlobPart[], type: string): void;
+  /**
+   * Seals `plaintext` to an adapter's public key (base64url, uncompressed P-256)
+   * for one field at one settings rev, so the server can carry it without
+   * reading it. Rejects with an Error whose message is `sealed_secret_bad_public_key`,
+   * `sealed_secret_label_invalid` or `sealed_secret_failed`.
+   */
+  sealSecret(publicKey: string, adapterId: string, fieldId: string, rev: number, plaintext: string): Promise<SealedSecret>;
   /**
    * Opens this account's storage; call it once per page, before anything
    * writes. Rejects when there is nothing to open (no stored key and no

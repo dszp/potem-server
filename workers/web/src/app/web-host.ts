@@ -2,6 +2,7 @@
 // IndexedDB, WebCrypto and the page's WebSocket. With the other web host files
 // (host-boundary.test.ts) it is the only code that knows the BFF and those APIs.
 
+import { sealSecret } from "./adapter-seal.ts";
 import type { MirrorStore } from "../sync/store.ts";
 import { UPLOAD_TIMEOUT_MS, createBffFetch, sendUpload, withTimeout } from "./api.ts";
 import { openAttachment, saveMadeFile, saveWithAnchor } from "./download.ts";
@@ -294,6 +295,7 @@ export function createWebHost(env: WebHostEnv): Host {
     hiddenSocketCloseMs: HIDDEN_SOCKET_CLOSE_MS,
     prefs,
     saveFile: (name, parts, type) => saveMadeFile(save, win.URL, (fn, ms) => win.setTimeout(fn, ms))(name, parts, type),
+    sealSecret,
     openStorage: () => (opening ??= openStorage()),
   };
 }
