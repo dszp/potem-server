@@ -147,14 +147,14 @@ export function rockCoverage(read: RockRead): { present: string[]; covers: (s: S
 }
 
 export const rockUrl = (r: NinetyRock) => `https://app.ninety.io/company/${r.companyId}/rocks/${r.id}`;
-export const stepSid = (snapId: string) => uuidFrom(`${snapId}|step`);
+export const stepSid = (snapId: string, salt = "") => uuidFrom(`${snapId}|step`, salt);
 
 const dueOf = (d: string | null | undefined) => /^\d{4}-\d{2}-\d{2}/.exec(d ?? "")?.[0] ?? null;
 const doneMs = (...ds: (string | undefined)[]) => Date.parse(ds.find((d) => d) ?? "");
 
 // The rocks and milestones as inbound's records, rocks first so a rock's task
 // exists before its milestones need it.
-export function rockRecords(read: RockRead, s: NinetySettings): Upstream[] {
+export function rockRecords(read: RockRead, s: NinetySettings, salt = ""): Upstream[] {
   const out: Upstream[] = [];
   const byId = new Map(read.rocks.map((r) => [r.id, r]));
   // A team with no row, or rocks mapped off: not synced (released if it was).
@@ -203,7 +203,7 @@ export function rockRecords(read: RockRead, s: NinetySettings): Upstream[] {
       comments: [],
     };
     if (rock && mode === "steps") {
-      out.push({ ...base, step: { rockSnapId: `rock-${rock.id}`, sid: stepSid(snapId) }, hashes: stepHashesOf(m) });
+      out.push({ ...base, step: { rockSnapId: `rock-${rock.id}`, sid: stepSid(snapId, salt) }, hashes: stepHashesOf(m) });
     } else {
       // An own rock's link waits for the rock's task (see the top); a
       // colleague's rock has none here, so nothing to wait for.

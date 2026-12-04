@@ -30,7 +30,7 @@ import { sha256Hex } from "../sha256";
 import { FEED_META, type Mirror } from "./feed";
 import { confirmDeletions } from "./gone";
 import { IDENTITY_META } from "./identity";
-import { ADAPTER, STATE_META } from "./ids";
+import { ADAPTER, INSTALL_ID_META, STATE_META } from "./ids";
 import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
 import { DRY_RUN_DONE_META, syncOutbound, WRITES_GEN_META, writesGen, type OutboundResult } from "./outbound";
 import type { AdapterDeps, AdapterStateName, AdapterStore, ListRef, Mutation, NinetySettings, PotemApi, Writes } from "./ports";
@@ -558,6 +558,11 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       // Without a token the first pass could only fail; after a revoked
       // credential the old token is gone and a new one must be saved first.
       if (!(await store.getSecret("token"))) return { status: 422, body: { error: "token_missing" } };
+      // A fresh install gets its install id (ids.ts); one that has synced
+      // keeps the ids it has, and a retried enable keeps its own.
+      if (!(await store.getMeta(INSTALL_ID_META)) && (await store.snapshots()).length === 0) {
+        await store.putMeta(INSTALL_ID_META, [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join(""));
+      }
       if (extra.credential) await store.putSecret("credential", extra.credential);
       // The server's enable leaves it enabling: the next report must go out.
       await forgetReport(store);

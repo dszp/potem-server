@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NinetyError } from "@potem/ninety/client";
 import type { NinetyTodo } from "@potem/ninety/types";
-import { createdSid } from "./ids";
+import { INSTALL_ID_META, createdSid } from "./ids";
 import { IDENTITY_META } from "./identity";
 import { localState, reconcileReport, removeStep, runAction, syncPass } from "./lifecycle";
 import { createPotemApi } from "./potem-api";
@@ -333,6 +333,82 @@ describe("the first pass after enable", () => {
     expect(r).toMatchObject({ ran: true, state: "active" });
     expect(await localState(h.store)).toBe("active");
     expect(await serverStates(h)).toEqual(["active"]);
+    await h.handler.drain();
+  });
+});
+
+describe("remove, then enable again", () => {
+  const credentialsFor = (h: Awaited<ReturnType<typeof setup>>, n: ReturnType<typeof ninetyWorld>) => ({
+    ...n.deps(),
+    potem: (credential: string) => createPotemApi({ origin: ORIGIN, credential, send: (req: Request) => h.handler.adapterApi(req) }),
+  });
+  // What the server and the owner do to enable: mint and commit a credential, scope, a pasted token.
+  async function enableOnServer(h: Awaited<ReturnType<typeof setup>>, n: ReturnType<typeof ninetyWorld>) {
+    await h.store.putSecret("token", "tok");
+    const begun = await h.core.beginAdapterEnable("ninety");
+    if (!begun.ok) throw new Error("enable refused");
+    const minted = await h.core.mintAdapterCredential("ninety");
+    const deps = credentialsFor(h, n);
+    expect((await runAction("enable", {}, deps, { credential: minted.token })).status).toBe(200);
+    expect(await h.core.commitAdapterEnable("ninety", minted.pendingHash, begun.startedMs)).toBe(true);
+    await h.core.addAdapterScope("ninety", [LIST_A, LIST_B]);
+    return deps;
+  }
+  const titles = async (h: Awaited<ReturnType<typeof setup>>) => {
+    const feed = await h.core.syncChanges({ scope: "all" });
+    if (!feed.ok) throw new Error("feed");
+    return feed.page.changes.flatMap((c) => (c.kind === "task" && !c.deleted ? [(c.data as { title: string }).title] : [])).sort();
+  };
+
+  it("creates the to-dos again: the second install's ids are not the first's", async () => {
+    const h = await setup({ scope: [] });
+    const n = ninetyWorld(h, [todo(1), todo(2)]);
+    let deps = await enableOnServer(h, n);
+    const first = await h.store.getMeta(INSTALL_ID_META);
+    expect(first).toMatch(/^[0-9a-f]{12}$/);
+    expect((await syncPass(deps)).inbound?.created).toBe(2);
+    expect(await titles(h)).toEqual(["To-do 1", "To-do 2"]);
+
+    // Remove: the tasks go, the server forgets the adapter, the adapter wipes.
+    expect((await runAction("remove", { confirm: "Ninety.io" }, deps)).body).toMatchObject({ state: "removing" });
+    while ((await removeStep(deps)) === "more");
+    expect(await titles(h)).toEqual([]);
+    expect(await localState(h.store)).toBe("off");
+    // wipe() takes the install id with everything else.
+    expect(await h.store.getMeta(INSTALL_ID_META)).toBeNull();
+
+    // The owner maps the lists again: a removal wiped the settings too.
+    await h.store.putSettings(settingsWith(), 0);
+    deps = await enableOnServer(h, n);
+    const second = await h.store.getMeta(INSTALL_ID_META);
+    expect(second).toMatch(/^[0-9a-f]{12}$/);
+    expect(second).not.toBe(first);
+    const pass = await syncPass(deps);
+    expect(pass.inbound?.created).toBe(2);
+    expect(pass.inbound?.errors).toEqual([]);
+    expect(await titles(h)).toEqual(["To-do 1", "To-do 2"]);
+    await h.handler.drain();
+  });
+
+  it("a retried enable keeps the install id", async () => {
+    const h = await setup();
+    const n = ninetyWorld(h, []);
+    await h.store.putSecret("token", "tok");
+    await runAction("enable", {}, n.deps(), { credential: h.token });
+    const first = await h.store.getMeta(INSTALL_ID_META);
+    await runAction("enable", {}, n.deps(), { credential: h.token });
+    expect(await h.store.getMeta(INSTALL_ID_META)).toBe(first);
+    await h.handler.drain();
+  });
+
+  it("an install that has synced without an install id keeps its ids: enable doesn't add one", async () => {
+    const { h, n } = await active([todo(1)]);
+    expect(await h.store.getMeta(INSTALL_ID_META)).toBeNull();
+    await h.store.putMeta("state", "error");
+    expect((await runAction("enable", {}, n.deps(), { credential: h.token })).status).toBe(200);
+    expect(await h.store.getMeta(INSTALL_ID_META)).toBeNull();
+    // The create id is the old form, so the existing task is still found.
+    expect(h.task(createdFor(1))).not.toBeNull();
     await h.handler.drain();
   });
 });
