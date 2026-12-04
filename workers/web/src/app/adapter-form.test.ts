@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { type ApiFetch, NetworkError } from "./host.ts";
-import { type SettingsAnswer, formRows, parseSettingsAnswer, removeConfirmed, tokenWarning, writesMode } from "./adapter-form.ts";
+import { type SettingsAnswer, codeText, fieldsLocked, formRows, parseSettingsAnswer, removeConfirmed, tokenWarning, writesMode } from "./adapter-form.ts";
 import { loadSettings, refreshQuietly, runAdapterAction, saveSettings } from "./adapter-api.ts";
 import { adaptersOn } from "./loader.ts";
 import { AdapterActions, AdapterForm, AdapterLinks, AdapterStatus } from "./views/AdapterSettings.tsx";
@@ -145,8 +145,9 @@ describe("secret field", () => {
     expect(html).toContain("Set");
     expect(html).toContain("Expires 2027-01-15");
     expect(html).not.toContain("hunter2-secret");
-    // The input for a new value starts empty.
-    expect(html).toMatch(/<input[^>]*type="password"(?![^>]*value=)[^>]*>/);
+    // The input for a new value starts empty, and is controlled by what was typed.
+    expect(html).toMatch(/<input[^>]*type="password"[^>]*value=""/);
+    expect(renderForm(a, { secrets: { token: "typed-here" } })).toMatch(/<input[^>]*type="password"[^>]*value="typed-here"/);
   });
 
   it("says when no token is set", () => {
@@ -318,16 +319,16 @@ describe("actions", () => {
     expect(removeConfirmed("Ninety ", "Ninety")).toBe(false);
     expect(removeConfirmed("", "")).toBe(false);
     const props = { answer: status({ state: "active" }), name: "Ninety", busy: false, onAction: noop, onRemovePreview: noop, onRemove: noop };
-    const closed = renderToStaticMarkup(createElement(AdapterActions, { ...props, remove: { typed: "nin", preview: { tasks: 12, lists: 2 }, unavailable: false }, onTyped: noop }));
+    const closed = renderToStaticMarkup(createElement(AdapterActions, { ...props, remove: { step: "preview", typed: "nin", preview: { tasks: 12, lists: 2 } }, confirmedDeletions: null, onTyped: noop }));
     expect(closed).toContain("12");
     expect(closed).toMatch(/disabled=""[^>]*>Remove Ninety/);
-    const open = renderToStaticMarkup(createElement(AdapterActions, { ...props, remove: { typed: "Ninety", preview: { tasks: 12, lists: 2 }, unavailable: false }, onTyped: noop }));
+    const open = renderToStaticMarkup(createElement(AdapterActions, { ...props, remove: { step: "preview", typed: "Ninety", preview: { tasks: 12, lists: 2 } }, confirmedDeletions: null, onTyped: noop }));
     expect(open).not.toMatch(/disabled=""[^>]*>Remove Ninety/);
   });
 
   it("confirm_deletions shows the pending count", () => {
     const html = renderToStaticMarkup(
-      createElement(AdapterActions, { answer: status({ state: "error", pending_deletions: 9 }), name: "Ninety", busy: false, onAction: noop, onRemovePreview: noop, onRemove: noop, remove: null, onTyped: noop }),
+      createElement(AdapterActions, { answer: status({ state: "error", pending_deletions: 9 }), name: "Ninety", busy: false, onAction: noop, onRemovePreview: noop, onRemove: noop, remove: null, confirmedDeletions: null, onTyped: noop }),
     );
     expect(html).toContain("9");
     expect(html).toContain("Confirm deletions");
@@ -473,5 +474,123 @@ describe("refreshing the server info", () => {
     expect(r.outcome).toEqual({ kind: "saved" });
     await expect(refreshQuietly(async () => Promise.reject(new Error("x")))).resolves.toBeUndefined();
     await expect(refreshQuietly(undefined)).resolves.toBeUndefined();
+  });
+});
+
+describe("accessibility", () => {
+  it("ties an error to its input, and a secret's label to its input", () => {
+    const html = renderForm(parsed(), { errors: { contact: "Enter an email address.", token: "Ninety refused this token." } });
+    expect(html).toMatch(/<input id="af-contact"[^>]*aria-describedby="af-contact-error"[^>]*aria-invalid="true"/);
+    expect(html).toContain('<span id="af-contact-error" class="field-error" role="alert">Enter an email address.</span>');
+    expect(html).toContain('<label for="af-token" class="field-label">API token</label>');
+    expect(html).toMatch(/<input id="af-token"[^>]*aria-describedby="af-token-help af-token-error"/);
+  });
+
+  it("keeps help text out of the label", () => {
+    const html = renderForm(parsed());
+    expect(html).not.toMatch(/<label[^>]*>[^<]*<span class="field-help"/);
+    expect(html).toContain('<span id="af-token-help" class="field-help">Paste it.</span>');
+  });
+});
+
+describe("writes lock", () => {
+  const withWrites = (writes: unknown, done: boolean) =>
+    parsed({ values: { ...(answer().values as object), writes }, status: { ...(answer().status as object), writes, dry_run_completed: done } });
+
+  it("disables choosing fields until a dry run has finished, with a hint", () => {
+    const html = renderForm(withWrites("dry_run", false));
+    expect(html).toMatch(/<input type="radio" disabled="" name="writes" value="fields"/);
+    expect(html).toContain("Run a dry run and let it finish before choosing fields.");
+  });
+
+  it("unlocks after the dry run, and for a saved field list", () => {
+    expect(renderForm(withWrites("dry_run", true))).not.toContain("before choosing fields");
+    const listed = renderForm(withWrites(["title"], false));
+    expect(listed).not.toContain("before choosing fields");
+    expect(listed).not.toMatch(/type="checkbox"[^>]*disabled/);
+  });
+
+  it("locks the field checkboxes in the same case", () => {
+    expect(fieldsLocked({ dry_run_completed: false, writes: "off" })).toBe(true);
+    expect(fieldsLocked({ dry_run_completed: true, writes: "dry_run" })).toBe(false);
+    expect(fieldsLocked({ dry_run_completed: false, writes: ["due"] })).toBe(false);
+  });
+});
+
+describe("codes", () => {
+  it("maps the adapter's stopped reasons to one sentence that says what to do", () => {
+    for (const code of ["deletions_held", "credential_revoked", "token_refused", "identity_unknown", "identity_mismatch", "exception"]) {
+      expect(codeText(code), code).toMatch(/\.$/);
+    }
+    expect(codeText("deletions_held")).toContain("Confirm deletions");
+    expect(codeText("something_new")).toBeNull();
+    expect(codeText("constructor")).toBeNull();
+  });
+
+  it("shows a known stopped reason as text and an unknown one raw", () => {
+    const view = (stopped: string) =>
+      renderToStaticMarkup(
+        createElement(AdapterStatus, {
+          answer: parsed({ status: { ...(answer().status as object), last_pass: { at: "2026-12-03T14:30:00.000Z", state: "error", stopped, errors: 0, blocked_lists: [] } } }),
+          name: "Ninety",
+          today: "2026-12-03",
+          timeZone: "UTC",
+          notice: null,
+          onReload: noop,
+        }),
+      );
+    expect(view("token_refused")).toContain("Paste a new token and save.");
+    expect(view("brand_new_code")).toContain("The last sync stopped: brand_new_code.");
+  });
+
+  it("maps action error codes, and shows an unknown one raw", async () => {
+    const r1 = await runAdapterAction(async () => json({ error: "identity_mismatch" }, 422), "ninety", "test_token");
+    expect(!r1.ok && r1.message).toContain("another user");
+    const r2 = await runAdapterAction(async () => json({ error: "ninety_rate_limited" }, 422), "ninety", "test_token");
+    expect(!r2.ok && r2.message).toBe("The request didn't go through (ninety_rate_limited).");
+  });
+});
+
+describe("the dry run list", () => {
+  it("shows the newest 20 and counts the rest", () => {
+    const planned = Array.from({ length: 25 }, (_, i) => ({ todo: `t-${i + 1}`, fields: ["title"], reason: "owner_edit", at: "2026-12-03T14:00:00.000Z" }));
+    const html = renderToStaticMarkup(
+      createElement(AdapterStatus, {
+        answer: parsed({ status: { ...(answer().status as object), writes: "dry_run", planned_writes: planned } }),
+        name: "Ninety",
+        today: "2026-12-03",
+        timeZone: "UTC",
+        notice: null,
+        onReload: noop,
+      }),
+    );
+    expect(html).toContain("25 changes");
+    expect(html).toContain("To-do t-25:");
+    expect(html).toContain("To-do t-6:");
+    expect(html).not.toContain("To-do t-5:");
+    expect(html).toContain("and 5 more");
+    expect(html.indexOf("To-do t-25:")).toBeLessThan(html.indexOf("To-do t-24:"));
+  });
+});
+
+describe("held deletions", () => {
+  it("hides Confirm deletions after it was confirmed, and says so", () => {
+    const a = parsed({ status: { ...(answer().status as object), state: "error", pending_deletions: 9 } });
+    const props = { answer: a, name: "Ninety", busy: false, onAction: noop, onRemovePreview: noop, onRemove: noop, remove: null, onTyped: noop };
+    const waiting = renderToStaticMarkup(createElement(AdapterActions, { ...props, confirmedDeletions: 9 }));
+    expect(waiting).not.toContain("Confirm deletions");
+    expect(waiting).toContain("Confirmed; deletions run at the next sync.");
+    expect(renderToStaticMarkup(createElement(AdapterActions, { ...props, confirmedDeletions: 4 }))).toContain("Confirm deletions");
+  });
+});
+
+describe("server-only removal", () => {
+  it("is labelled as removing from the server alone", () => {
+    const a = parsed();
+    const html = renderToStaticMarkup(
+      createElement(AdapterActions, { answer: a, name: "Ninety", busy: false, onAction: noop, onRemovePreview: noop, onRemove: noop, onTyped: noop, confirmedDeletions: null, remove: { step: "server_only", typed: "Ninety" } }),
+    );
+    expect(html).toContain("Remove Ninety from the server only");
+    expect(html).toContain("its tasks and lists stay");
   });
 });

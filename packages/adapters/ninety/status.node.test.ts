@@ -51,6 +51,17 @@ describe("status.pending_deletions", () => {
   });
 });
 
+describe("a corrupt meta value", () => {
+  it("reads as nothing held and never fails GET /settings", async () => {
+    const { h, a } = await fresh();
+    for (const bad of ["{not json", "[1,2]", '{"ids":[],"count":"3"}', "null", '{"ids":[],"count":-1}']) {
+      await h.store.putMeta("deletions:held", bad);
+      expect((await status(a)).pending_deletions, bad).toBeNull();
+    }
+    await h.handler.drain();
+  });
+});
+
 describe("status.last_pass.blocked_lists", () => {
   it("is empty after a clean pass and names the blocked list ids after a pass that refused one", async () => {
     const { h, n, a } = await fresh();

@@ -185,7 +185,14 @@ interface Pass {
 
 async function readPass(store: AdapterStore, key: string): Promise<Pass | null> {
   const raw = await store.getMeta(key);
-  return raw ? (JSON.parse(raw) as Pass) : null;
+  if (!raw) return null;
+  // A value that doesn't parse or isn't a pass reads as none: it must not fail the owner's GET /settings.
+  try {
+    const p = JSON.parse(raw) as Partial<Pass> | null;
+    return p && typeof p === "object" && Array.isArray(p.ids) && typeof p.count === "number" && Number.isInteger(p.count) && p.count >= 0 ? (p as Pass) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** "admin" or "member" once a deleted-to-do read has told, else null. */

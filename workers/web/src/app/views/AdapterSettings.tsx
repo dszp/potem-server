@@ -1,20 +1,47 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useReducer, useRef, useState } from "react";
 import type { ApiFetch, Host } from "../host.ts";
 import {
   type AdapterEntry,
   type FormRow,
   type ListRefValue,
   type SettingsAnswer,
+  PLANNED_SHOWN,
   STATE_LABELS,
+  codeText,
+  fieldsLocked,
   formatWhen,
   formRows,
-  removeAt,
   removeConfirmed,
-  setAt,
   tokenWarning,
 } from "../adapter-form.ts";
 import { loadAdapters, loadSettings, refreshQuietly, runAdapterAction, saveSettings } from "../adapter-api.ts";
+import {
+  type Notice,
+  type PageState,
+  type PlainAction,
+  type PollResult,
+  type PollState,
+  type RemoveFlow,
+  POLL_BASE_MS,
+  adoptAnswer,
+  afterAction,
+  afterPoll,
+  afterRemoveConfirm,
+  afterRemovePreview,
+  afterSave,
+  dropRow,
+  edit,
+  editSecret,
+  emptyPage,
+  isBusyState,
+  pollDelayMs,
+  pollStart,
+  refreshStatus,
+  tickReady,
+} from "../adapter-page.ts";
 import { RouteLink } from "./RouteLink.tsx";
+
+export type { Notice } from "../adapter-page.ts";
 
 const NEW_LIST = "__new__";
 
@@ -66,25 +93,48 @@ export interface FormProps {
   onSecret(fieldId: string, text: string): void;
 }
 
-function Help({ text }: { text?: string }) {
-  return text === undefined ? null : <span className="field-help">{text}</span>;
+const domId = (path: string) => `af-${path.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+
+/** The ids a field's help and error text carry, and the aria props that tie them to the control. */
+function describe(row: FormRow, p: FormProps) {
+  const id = domId(row.path);
+  const error = p.errors[row.path];
+  const ids = [row.help !== undefined ? `${id}-help` : null, error !== undefined ? `${id}-error` : null].filter((x) => x !== null);
+  return {
+    id,
+    aria: {
+      "aria-describedby": ids.length > 0 ? ids.join(" ") : undefined,
+      "aria-invalid": error !== undefined ? true : undefined,
+    },
+    notes: (
+      <>
+        {row.help !== undefined && (
+          <span id={`${id}-help`} className="field-help">
+            {row.help}
+          </span>
+        )}
+        {error !== undefined && (
+          <span id={`${id}-error`} className="field-error" role="alert">
+            {error}
+          </span>
+        )}
+      </>
+    ),
+  };
 }
 
-function FieldError({ text }: { text?: string }) {
-  return text === undefined ? null : (
-    <span className="field-error" role="alert">
-      {text}
-    </span>
-  );
-}
-
-function ListRefInput({ row, p, error }: { row: Extract<FormRow, { kind: "list_ref" }>; p: FormProps; error?: string }) {
+function ListRefInput({ row, p }: { row: Extract<FormRow, { kind: "list_ref" }>; p: FormProps }) {
+  const { id, aria, notes } = describe(row, p);
   const isNew = typeof row.value === "object" && row.value !== null;
   const selected = row.value === null ? "" : typeof row.value === "string" ? row.value : NEW_LIST;
   return (
-    <label className="field">
-      <span className="field-label">{row.label}</span>
+    <div className="field">
+      <label htmlFor={id} className="field-label">
+        {row.label}
+      </label>
       <select
+        id={id}
+        {...aria}
         value={selected}
         disabled={p.disabled}
         onChange={(e) => {
@@ -111,9 +161,8 @@ function ListRefInput({ row, p, error }: { row: Extract<FormRow, { kind: "list_r
           onChange={(e) => p.onValue(row.keys, { new: e.target.value } satisfies ListRefValue)}
         />
       )}
-      <Help text={row.help} />
-      <FieldError text={error} />
-    </label>
+      {notes}
+    </div>
   );
 }
 
@@ -146,13 +195,21 @@ function Rows({ rows, p }: { rows: FormRow[]; p: FormProps }) {
   );
 }
 
+function Label({ id, children }: { id: string; children: ReactNode }) {
+  return (
+    <label htmlFor={id} className="field-label">
+      {children}
+    </label>
+  );
+}
+
 function Row({ row, p }: { row: FormRow; p: FormProps }) {
-  const error = p.errors[row.path];
+  const { id, aria, notes } = describe(row, p);
   switch (row.kind) {
     case "secret":
       return (
         <div className="field">
-          <span className="field-label">{row.label}</span>
+          <Label id={id}>{row.label}</Label>
           <span className="secret-state">
             {row.set ? "Set" : "Not set"}
             {row.set && row.expires !== null ? `. Expires ${row.expires}` : ""}
@@ -161,32 +218,36 @@ function Row({ row, p }: { row: FormRow; p: FormProps }) {
             <span className="field-help">This can't be changed while the adapter is being removed.</span>
           ) : (
             <input
+              id={id}
+              {...aria}
               type="password"
               autoComplete="off"
-              aria-label={row.set ? `Replace ${row.label}` : row.label}
               placeholder={row.set ? "Paste a new token to replace it" : "Paste the token"}
+              value={p.secrets[row.id] ?? ""}
               disabled={p.disabled}
               onChange={(e) => p.onSecret(row.id, e.target.value)}
             />
           )}
-          <Help text={row.help} />
-          <FieldError text={error} />
+          {notes}
         </div>
       );
     case "boolean":
       return (
-        <label className="field field-inline">
-          <input type="checkbox" checked={row.value} disabled={p.disabled} onChange={(e) => p.onValue(row.keys, e.target.checked)} />
-          <span className="field-label">{row.label}</span>
-          <Help text={row.help} />
-          <FieldError text={error} />
-        </label>
+        <div className="field">
+          <div className="field-inline">
+            <input id={id} {...aria} type="checkbox" checked={row.value} disabled={p.disabled} onChange={(e) => p.onValue(row.keys, e.target.checked)} />
+            <Label id={id}>{row.label}</Label>
+          </div>
+          {notes}
+        </div>
       );
     case "number":
       return (
-        <label className="field">
-          <span className="field-label">{row.label}</span>
+        <div className="field">
+          <Label id={id}>{row.label}</Label>
           <input
+            id={id}
+            {...aria}
             type="number"
             value={row.value ?? ""}
             min={row.min}
@@ -194,52 +255,50 @@ function Row({ row, p }: { row: FormRow; p: FormProps }) {
             disabled={p.disabled}
             onChange={(e) => p.onValue(row.keys, e.target.value === "" ? null : Number(e.target.value))}
           />
-          <Help text={row.help} />
-          <FieldError text={error} />
-        </label>
+          {notes}
+        </div>
       );
     case "date":
       return (
-        <label className="field">
-          <span className="field-label">{row.label}</span>
-          <input type="date" value={row.value} disabled={p.disabled} onChange={(e) => p.onValue(row.keys, e.target.value === "" ? null : e.target.value)} />
-          <Help text={row.help} />
-          <FieldError text={error} />
-        </label>
+        <div className="field">
+          <Label id={id}>{row.label}</Label>
+          <input id={id} {...aria} type="date" value={row.value} disabled={p.disabled} onChange={(e) => p.onValue(row.keys, e.target.value === "" ? null : e.target.value)} />
+          {notes}
+        </div>
       );
     case "text":
       return (
-        <label className="field">
-          <span className="field-label">{row.label}</span>
-          <input type="text" value={row.value} disabled={p.disabled} onChange={(e) => p.onValue(row.keys, e.target.value)} />
-          <Help text={row.help} />
-          <FieldError text={error} />
-        </label>
+        <div className="field">
+          <Label id={id}>{row.label}</Label>
+          <input id={id} {...aria} type="text" value={row.value} disabled={p.disabled} onChange={(e) => p.onValue(row.keys, e.target.value)} />
+          {notes}
+        </div>
       );
     case "list_ref":
-      return <ListRefInput row={row} p={p} error={error} />;
+      return <ListRefInput row={row} p={p} />;
     case "choice":
       return (
-        <label className="field">
-          <span className="field-label">{row.label}</span>
-          <select value={row.value} disabled={p.disabled} onChange={(e) => p.onValue(row.keys, e.target.value)}>
+        <div className="field">
+          <Label id={id}>{row.label}</Label>
+          <select id={id} {...aria} value={row.value} disabled={p.disabled} onChange={(e) => p.onValue(row.keys, e.target.value)}>
             {row.options.map((o) => (
               <option key={o.value} value={o.value}>
                 {o.label}
               </option>
             ))}
           </select>
-          <Help text={row.help} />
-          <FieldError text={error} />
-        </label>
+          {notes}
+        </div>
       );
     case "multi_choice": {
       const hasModes = row.exclusive.length > 0;
       const fieldsOn = row.mode === "fields";
+      // Choosing fields waits for a finished dry run (the adapter refuses it otherwise).
+      const locked = hasModes && row.exclusive.some((o) => o.value === "dry_run") && fieldsLocked(p.answer.status);
       const toggle = (value: string, on: boolean) =>
         p.onValue(row.keys, on ? [...row.selected, value] : row.selected.filter((v) => v !== value));
       return (
-        <fieldset className="field" disabled={p.disabled}>
+        <fieldset className="field" disabled={p.disabled} id={id} {...aria}>
           <legend className="field-label">{row.label}</legend>
           {hasModes &&
             row.exclusive.map((o) => (
@@ -250,40 +309,43 @@ function Row({ row, p }: { row: FormRow; p: FormProps }) {
             ))}
           {hasModes && (
             <label className="field-inline">
-              <input type="radio" name={row.path} value="fields" checked={fieldsOn} onChange={() => p.onValue(row.keys, row.selected)} />
+              <input type="radio" name={row.path} value="fields" checked={fieldsOn} disabled={locked} onChange={() => p.onValue(row.keys, row.selected)} />
               <span>Fields</span>
             </label>
           )}
+          {locked && <span className="field-help">Run a dry run and let it finish before choosing fields.</span>}
           {(fieldsOn || !hasModes) &&
             row.options.map((o) => (
               <label key={o.value} className="field-inline">
-                <input type="checkbox" checked={row.selected.includes(o.value)} onChange={(e) => toggle(o.value, e.target.checked)} />
+                <input type="checkbox" checked={row.selected.includes(o.value)} disabled={locked} onChange={(e) => toggle(o.value, e.target.checked)} />
                 <span>{o.label}</span>
               </label>
             ))}
-          <Help text={row.help} />
-          <FieldError text={error} />
+          {notes}
         </fieldset>
       );
     }
     case "group":
       return (
-        <fieldset className="field-group">
+        <fieldset className="field-group" id={id} {...aria}>
           <legend>{row.label}</legend>
-          <Help text={row.help} />
+          {notes}
           <Rows rows={row.rows} p={p} />
         </fieldset>
       );
     case "repeat":
       return (
-        <fieldset className="field-group">
+        <fieldset className="field-group" id={id} {...aria}>
           <legend>{row.label}</legend>
-          <Help text={row.help} />
           {row.rows.map((r) => (
             <fieldset key={r.path} className="field-group field-row">
               <legend>{r.key}</legend>
               <Rows rows={r.rows} p={p} />
-              <FieldError text={p.errors[r.path]} />
+              {p.errors[r.path] !== undefined && (
+                <span className="field-error" role="alert">
+                  {p.errors[r.path]}
+                </span>
+              )}
               {p.onRemoveRow && (
                 <button type="button" className="text-button link" disabled={p.disabled} onClick={() => p.onRemoveRow?.(r.keys)}>
                   Remove {r.key}
@@ -292,7 +354,7 @@ function Row({ row, p }: { row: FormRow; p: FormProps }) {
             </fieldset>
           ))}
           <AddRow label={row.label} disabled={p.disabled} onAdd={(key) => p.onValue([...row.keys, key], {})} />
-          <FieldError text={error} />
+          {notes}
         </fieldset>
       );
   }
@@ -304,14 +366,16 @@ export function AdapterForm(p: FormProps) {
   return (
     <div className="adapter-form">
       <Rows rows={rows} p={p} />
-      <FieldError text={p.errors[""]} />
+      {p.errors[""] !== undefined && (
+        <span className="field-error" role="alert">
+          {p.errors[""]}
+        </span>
+      )}
     </div>
   );
 }
 
 // --- the status block ----------------------------------------------------------------
-
-export type Notice = { kind: "stale" } | { kind: "message"; tone: "ok" | "error"; text: string };
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
@@ -334,6 +398,8 @@ export function AdapterStatus({
   const warning = tokenWarning(s.token_expires, today);
   // The adapter reports ids only; the names are the server's own.
   const blocked = (s.last_pass?.blocked_lists ?? []).map((sid) => answer.list_choices.find((c) => c.sid === sid)?.name ?? sid);
+  const planned = s.planned_writes;
+  const stopped = s.last_pass?.stopped ?? null;
   return (
     <section className="adapter-status" aria-label={`${name} status`}>
       {notice?.kind === "stale" && (
@@ -355,30 +421,34 @@ export function AdapterStatus({
           ? "Not synced yet."
           : `Last sync: ${formatWhen(s.last_pass.at, timeZone)}${s.last_pass.errors > 0 ? `, ${plural(s.last_pass.errors, "error", "errors")}` : ""}.`}
       </p>
-      {s.last_pass?.stopped != null && <p>The last sync stopped early: {s.last_pass.stopped}.</p>}
+      {stopped !== null && <p>{codeText(stopped) ?? `The last sync stopped: ${stopped}.`}</p>}
       {s.role !== null && <p>Role: {s.role === "admin" ? "Admin" : "Member"}</p>}
       {blocked.length > 0 && (
         <div>
           <p>Lists not synced yet, because their links haven't all been read:</p>
           <ul>
-            {blocked.map((name, i) => (
-              <li key={i}>{name}</li>
+            {blocked.map((n, i) => (
+              <li key={i}>{n}</li>
             ))}
           </ul>
         </div>
       )}
       {warning !== null && <p className="field-error">{warning}</p>}
-      {s.planned_writes !== null && (
+      {planned !== null && (
         <div>
           <p>
-            Dry run: {plural(s.planned_writes.length, "change", "changes")} planned.
+            Dry run: {plural(planned.length, "change", "changes")} planned.
             {s.dry_run_completed ? " The dry run has finished." : ""}
           </p>
-          {s.planned_writes.length > 0 && (
+          {planned.length > 0 && (
             <ul>
-              {s.planned_writes.slice(0, 20).map((w, i) => (
-                <li key={i}>{`To-do ${w.todo}: ${w.fields.join(", ")} (${w.reason === "owner_deleted" ? "deleted in Potem" : "edited in Potem"})`}</li>
-              ))}
+              {planned
+                .slice(-PLANNED_SHOWN)
+                .reverse()
+                .map((w, i) => (
+                  <li key={i}>{`To-do ${w.todo}: ${w.fields.join(", ")} (${w.reason === "owner_deleted" ? "deleted in Potem" : "edited in Potem"})`}</li>
+                ))}
+              {planned.length > PLANNED_SHOWN && <li>{`and ${planned.length - PLANNED_SHOWN} more`}</li>}
             </ul>
           )}
         </div>
@@ -394,19 +464,12 @@ export function AdapterStatus({
 
 // --- the actions ---------------------------------------------------------------------
 
-export interface RemoveState {
-  typed: string;
-  /** What removal would delete; null when the adapter couldn't say. */
-  preview: { tasks: number; lists: number } | null;
-  /** The adapter didn't answer: only the server's copy can be removed. */
-  unavailable: boolean;
-}
-
 export function AdapterActions({
   answer,
   name,
   busy,
   remove,
+  confirmedDeletions,
   onAction,
   onRemovePreview,
   onTyped,
@@ -415,8 +478,10 @@ export function AdapterActions({
   answer: SettingsAnswer;
   name: string;
   busy: boolean;
-  remove: RemoveState | null;
-  onAction(action: "enable" | "pause" | "resume" | "test_token" | "confirm_deletions"): void;
+  remove: RemoveFlow | null;
+  /** The held count the owner already confirmed; the button waits for the count to change. */
+  confirmedDeletions: number | null;
+  onAction(action: PlainAction): void;
   onRemovePreview(): void;
   onTyped(text: string): void;
   onRemove(): void;
@@ -424,6 +489,7 @@ export function AdapterActions({
   const s = answer.status;
   if (s.state === "removing") return null;
   const tokenSet = typeof answer.values.token === "object" && answer.values.token !== null && (answer.values.token as { set?: unknown }).set === true;
+  const awaiting = s.pending_deletions > 0 && s.pending_deletions === confirmedDeletions;
   return (
     <section className="adapter-actions" aria-label={`${name} actions`}>
       <div className="adapter-buttons">
@@ -450,12 +516,14 @@ export function AdapterActions({
       </div>
       {s.pending_deletions > 0 && (
         <div className="adapter-hold">
-          <p>
-            {plural(s.pending_deletions, "deletion is", "deletions are")} on hold until you confirm.
-          </p>
-          <button type="button" disabled={busy} onClick={() => onAction("confirm_deletions")}>
-            Confirm deletions
-          </button>
+          <p>{plural(s.pending_deletions, "deletion is", "deletions are")} on hold until you confirm.</p>
+          {awaiting ? (
+            <p>Confirmed; deletions run at the next sync.</p>
+          ) : (
+            <button type="button" disabled={busy} onClick={() => onAction("confirm_deletions")}>
+              Confirm deletions
+            </button>
+          )}
         </div>
       )}
       {remove === null ? (
@@ -464,21 +532,23 @@ export function AdapterActions({
         </button>
       ) : (
         <div className="adapter-remove">
-          {remove.preview !== null ? (
+          {remove.step === "preview" ? (
             <p>
               Removing {name} deletes {plural(remove.preview.tasks, "task", "tasks")} and {plural(remove.preview.lists, "list", "lists")} it created.
             </p>
           ) : (
             <p>
-              {name} isn't answering. You can remove it from the server only: its tasks and lists stay.
+              {name} isn't answering. You can remove it from the server only: its tasks and lists stay, and its own copy of its settings isn't cleared.
             </p>
           )}
-          <label className="field">
-            <span className="field-label">Type {name} to confirm</span>
-            <input type="text" value={remove.typed} autoComplete="off" onChange={(e) => onTyped(e.target.value)} />
-          </label>
+          <div className="field">
+            <label htmlFor="adapter-remove-name" className="field-label">
+              Type {name} to confirm
+            </label>
+            <input id="adapter-remove-name" type="text" value={remove.typed} autoComplete="off" onChange={(e) => onTyped(e.target.value)} />
+          </div>
           <button type="button" className="danger" disabled={busy || !removeConfirmed(remove.typed, name)} onClick={onRemove}>
-            Remove {name}
+            {remove.step === "preview" ? `Remove ${name}` : `Remove ${name} from the server only`}
           </button>
         </div>
       )}
@@ -488,7 +558,7 @@ export function AdapterActions({
 
 // --- the page ------------------------------------------------------------------------
 
-const POLL_MS = 10_000;
+type Load = { status: "loading" } | { status: "error"; message: string } | { status: "ready" };
 
 export function AdapterSettings({
   id,
@@ -508,158 +578,186 @@ export function AdapterSettings({
   timeZone: string;
   onBack(): void;
 }) {
-  const [load, setLoad] = useState<{ status: "loading" } | { status: "error"; message: string } | { status: "ready"; answer: SettingsAnswer }>({ status: "loading" });
+  const [load, setLoad] = useState<Load>({ status: "loading" });
   const [name, setName] = useState(id);
-  const [values, setValues] = useState<Record<string, unknown>>({});
-  const [secrets, setSecrets] = useState<Record<string, string>>({});
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const [notice, setNotice] = useState<Notice | null>(null);
+  // The page's state moves through the pure functions of adapter-page.ts.
+  const [page, update] = useReducer((s: PageState, f: (s: PageState) => PageState) => f(s), emptyPage);
   const [working, setWorking] = useState(false);
-  const [remove, setRemove] = useState<RemoveState | null>(null);
+  const [remove, setRemove] = useState<RemoveFlow | null>(null);
+  const [poll, setPoll] = useState<PollState>(pollStart);
   const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
+  const workingRef = useRef(false);
+  const stateRef = useRef<string>("off");
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const setBusy = (b: boolean) => {
+    workingRef.current = b;
+    setWorking(b);
+  };
 
   // The adapter reports its synced fields after the save or action answered,
   // so the read made then can be early: read again when the page closes.
   const refreshRef = useRef(refreshInfo);
   refreshRef.current = refreshInfo;
-  useEffect(() => () => void refreshQuietly(refreshRef.current), []);
-
-  const adopt = useCallback((answer: SettingsAnswer) => {
-    setLoad({ status: "ready", answer });
-    setValues(answer.values);
-    setSecrets({});
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      void refreshQuietly(refreshRef.current);
+    };
   }, []);
 
-  const reload = useCallback(async () => {
+  const answer = page.answer;
+  stateRef.current = answer?.status.state ?? "off";
+
+  /** The first load, and the owner's reload: the whole answer becomes the form. */
+  const loadForm = useCallback(async () => {
     const r = await loadSettings(api, id);
     if (!mounted.current) return;
     if (r.ok) {
-      adopt(r.answer);
-      setErrors({});
+      update((s) => ({ ...adoptAnswer(s, r.answer), notice: null }));
+      setLoad({ status: "ready" });
     } else setLoad((cur) => (cur.status === "ready" ? cur : { status: "error", message: r.message }));
-    return r;
-  }, [api, id, adopt]);
+  }, [api, id]);
+
+  /** After an action: the status and key follow, the form stays as the owner left it. */
+  const reloadStatus = useCallback(async () => {
+    const r = await loadSettings(api, id);
+    if (mounted.current && r.ok) update((s) => refreshStatus(s, r.answer));
+  }, [api, id]);
 
   useEffect(() => {
     setLoad({ status: "loading" });
-    setNotice(null);
     setRemove(null);
-    void reload();
+    setPoll(pollStart);
+    void loadForm();
     void loadAdapters(api).then((r) => {
       if (!mounted.current || !r.ok) return;
       const entry = r.adapters.find((a) => a.id === id);
       if (entry) setName(entry.name);
     });
-  }, [api, id, reload]);
+  }, [api, id, loadForm]);
 
-  // While the adapter starts or removes itself, its status moves without the owner doing anything.
-  const state = load.status === "ready" ? load.answer.status.state : null;
+  // While the adapter starts or removes itself its status moves without the
+  // owner. One read at a time, spaced by its own delay (backing off after
+  // failures), stopping when the state settles, the adapter is gone or reads keep failing.
+  const polling = isBusyState(answer?.status.state ?? null) && poll.stopped === null;
   useEffect(() => {
-    if (state !== "enabling" && state !== "removing") return;
-    const t = setInterval(() => void reload(), POLL_MS);
-    return () => clearInterval(t);
-  }, [state, reload]);
+    if (!polling) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+    let ps = poll;
+    let cancelled = false;
+    const schedule = () => {
+      if (!cancelled) timer = setTimeout(() => void tick(), pollDelayMs(ps.failures));
+    };
+    const read = async (): Promise<PollResult> => {
+      const r = await loadSettings(api, id);
+      if (r.ok) return { kind: "ok", answer: r.answer };
+      if (r.status === 404) return { kind: "gone" };
+      // A read that failed another way may be an adapter the server has already forgotten.
+      const list = await loadAdapters(api);
+      return list.ok && !list.adapters.some((a) => a.id === id) ? { kind: "gone" } : { kind: "error" };
+    };
+    const tick = async () => {
+      if (!tickReady(inFlight, workingRef.current)) return schedule();
+      inFlight = true;
+      try {
+        const result = await read();
+        if (cancelled || !mounted.current) return;
+        const next = afterPoll(ps, stateRef.current, result, name);
+        ps = next.poll;
+        setPoll(next.poll);
+        const fresh = next.refresh;
+        if (fresh) update((s) => refreshStatus(s, fresh));
+        const notice = next.notice;
+        if (notice) update((s) => ({ ...s, notice }));
+        if (next.poll.stopped === null) schedule();
+      } finally {
+        inFlight = false;
+      }
+    };
+    timer = setTimeout(() => void tick(), POLL_BASE_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // `poll` is read once per effect run: the loop keeps its own copy.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [polling, api, id, name]);
 
-  if (load.status === "loading") return <main className="list-pane adapter-pane"><p className="status-page">Loading…</p></main>;
-  if (load.status === "error") {
+  if (load.status === "loading") {
+    return (
+      <main className="list-pane adapter-pane">
+        <p className="status-page">Loading…</p>
+      </main>
+    );
+  }
+  if (load.status === "error" || answer === null) {
     return (
       <main className="list-pane adapter-pane">
         <button type="button" className="text-button link" onClick={onBack}>
           Back
         </button>
-        <p role="alert">{load.message}</p>
-        <button type="button" onClick={() => void reload()}>
+        <p role="alert">{load.status === "error" ? load.message : "The settings couldn't be read."}</p>
+        <button type="button" onClick={() => void loadForm()}>
           Try again
         </button>
       </main>
     );
   }
 
-  const answer = load.answer;
   const locked = answer.status.state === "removing";
-  const say = (tone: "ok" | "error", text: string) => setNotice({ kind: "message", tone, text });
-
-  const save = async () => {
-    setWorking(true);
-    setNotice(null);
-    setErrors({});
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true);
     try {
-      const r = await saveSettings({ api, sealSecret, refreshInfo }, id, answer, values, secrets);
-      if (!mounted.current) return;
-      const o = r.outcome;
-      if (r.answer) adopt(r.answer);
-      if (o.kind === "saved") say("ok", "Saved.");
-      else if (o.kind === "field_errors") {
-        setErrors(o.errors);
-        say("error", "Fix the marked fields and save again.");
-      } else if (o.kind === "stale") setNotice({ kind: "stale" });
-      else say("error", r.answer ? `${o.message} The settings below are what the adapter holds now.` : o.message);
+      await f();
     } finally {
-      if (mounted.current) setWorking(false);
+      if (mounted.current) setBusy(false);
     }
   };
 
-  const act = async (action: "enable" | "pause" | "resume" | "test_token" | "confirm_deletions") => {
-    setWorking(true);
-    setNotice(null);
-    try {
+  const save = () =>
+    run(async () => {
+      update((s) => ({ ...s, notice: null, errors: {} }));
+      const r = await saveSettings({ api, sealSecret, refreshInfo }, id, answer, page.values, page.secrets);
+      if (mounted.current) update((s) => afterSave(s, r));
+    });
+
+  const act = (action: PlainAction) =>
+    run(async () => {
+      update((s) => ({ ...s, notice: null }));
       const body = action === "confirm_deletions" ? { count: answer.status.pending_deletions } : undefined;
       const r = await runAdapterAction(api, id, action, body, refreshInfo);
       if (!mounted.current) return;
-      if (!r.ok) {
-        // A refused count carries the current one.
-        say("error", r.message);
-      } else if (action === "test_token") {
-        const teams = typeof (r.body as { teams?: unknown } | null)?.teams === "number" ? (r.body as { teams: number }).teams : null;
-        say("ok", teams === null ? "The token works." : `The token works. ${plural(teams, "team", "teams")} found.`);
-      } else {
-        say("ok", ACTION_DONE[action]);
-      }
-      await reload();
-    } finally {
-      if (mounted.current) setWorking(false);
-    }
-  };
+      update((s) => afterAction(s, action, r));
+      await reloadStatus();
+      // A new enable or removal starts watching again.
+      setPoll(pollStart);
+    });
 
-  const previewRemove = async () => {
-    setWorking(true);
-    setNotice(null);
-    try {
-      const r = await runAdapterAction(api, id, "remove");
+  const previewRemove = () =>
+    run(async () => {
+      update((s) => ({ ...s, notice: null }));
+      const r = afterRemovePreview(await runAdapterAction(api, id, "remove"));
       if (!mounted.current) return;
-      const p = r.ok ? (r.body as { preview?: { tasks?: unknown; lists?: unknown } } | null)?.preview : undefined;
-      if (r.ok && p && typeof p.tasks === "number" && typeof p.lists === "number") setRemove({ typed: "", preview: { tasks: p.tasks, lists: p.lists }, unavailable: false });
-      else if (!r.ok && (r.reason === "unavailable" || r.reason === "bad_answer")) setRemove({ typed: "", preview: null, unavailable: true });
-      else say("error", r.ok ? "The adapter sent an answer Potem couldn't read." : r.message);
-    } finally {
-      if (mounted.current) setWorking(false);
-    }
-  };
+      setRemove(r.flow);
+      const notice = r.notice;
+      if (notice) update((s) => ({ ...s, notice }));
+    });
 
-  const confirmRemove = async () => {
-    if (remove === null) return;
-    setWorking(true);
-    try {
-      const r = await runAdapterAction(api, id, "remove", { confirm: remove.typed }, refreshInfo);
+  const confirmRemove = () =>
+    run(async () => {
+      if (remove === null) return;
+      const r = afterRemoveConfirm(remove, await runAdapterAction(api, id, "remove", { confirm: remove.typed }, refreshInfo), name);
       if (!mounted.current) return;
-      if (!r.ok) {
-        say("error", r.message);
-      } else {
-        const serverOnly = (r.body as { removed?: unknown } | null)?.removed === "server_only";
-        say("ok", serverOnly ? `${name} was removed from the server. Its tasks and lists stay.` : `Removing ${name}. Its tasks and lists are being deleted.`);
-        setRemove(null);
+      setRemove(r.flow);
+      update((s) => ({ ...s, notice: r.notice }));
+      if (r.done) {
+        await reloadStatus();
+        setPoll(pollStart);
       }
-      await reload();
-    } finally {
-      if (mounted.current) setWorking(false);
-    }
-  };
+    });
 
   return (
     <main className="list-pane adapter-pane">
@@ -669,16 +767,16 @@ export function AdapterSettings({
         </button>
         <h1>{name}</h1>
       </header>
-      <AdapterStatus answer={answer} name={name} today={today} timeZone={timeZone} notice={notice} onReload={() => void reload().then(() => setNotice(null))} />
+      <AdapterStatus answer={answer} name={name} today={today} timeZone={timeZone} notice={page.notice} onReload={() => void loadForm()} />
       <AdapterForm
         answer={answer}
-        values={values}
-        secrets={secrets}
-        errors={errors}
+        values={page.values}
+        secrets={page.secrets}
+        errors={page.errors}
         disabled={locked || working}
-        onValue={(keys, v) => setValues((cur) => setAt(cur, keys, v))}
-        onRemoveRow={(keys) => setValues((cur) => removeAt(cur, keys))}
-        onSecret={(field, text) => setSecrets((cur) => ({ ...cur, [field]: text }))}
+        onValue={(keys, v) => update((s) => edit(s, keys, v))}
+        onRemoveRow={(keys) => update((s) => dropRow(s, keys))}
+        onSecret={(field, text) => update((s) => editSecret(s, field, text))}
       />
       {!locked && (
         <button type="button" className="primary" disabled={working} onClick={() => void save()}>
@@ -690,6 +788,7 @@ export function AdapterSettings({
         name={name}
         busy={working}
         remove={remove}
+        confirmedDeletions={page.confirmedDeletions}
         onAction={(a) => void act(a)}
         onRemovePreview={() => void previewRemove()}
         onTyped={(typed) => setRemove((cur) => (cur === null ? cur : { ...cur, typed }))}
@@ -698,11 +797,3 @@ export function AdapterSettings({
     </main>
   );
 }
-
-const ACTION_DONE: Record<"enable" | "pause" | "resume" | "test_token" | "confirm_deletions", string> = {
-  enable: "Starting. The first sync runs shortly.",
-  pause: "Paused.",
-  resume: "Resumed.",
-  test_token: "The token works.",
-  confirm_deletions: "Confirmed. The deletions run at the next sync.",
-};

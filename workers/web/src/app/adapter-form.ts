@@ -336,3 +336,28 @@ export const STATE_LABELS: Record<string, string> = {
   error: "Needs attention",
   removing: "Being removed",
 };
+
+/** Whether choosing write fields has to wait: no dry run has finished and none is saved. */
+export function fieldsLocked(status: Pick<AdapterStatusInfo, "dry_run_completed" | "writes">): boolean {
+  return !status.dry_run_completed && !Array.isArray(status.writes);
+}
+
+const CODE_TEXT: Record<string, string> = {
+  deletions_held: "Deletions are on hold. Check the count, then choose Confirm deletions.",
+  credential_revoked: "The server no longer accepts this adapter's credential. Choose Enable to give it a new one.",
+  token_refused: "The service refused the saved token. Paste a new token and save.",
+  identity_unknown: "No user has the sign-in email. Check the email and save.",
+  identity_mismatch: "The token belongs to another user than the sign-in email. Paste that user's token, or fix the email, and save.",
+  identity_unavailable: "The service didn't answer the identity check. Try saving again.",
+  exception: "The last sync failed unexpectedly. It runs again at the next sync.",
+  token_missing: "No token is saved. Paste one and save first.",
+  confirmation_mismatch: "That doesn't match. Check the name or count and try again.",
+};
+
+/** One sentence saying what to do about a code the adapter reports, or null for a code not known here. */
+export function codeText(code: string): string | null {
+  return Object.hasOwn(CODE_TEXT, code) ? CODE_TEXT[code] : null;
+}
+
+/** How many of the dry run's records the status block lists. */
+export const PLANNED_SHOWN = 20;

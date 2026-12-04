@@ -13,6 +13,7 @@ import { type ApiFetch, NetworkError, SignedOutError } from "./host.ts";
 import {
   type AdapterEntry,
   type SettingsAnswer,
+  codeText,
   parseAdapters,
   parseSettingsAnswer,
   secretFieldIds,
@@ -35,9 +36,6 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const BUSY = "The adapter is busy. Try again shortly.";
 
 const CODE_MESSAGES: Record<string, string> = {
-  confirmation_mismatch: "That doesn't match. Check the name or count and try again.",
-  token_missing: "No token is saved. Paste one and save first.",
-  token_refused: "The service refused the saved token. Paste a new one.",
   unknown_action: "The adapter doesn't know that action.",
   bad_json: "The adapter couldn't read the request.",
   adapter_forbidden: "This account can't change adapter settings.",
@@ -58,9 +56,11 @@ export function failureOf(status: number, body: unknown): Failure {
   }
   if (status === 503) return fail("unavailable", "The adapter isn't answering. Try again shortly.");
   if (status === 502) return fail("bad_answer", "The adapter sent an answer Potem couldn't read.");
-  if (error !== null && CODE_MESSAGES[error] !== undefined) return fail("refused", CODE_MESSAGES[error]);
+  const known = error === null ? null : (codeText(error) ?? (Object.hasOwn(CODE_MESSAGES, error) ? CODE_MESSAGES[error] : null));
+  if (known !== null) return fail("refused", known);
   if (status === 404) return fail("other", "The server doesn't know this adapter.");
-  return fail("other", "The request didn't go through.");
+  // A code nobody here knows is shown as it came.
+  return fail("other", error === null ? "The request didn't go through." : `The request didn't go through (${error}).`);
 }
 
 const noConnection = (): Failure => ({ ok: false, reason: "network", message: "No connection. Check it and try again.", status: null, body: null });
