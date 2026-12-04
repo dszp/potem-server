@@ -3,7 +3,7 @@ import { bodyText } from "../../sync/plain-text.ts";
 import type { MirrorStore, MirrorTask } from "../../sync/store.ts";
 import type { Edits } from "../edits.ts";
 import { dateLabel, instantLabel, plainLinks, splitListName } from "../model.ts";
-import type { Route } from "../route.ts";
+import type { TaskRoute as Route } from "../route.ts";
 import { useStoreKey } from "../use-store.ts";
 import {
   BellIcon,

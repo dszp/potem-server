@@ -26,7 +26,9 @@
 import { toBase64Url } from "../base64url";
 import { openSecret, type KeyPair, type SealedSecret } from "../seal";
 import { acceptToken, rememberIdentity, type Identity, type IdentityError } from "./identity";
+import { heldDeletions, readRole } from "./gone";
 import { ADAPTER } from "./ids";
+import { plannedRecords } from "./outbound";
 import {
   dryRunCompleted,
   localState,
@@ -89,7 +91,11 @@ interface LastPass {
   state: string;
   stopped: string | null;
   errors: number;
+  // Scope list ids the pass refused to sync (inbound.ts). No reason is kept: the apps resolve names.
+  blocked_lists: string[];
 }
+
+const withBlocked = (p: Partial<LastPass> & Omit<LastPass, "blocked_lists">): LastPass => ({ ...p, blocked_lists: p.blocked_lists ?? [] });
 
 // Whether a PUT /settings body holds a sealed token; unreadable counts as no.
 function carriesToken(text: string): boolean {
@@ -201,8 +207,12 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       writes: settings.writes,
       dry_run_completed: await dryRunCompleted(store),
       token_expires: settings.token_expires,
-      last_pass: raw ? (JSON.parse(raw) as LastPass) : null,
+      // A pass stored before blocked_lists existed has none.
+      last_pass: raw ? withBlocked(JSON.parse(raw) as Partial<LastPass> & Omit<LastPass, "blocked_lists">) : null,
       removal: await removalProgress(store),
+      role: await readRole(store),
+      pending_deletions: await heldDeletions(store),
+      planned_writes: settings.writes === "dry_run" ? await plannedRecords(store) : null,
     };
     return answer(200, {
       schema: settingsSchema(),
@@ -307,10 +317,10 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
   // --- the tick -------------------------------------------------------------------
 
   async function pass(d: AdapterDeps, now: Date): Promise<void> {
-    let last: LastPass = { at: now.toISOString(), state: "error", stopped: "exception", errors: 0 };
+    let last: LastPass = { at: now.toISOString(), state: "error", stopped: "exception", errors: 0, blocked_lists: [] };
     try {
       const r = await syncPass(d);
-      last = { at: now.toISOString(), state: r.state, stopped: r.stopped ?? null, errors: (r.inbound?.errors.length ?? 0) + (r.outbound?.errors.length ?? 0) };
+      last = { at: now.toISOString(), state: r.state, stopped: r.stopped ?? null, errors: (r.inbound?.errors.length ?? 0) + (r.outbound?.errors.length ?? 0), blocked_lists: r.inbound?.blocked_lists ?? [] };
     } finally {
       await store.putMeta(LAST_PASS_META, JSON.stringify(last));
     }

@@ -5,16 +5,22 @@
 //   /smart/<smart list>        a smart list (SmartList in core's feed types)
 //   /list/<id>                 one list
 //   ?task=<id>                 on any of the above: the task open in the detail pane
+//   /settings/adapters/<id>    an adapter's settings (no ?task)
 //   /search?q=<text>[&all=1][&done=0][&task=<id>]
 //                              search; all=1 asks the server too, done=0 leaves out
 //                              completed tasks, ?task is the task open in the detail pane
 
 import type { SmartList } from "../sync/feed.ts";
 
-export type Route =
+/** A route that shows tasks, and can open one in the detail pane. */
+export type TaskRoute =
   | { view: "smart"; list: SmartList; task?: string }
   | { view: "list"; id: string; task?: string }
   | { view: "search"; q: string; all: boolean; includeCompleted: boolean; task?: string };
+export type Route = TaskRoute | { view: "adapter"; id: string };
+
+// The adapter ids the server accepts (packages/core/adapters/registry.ts ADAPTER_ID_PATTERN).
+const ADAPTER_ID = /^[a-z][a-z0-9_]{1,31}$/;
 
 // The id shape the BFF allowlists (workers/web/src/bff/api.ts).
 export const ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -38,13 +44,17 @@ export function parseRoute(url: URL): Route | null {
   } else if (url.pathname === "/") base = { view: "smart", list: "my_day" };
   else if (parts.length === 2 && parts[0] === "smart" && isSmartList(parts[1])) base = { view: "smart", list: parts[1] };
   else if (parts.length === 2 && parts[0] === "list" && ID.test(parts[1])) base = { view: "list", id: parts[1] };
-  else return null;
+  else if (parts.length === 3 && parts[0] === "settings" && parts[1] === "adapters" && ADAPTER_ID.test(parts[2])) {
+    // No task opens beside it: a ?task here is not a route.
+    return url.searchParams.has("task") ? null : { view: "adapter", id: parts[2] };
+  } else return null;
   const task = url.searchParams.get("task");
   if (task === null) return base;
   return ID.test(task) ? { ...base, task } : null;
 }
 
 export function formatRoute(route: Route): string {
+  if (route.view === "adapter") return `/settings/adapters/${route.id}`;
   if (route.view === "search") {
     const q = new URLSearchParams({ q: route.q });
     if (route.all) q.set("all", "1");

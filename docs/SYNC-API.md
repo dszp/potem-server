@@ -1338,9 +1338,37 @@ adapter's `values` can confirm lists the owner chose and can never add another.
 The app reloads the form with this `GET` after any 503, so the scope is right by the time
 the owner sees it. A `GET` with no unfinished `PUT` changes nothing.
 
+The rest of the answer is the adapter's own: `values`, `public_key`, `rev` and `status`.
+`public_key` is the key a secret is sealed to (base64url, uncompressed P-256), or `null`
+while the adapter is removing; the app then offers no secret input. `rev` is the settings
+revision the form was read at. A secret field in `values` is `{ "set": boolean,
+"expires": "YYYY-MM-DD" | null }` and never holds the secret.
+
+**The Ninety adapter's `status`.** An adapter chooses its own `status`; the apps show the
+fields below and ignore the rest.
+
+| Field | Value |
+| --- | --- |
+| `state` | One of the states above. |
+| `writes` | `"off"`, `"dry_run"` or a list of field names. |
+| `dry_run_completed` | `true` once a dry run has finished a full pass since `writes` last changed. |
+| `token_expires` | `YYYY-MM-DD`, or `null` when none is set. |
+| `last_pass` | `null` before the first sync pass. Otherwise `{ "at", "state", "stopped", "errors", "blocked_lists" }`: `at` an ISO time, `stopped` a reason code or `null`, `errors` a count, `blocked_lists` the list `sid`s the pass refused to sync because their links aren't all read yet (`[]` when none; also `[]` for a report saved before the field existed). No reason is given per list: an app shows the name from `list_choices`. |
+| `removal` | `null`, or `{ "done", "total" }` while the adapter is removing. |
+| `role` | `"admin"` or `"member"` once the adapter has learned it from Ninety, else `null`. |
+| `pending_deletions` | The count of deletions held for `confirm_deletions`, or `null` when none is held. |
+| `planned_writes` | `null` unless `writes` is `"dry_run"`. Otherwise the dry run's last 50 records, oldest first, each `{ "todo", "fields", "reason", "at" }`: `todo` a Ninety to-do id, `fields` field names, `reason` `"owner_edit"` or `"owner_deleted"`, `at` an ISO time. Never a title or text. |
+
+`stopped` is one of `credential_revoked`, `token_refused`, `identity_unknown`,
+`identity_mismatch`, `deletions_held` or `exception`. An app shows a code it doesn't know as it came.
+
 #### `PUT /api/v1/adapters/{id}/settings`
 
-The body is `{ "values": … }`, laid out as the form. Each `list_ref` value is a list
+The body is `{ "rev", "values", "sealed_secrets"? }`. `rev` is the `rev` of the `GET` the
+form was loaded with; a different one is 409 `stale_settings`. `values` is laid out as the
+form, without its secret fields. `sealed_secrets` maps a secret field's id to the sealed
+envelope `{ "v": 1, "epk", "nonce", "ct" }`, sealed at that `rev`; the server doesn't read
+it. The answer is `{ "rev" }`, the new revision, and the app reads the form again. Each `list_ref` value is a list
 `sid` from `list_choices`, `{ "new": "<name>" }` for a list the adapter will create, or
 `null` for none. The server checks these values before it calls the adapter:
 

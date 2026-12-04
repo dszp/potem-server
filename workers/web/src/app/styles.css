@@ -957,3 +957,29 @@ dialog.name-prompt .confirm-buttons { margin-top: 16px; }
 .source-comments li { padding: 8px 0; border-top: 1px solid var(--separator); }
 .comment-head { margin: 0 0 2px; }
 .comment-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ------------------------------------------------- adapter settings */
+
+.adapter-links { display: flex; flex-direction: column; padding-top: 4px; }
+.adapter-link { color: var(--accent-default); font-size: 13px; padding: 4px 0; text-decoration: none; }
+.adapter-link[aria-current="page"] { font-weight: 600; }
+.adapter-pane { overflow-y: auto; padding: 16px 20px 40px; max-width: 720px; }
+.adapter-head { display: flex; align-items: center; gap: 12px; }
+.adapter-head h1 { margin: 0; font-size: 20px; }
+.adapter-status, .adapter-actions { margin: 12px 0; }
+.adapter-status p { margin: 4px 0; }
+.adapter-form { display: flex; flex-direction: column; gap: 12px; margin: 16px 0; }
+.adapter-form .field { display: flex; flex-direction: column; gap: 4px; border: 0; padding: 0; margin: 0; }
+.adapter-form .field-label { font-weight: 600; }
+.adapter-form .field-inline { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.adapter-form .field-help { color: var(--text-2); font-size: 13px; }
+.adapter-form .field-group { border: 1px solid var(--separator); border-radius: 8px; padding: 8px 12px; display: flex; flex-direction: column; gap: 12px; }
+.adapter-form .field-add { display: flex; gap: 8px; }
+.adapter-form input[type="text"], .adapter-form input[type="number"], .adapter-form input[type="date"],
+.adapter-form input[type="password"], .adapter-form select { font: inherit; padding: 4px 6px; max-width: 360px; }
+.field-error { color: var(--overdue); font-size: 13px; }
+.secret-state { color: var(--text-2); }
+.adapter-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.adapter-remove { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.adapter-remove .danger { align-self: flex-start; background: var(--overdue); border-color: var(--overdue); color: var(--on-accent); }
+.adapter-hold { margin: 8px 0; }
