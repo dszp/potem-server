@@ -270,7 +270,7 @@ describe("createStart", () => {
 
 describe("a start from saved data, end to end", () => {
   const list = (id: string): FeedChange => ({ kind: "list", id, seq: 1, deleted: false, data: { name: id } as never });
-  const page = (changes: FeedChange[], cursor: string): FeedPage => ({ cursor, has_more: false, changes, backfill: { remaining: 0 } });
+  const page = (changes: FeedChange[], cursor: string): FeedPage => ({ cursor, has_more: false, changes, backfill: { remaining: 0, failing: 0 } });
   const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 
   function server() {
@@ -607,7 +607,7 @@ describe("reconnect", () => {
     const api: ApiFetch = async (path) => {
       if (failing) return json({}, 503);
       if (path === "sync/info") return json({ server_id: "s", timezone: "UTC", capabilities: {} });
-      return json({ cursor: "1", has_more: false, changes: [list("a")], backfill: { remaining: 0 } });
+      return json({ cursor: "1", has_more: false, changes: [list("a")], backfill: { remaining: 0, failing: 0 } });
     };
     const store = new MirrorStore();
     const loader = createLoader(api, store, { signedOut: false }, memoryStorage()); // a first session: nothing saved

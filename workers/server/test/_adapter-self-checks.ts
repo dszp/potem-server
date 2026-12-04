@@ -80,17 +80,19 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
     await index.setAdapterState("example", { state: "active", synced_fields: ["title", "due"] });
     const res = await asAdapter("/adapter/self");
     const body = (await res.json()) as Record<string, unknown>;
-    const page = (await (await asAdapter("/sync/changes")).json()) as { backfill: { remaining: number } };
+    const page = (await (await asAdapter("/sync/changes")).json()) as { backfill: { remaining: number; failing: number } };
     const info = (await (await asOwner("/sync/info")).json()) as { capabilities: { sub_resources: boolean } };
     out["GET self reports sub_resources, backfill and look_alike"] =
       res.status === 200 &&
       JSON.stringify(Object.keys(body).sort()) ===
-        JSON.stringify(["backfill_remaining", "look_alike", "state", "sub_resources", "synced_fields"]) &&
+        JSON.stringify(["backfill_failing", "backfill_remaining", "look_alike", "state", "sub_resources", "synced_fields"]) &&
       body.state === "active" &&
       JSON.stringify(body.synced_fields) === JSON.stringify(["title", "due"]) &&
       body.sub_resources === info.capabilities.sub_resources &&
       body.backfill_remaining === page.backfill.remaining &&
       (body.backfill_remaining as number) > 0 &&
+      body.backfill_failing === 0 &&
+      page.backfill.failing === 0 &&
       body.look_alike === 1;
   }
 

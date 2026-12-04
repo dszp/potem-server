@@ -8,7 +8,7 @@ const listChange = (id: string): FeedChange =>
   ({ kind: "list", id, deleted: true }) as unknown as FeedChange;
 
 function page(cursor: string, has_more: boolean, changes: FeedChange[] = []): FeedPage {
-  return { cursor, has_more, changes, backfill: { remaining: 0 } } as unknown as FeedPage;
+  return { cursor, has_more, changes, backfill: { remaining: 0, failing: 0 } } as unknown as FeedPage;
 }
 const okPage = (p: FeedPage) => ({ ok: true as const, page: p });
 const gone = (error: "cursor_reset" | "cursor_expired" = "cursor_reset") =>

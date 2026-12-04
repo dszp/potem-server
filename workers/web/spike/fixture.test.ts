@@ -85,7 +85,7 @@ describe("pageOf", () => {
         expect(page.changes.length).toBeLessThanOrEqual(500);
         expect(page.changes.length).toBeGreaterThan(0);
         if (page.changes.length > 1) expect(new TextEncoder().encode(JSON.stringify(page)).length).toBeLessThanOrEqual(1_000_000);
-        expect(page.backfill).toEqual({ remaining: 0 });
+        expect(page.backfill).toEqual({ remaining: 0, failing: 0 });
         seen.push(...page.changes);
         if (!page.has_more) {
           expect(pageOf(all, page.cursor, 500).changes).toHaveLength(0);
