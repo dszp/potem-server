@@ -1295,6 +1295,8 @@ An adapter's `state` is one of `off`, `enabling`, `active`, `paused`, `error` an
 | Status | Body | When |
 | --- | --- | --- |
 | 404 | `not_found` | The id isn't in `ADAPTERS`, or the action isn't one listed below. |
+| 409 | `busy`, with `"retry": true` | The adapter could not start the owner's save or action within 5 seconds because a sync pass was still running, or the server had already given up on the request. Nothing was applied; the app sends the same request again. |
+| 409 | `stale_settings` | A `PUT` carries a `rev` other than the adapter's current one. The app reloads the settings with `GET` and sends the save again. |
 | 413 | `body_too_large` | The owner's body is over 64 KiB. |
 | 500 | `invalid_configuration` | `ADAPTERS` doesn't parse. |
 | 502 | `adapter_bad_response` | The adapter answered with a status other than 200, 204, 409 or 422; with a body that is empty, isn't JSON or is over 256 KiB; or with a `Set-Cookie` header. |
@@ -1320,7 +1322,13 @@ owner gets 502 `adapter_bad_response`. A field of type `list_ref` names one of t
 owner's lists. The server remembers where the form's `list_ref` fields are, to check
 the next `PUT`.
 
-The adapter's answer also carries `values` (the settings it holds). When an earlier `PUT`
+The answer has the adapter's own fields beside `schema` and `list_choices`: `values` (a secret
+appears only as `{ "set", "expires" }`, never its value), `rev` (the
+settings revision a save must send back), `status` (the adapter's report, for the app to show)
+and `public_key` (a base64url P-256 point; the app seals each secret to it, binding the field id
+and `rev`; see `packages/adapters/seal-vector.json` for the shared test vector). `public_key` is
+`null` while the adapter is `removing`: it makes no key then and accepts no secret, and a `PUT`
+in that state is 409 `invalid_state` with `state` `removing`. When an earlier `PUT`
 of the owner's never finished (the relay timed out, 503, after the adapter had saved), the
 server settles it here: the lists in `values` that the owner's `PUT` named join the scope.
 The unfinished `PUT` stays open, and each later `GET` adds what the adapter then reports of
@@ -1339,7 +1347,7 @@ The body is `{ "values": … }`, laid out as the form. Each `list_ref` value is 
 | Status | Body | When |
 | --- | --- | --- |
 | 400 | `bad_json` or `bad_settings` | The body isn't JSON, or isn't an object. |
-| 409 | `stale_settings` | The server has no form for this adapter. The app reloads the settings with `GET` and tries again. |
+| 409 | `stale_settings` | The server has no form for this adapter, or (from the adapter) the body's `rev` is not the current one. The app reloads the settings with `GET` and tries again. |
 | 422 | `invalid_settings` | A `list_ref` value isn't one of the three forms, or names a list not in `list_choices`. `errors` lists `{ "field", "message" }`, with the field's path, such as `teams.42.todos`. |
 
 **How the scope follows the owner's save.** The scope is set by the lists the owner's

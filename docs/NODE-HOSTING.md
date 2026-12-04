@@ -65,7 +65,7 @@ These variables are optional:
 | `SYNC_SOURCE` | `graph` | Where tasks live: `graph` (Microsoft To Do, the database is a cache) or `standalone` (the database is the only copy). See [Standalone mode](#standalone-mode). |
 | `ADAPTERS` | empty | The adapters this server knows, as a JSON array of `id`, `name`, `icon` and `link_pattern`. Empty turns adapters off. |
 | `ADAPTER_SEAL_KEY` | none | Required when `ADAPTERS` names an adapter: at least 32 characters, used to seal the adapter's secrets in its own database. The server refuses to start without it. See [Adapters](#adapters). |
-| `ADAPTER_DB` | `<MSTODO_DB name>-adapter-ninety.db` beside `MSTODO_DB` | The adapter's SQLite file, created with mode `0600`. Each server needs its own; two servers must not share one. |
+| `ADAPTER_DB` | `<MSTODO_DB name>-adapter-ninety.db` beside `MSTODO_DB` (`/data/mstodo-adapter-ninety.db` with the default `MSTODO_DB`) | The adapter's SQLite file, created with mode `0600`. Each server needs its own; two servers must not share one. |
 | `ADOPT_PATCH_EXTERNAL_ID` | `false` | How an adapter adopts a task's link: `true` changes the link's external ID in place; `false` deletes the link and creates it again. |
 | `BLOB_DIR` | `blobs` beside `MSTODO_DB` | Directory for attachment files and theme images. Created at startup. In standalone mode these files are the only copy of an attachment, so back it up with the database. Graph mode now caches attachments here too. The directory is tightened to `0700` at startup. A daily sweep removes files no attachment or theme image refers to. |
 | `BACKUP_KEEP` | `7` in standalone mode, `0` in Graph mode | How many daily copies of the database to keep. `0` turns the daily backup off. A whole number from 0 to 365. See [Back up the database](#back-up-the-database). |
@@ -306,7 +306,7 @@ Treat backups as secrets. They contain sealed Microsoft tokens and the MCP clien
 
 ## Adapters
 
-When `ADAPTERS` names `ninety`, the Ninety adapter runs inside the server process. It calls the server in process, never over the network, and syncs once a minute on its own timer. Its settings, sealed secrets and snapshots live in `ADAPTER_DB`, separate from the server's database.
+The setup, settings and staged writes are in [ADAPTERS.md](ADAPTERS.md). When `ADAPTERS` names `ninety`, the Ninety adapter runs inside the server process. It calls the server in process, never over the network, and syncs once a minute on its own timer. Its settings, sealed secrets and snapshots live in `ADAPTER_DB`, separate from the server's database.
 
 Set `ADAPTER_SEAL_KEY` to a random string of at least 32 characters and keep it with your other secrets. If you change it, the adapter can no longer open what it stored: remove the adapter from the app and set it up again. The daily database copy (see [Back up the database](#back-up-the-database)) includes `ADAPTER_DB` whenever the adapter runs and backups are on.
 
