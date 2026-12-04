@@ -1,7 +1,7 @@
 // The Ninety adapter inside the Node process (hosts/node/adapter-host.ts):
 // started only when ADAPTERS names it, reached by the server's relay in
 // process, calling Potem through the adapter door and never the network.
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,8 @@ import { callAdapter } from "@potem/core/api/adapters";
 import type { NinetyAdapter } from "@potem/adapters/ninety/handler";
 import type { AdapterDeps } from "@potem/adapters/ninety/ports";
 import { startAdapterHost, type AdapterHost, type AdapterHostOptions } from "../src/hosts/node/adapter-host";
+import { dailyDatabaseBackup } from "../src/hosts/node/db-backup";
+import { stateStore } from "../src/hosts/node/state-store";
 import { MissingConfigError, InvalidConfigError, checkAdapterSealKey, prepareNodeEnv } from "../src/hosts/node/env";
 import { createHandler } from "../src/hosts/node/http";
 import { openDatabase } from "../src/hosts/node/sqlite-db";
@@ -61,7 +63,7 @@ describe("adapter host", () => {
   it("no ADAPTERS, no adapter started", async () => {
     const w = await world({});
     expect(w.host).toBeNull();
-    expect(() => statSync(join(dir, "adapter-ninety.db"))).toThrow();
+    expect(() => statSync(join(dir, "mstodo-adapter-ninety.db"))).toThrow();
     // Nothing registered: the relay's transport can't reach it.
     await expect(w.env.adapterTransport!("ninety", new Request("https://adapter.internal/settings"))).rejects.toThrow();
   });
@@ -180,14 +182,89 @@ describe("adapter host", () => {
 
   it("the adapter DB is created 0600, beside the server's DB by default", async () => {
     await world();
-    const st = statSync(join(dir, "adapter-ninety.db"));
+    const st = statSync(join(dir, "mstodo-adapter-ninety.db"));
     expect(st.mode & 0o777).toBe(0o600);
   });
 
   it("ADAPTER_DB moves the file", async () => {
     await world({ ADAPTERS, ADAPTER_SEAL_KEY: SEAL_KEY, ADAPTER_DB: join(dir, "elsewhere.db") });
     expect(statSync(join(dir, "elsewhere.db")).mode & 0o777).toBe(0o600);
-    expect(() => statSync(join(dir, "adapter-ninety.db"))).toThrow();
+    expect(() => statSync(join(dir, "mstodo-adapter-ninety.db"))).toThrow();
+  });
+
+  it("a seal key refused by the store is named ADAPTER_SEAL_KEY, and an unopenable file ADAPTER_DB", async () => {
+    const db = openDatabase(":memory:");
+    const built = await prepareNodeEnv(db, { ...BASE, ADAPTERS });
+    const base = { serverDbPath: join(dir, "mstodo.sqlite"), adapterApi: async () => new Response(), register: built.registerAdapter };
+    let err: unknown;
+    try {
+      startAdapterHost({ ...base, vars: { ...BASE, ADAPTERS, ADAPTER_SEAL_KEY: "short" } });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(InvalidConfigError);
+    expect((err as InvalidConfigError).key).toBe("ADAPTER_SEAL_KEY");
+    try {
+      startAdapterHost({ ...base, vars: { ...BASE, ADAPTERS, ADAPTER_SEAL_KEY: SEAL_KEY, ADAPTER_DB: join(dir, "no", "such", "dir.db") } });
+    } catch (e) {
+      err = e;
+    }
+    expect((err as InvalidConfigError).key).toBe("ADAPTER_DB");
+  });
+
+  it("stop() with a tick in flight: Ninety requests abort, no call reaches the server, the DB closes after the tick", async () => {
+    let gate!: () => void;
+    const held = new Promise<void>((r) => (gate = r));
+    const fetchSignals: AbortSignal[] = [];
+    vi.stubGlobal("fetch", (_url: unknown, init?: RequestInit) => {
+      fetchSignals.push(init!.signal!);
+      return new Promise<Response>((_res, rej) => init!.signal!.addEventListener("abort", () => rej(new Error("aborted"))));
+    });
+    const apiCalls: string[] = [];
+    const events: string[] = [];
+    vi.useFakeTimers();
+    const w = await world(undefined, {
+      adapterApi: async (req) => {
+        apiCalls.push(new URL(req.url).pathname);
+        return new Response("{}", { status: 200 });
+      },
+      createAdapter: (d) => ({
+        relay: async () => new Response(null, { status: 204 }),
+        tick: async () => {
+          const ninety = d.ninety("tok").users().catch(() => events.push("ninety aborted"));
+          await held;
+          await ninety;
+          await d.potem("pad_x").info().catch(() => events.push("potem refused"));
+          // The adapter's database is still open while the tick settles.
+          await d.store.getMeta("k");
+          events.push("tick settled");
+        },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    const before = apiCalls.length;
+    const stopped = w.host!.stop().then(() => events.push("stopped"));
+    gate();
+    await stopped;
+    expect(events).toEqual(["ninety aborted", "potem refused", "tick settled", "stopped"]);
+    expect(apiCalls.length).toBe(before);
+    expect(fetchSignals[0].aborted).toBe(true);
+    expect(() => w.host!.db.prepare("SELECT 1").get()).toThrow();
+  });
+
+  it("the adapter database is copied by the daily backup beside the server's, under its own name and clock", async () => {
+    const w = await world();
+    const bdir = join(dir, "backups");
+    const state = stateStore(openDatabase(":memory:"));
+    const now = () => Date.UTC(2026, 11, 3, 3, 4, 5);
+    await w.host!.db.exec("INSERT INTO meta (k, v) VALUES ('probe', '1')");
+    await dailyDatabaseBackup({ db: w.host!.db, dbPath: w.host!.dbPath, dir: bdir, keep: 2, state, stateKey: "backup:adapter_last_ms", now })();
+    const files = readdirSync(bdir);
+    expect(files).toEqual(["mstodo-adapter-ninety-20261203T030405Z.sqlite"]);
+    expect(statSync(join(bdir, files[0])).mode & 0o777).toBe(0o600);
+    // The server's own copy keeps its clock: another call under its key isn't skipped.
+    await dailyDatabaseBackup({ db: openDatabase(":memory:"), dbPath: join(dir, "mstodo.sqlite"), dir: bdir, keep: 2, state, now })();
+    expect(readdirSync(bdir).sort()).toEqual(["mstodo-20261203T030405Z.sqlite", "mstodo-adapter-ninety-20261203T030405Z.sqlite"]);
   });
 
   it("M1: the server's relay deadline aborts the signal the adapter gets", async () => {

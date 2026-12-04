@@ -101,10 +101,13 @@ if (backupKeep > 0) {
 }
 const backupDaily = dailyDatabaseBackup({ db, dbPath, dir: backupDir, keep: backupKeep, state });
 if (backupKeep > 0) log.info("db_backup_on", { dir: backupDir, keep: backupKeep });
+// The adapter database's own daily copy, set once the adapter host runs.
+let backupAdapterDaily: () => Promise<void> = async () => {};
 const scheduler = startScheduler(core, state, {
   maintenance: async () => {
     sweepKv(db);
     await backupDaily();
+    await backupAdapterDaily();
     await sweepBlobsDaily();
   },
 });
@@ -115,11 +118,22 @@ let adapterHost: ReturnType<typeof startAdapterHost>;
 try {
   adapterHost = startAdapterHost({ vars: process.env, serverDbPath: dbPath, adapterApi: handler.adapterApi, register: registerAdapter });
 } catch (e) {
-  // A file that can't be created or opened stops the start, like BLOB_DIR's.
+  // A bad key or a file that can't be opened stops the start, like BLOB_DIR's;
+  // startAdapterHost names the variable.
   scheduler.stop().catch(() => undefined);
   lock.release();
   db.close();
-  configError(new InvalidConfigError("ADAPTER_DB", e instanceof Error ? e.message : String(e)));
+  configError(e);
+}
+if (adapterHost && backupKeep > 0) {
+  backupAdapterDaily = dailyDatabaseBackup({
+    db: adapterHost.db,
+    dbPath: adapterHost.dbPath,
+    dir: backupDir,
+    keep: backupKeep,
+    state,
+    stateKey: "backup:adapter_last_ms",
+  });
 }
 const server = serve({ fetch: handler.fetch, port, hostname });
 // Push sockets at /api/v1/sync/socket (docs/SYNC-API.md section 7.3).
@@ -153,12 +167,15 @@ function closeServer(): Promise<void> {
 // database so the WAL is checkpointed.
 async function shutdown(signal: string) {
   log.info("shutdown", { signal });
+  // The adapter is a client of this server: stop it first, so its tick isn't
+  // calling a server that is closing. Its backup stops with it.
+  backupAdapterDaily = async () => {};
+  await withTimeout(adapterHost?.stop() ?? Promise.resolve(), SCHEDULER_STOP_TIMEOUT_MS, () =>
+    log.warn("shutdown_adapter_timeout", { timeout_ms: SCHEDULER_STOP_TIMEOUT_MS }),
+  );
   await closeServer();
   await withTimeout(scheduler.stop(), SCHEDULER_STOP_TIMEOUT_MS, () =>
     log.warn("shutdown_scheduler_timeout", { timeout_ms: SCHEDULER_STOP_TIMEOUT_MS }),
-  );
-  await withTimeout(adapterHost?.stop() ?? Promise.resolve(), SCHEDULER_STOP_TIMEOUT_MS, () =>
-    log.warn("shutdown_adapter_timeout", { timeout_ms: SCHEDULER_STOP_TIMEOUT_MS }),
   );
   await withTimeout(handler.drain(), DRAIN_TIMEOUT_MS, () =>
     log.warn("shutdown_drain_timeout", { timeout_ms: DRAIN_TIMEOUT_MS }),

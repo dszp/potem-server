@@ -12,15 +12,20 @@ import { createNinetyAdapter, type NinetyAdapter } from "@potem/adapters/ninety/
 import { createPotemApi } from "@potem/adapters/ninety/potem-api";
 import type { Logger } from "@potem/adapters/ninety/ports";
 import { guardRelay } from "@potem/adapters/ninety/relay-guard";
-import { dirname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { SealKeyError } from "@potem/adapters/at-rest";
+import { InvalidConfigError } from "./env";
 import { NodeAdapterStore, openAdapterDatabase } from "./adapter-store";
 import type { AdapterRelay } from "./adapter-transport";
 
 export const ADAPTER_ID = "ninety";
 export const TICK_MS = 60_000;
 
+// Beside the server's database and named after it, so two servers in one
+// directory don't share an adapter database.
 export const adapterDbPath = (vars: Record<string, string | undefined>, serverDbPath: string) =>
-  vars.ADAPTER_DB || join(dirname(serverDbPath), "adapter-ninety.db");
+  vars.ADAPTER_DB || join(dirname(serverDbPath), `${basename(serverDbPath, extname(serverDbPath))}-adapter-ninety.db`);
 
 // Ids, counts and codes only (the Logger contract); never a message.
 const log: Logger = (event, fields) => (/failed|error/.test(event) ? hostLog.warn(event, fields) : hostLog.info(event, fields));
@@ -39,7 +44,12 @@ export interface AdapterHostOptions {
 }
 
 export interface AdapterHost {
-  // Stops the timer, waits for a tick in progress, closes the adapter's database.
+  // The adapter's database and file, for the daily backup (db-backup.ts).
+  db: DatabaseSync;
+  dbPath: string;
+  // Stops the timer, cuts off a tick in progress (its Ninety requests abort
+  // and it makes no further call to the server), waits for it to settle and
+  // closes the adapter's database.
   stop(): Promise<void>;
 }
 
@@ -56,14 +66,34 @@ export function startAdapterHost(o: AdapterHostOptions): AdapterHost | null {
   const entry = entries.find((a) => a.id === ADAPTER_ID);
   if (!entry) return null;
 
-  // buildNodeEnv has already refused a missing or short key.
+  // main.ts has already checked the key (checkAdapterSealKey); a key refused
+  // here is still named as ADAPTER_SEAL_KEY, and a file that can't be opened
+  // as ADAPTER_DB.
   const sealKey = o.vars.ADAPTER_SEAL_KEY ?? "";
   const dbPath = adapterDbPath(o.vars, o.serverDbPath);
-  const db = openAdapterDatabase(dbPath);
-  const store = new NodeAdapterStore(db, sealKey);
+  let db: DatabaseSync;
+  try {
+    db = openAdapterDatabase(dbPath);
+  } catch (e) {
+    throw new InvalidConfigError("ADAPTER_DB", e instanceof Error ? e.message : String(e));
+  }
+  let store: NodeAdapterStore;
+  try {
+    store = new NodeAdapterStore(db, sealKey);
+  } catch (e) {
+    db.close();
+    if (e instanceof SealKeyError) throw new InvalidConfigError("ADAPTER_SEAL_KEY", "at least 32 characters");
+    throw new InvalidConfigError("ADAPTER_DB", e instanceof Error ? e.message : String(e));
+  }
+  // Aborted by stop(): every Ninety request ends and no call reaches the server.
+  const stopping = new AbortController();
   const adapter: NinetyAdapter = (o.createAdapter ?? createNinetyAdapter)({
     store,
-    potem: (credential) => createPotemApi({ send: (req) => o.adapterApi(req), credential }),
+    potem: (credential) =>
+      createPotemApi({
+        send: (req) => (stopping.signal.aborted ? Promise.reject(new Error("adapter_stopped")) : o.adapterApi(req)),
+        credential,
+      }),
     // outbound.ts asks for the writing client; this host never sets allowWrites.
     ninety: (token, opts): NinetyClient =>
       createNinetyClient({
@@ -71,7 +101,7 @@ export function startAdapterHost(o: AdapterHostOptions): AdapterHost | null {
         fetch: (url, init) => fetch(url, init),
         allowWrites: opts?.allowWrites === true,
         ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
-        ...(opts?.signal ? { signal: opts.signal } : {}),
+        signal: opts?.signal ? AbortSignal.any([opts.signal, stopping.signal]) : stopping.signal,
       }),
     now: o.now ?? (() => new Date()),
     log,
@@ -89,7 +119,7 @@ export function startAdapterHost(o: AdapterHostOptions): AdapterHost | null {
   let running: Promise<void> | null = null;
   const tick = () => {
     // A tick that hasn't finished (Ninety is slow) isn't stacked behind itself.
-    if (running) return;
+    if (running || stopping.signal.aborted) return;
     running = adapter
       .tick((o.now ?? (() => new Date()))())
       .catch((e: unknown) => log("tick_failed", { error: e instanceof Error ? e.name : "unknown" }))
@@ -104,10 +134,13 @@ export function startAdapterHost(o: AdapterHostOptions): AdapterHost | null {
 
   let stopped = false;
   return {
+    db,
+    dbPath,
     async stop() {
       if (stopped) return;
       stopped = true;
       clear(timer);
+      stopping.abort();
       await running;
       db.close();
     },

@@ -98,6 +98,19 @@ export function storeContract(name: string, make: () => Promise<StoreUnderTest>)
       expect(await store.getSettings()).toEqual({ settings: next, rev: 1 });
     });
 
+    it("two saves issued together at the same rev: exactly one wins, the other is StaleSettings", async () => {
+      const { store } = await make();
+      const results = await Promise.allSettled([
+        store.putSettings({ ...DEFAULT_SETTINGS, poll_minutes: 15 }, 0),
+        store.putSettings({ ...DEFAULT_SETTINGS, poll_minutes: 30 }, 0),
+      ]);
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const lost = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+      expect(lost).toHaveLength(1);
+      expect(lost[0].reason).toBeInstanceOf(StaleSettings);
+      expect((await store.getSettings()).rev).toBe(1);
+    });
+
     it("refuses settings at another rev with StaleSettings and keeps the stored ones", async () => {
       const { store } = await make();
       await store.putSettings({ ...DEFAULT_SETTINGS, poll_minutes: 15 }, 0);
