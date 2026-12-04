@@ -817,11 +817,40 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     seen.length = 0;
     const left = await retryPendingForgets(on);
     out["the heartbeat retry clears a pending forget with no owner request"] =
-      left.length === 0 && (await pending()) === "" && seen.length === 1 && isForget(new Request(seen[0].url));
+      left?.length === 0 && (await pending()) === "" && seen.length === 1 && isForget(new Request(seen[0].url));
+
+    // The pending state can't be read: the owner's requests fail closed, the heartbeat doesn't crash.
+    const unreadable: AppEnv = {
+      ...on,
+      ownerIndex: () =>
+        new Proxy(index, {
+          get: (t, k) =>
+            k === "adapterForgetPending"
+              ? () => Promise.reject(new Error("storage unavailable"))
+              : (Reflect.get(t, k) as unknown),
+        }) as IndexBackend,
+    };
+    answer = () => Response.json({ ok: true });
+    seen.length = 0;
+    const refusedEnable = await call("/adapters/example/actions/enable", { method: "POST" }, unreadable, tok);
+    const refusedBody = await body(refusedEnable);
+    out["enable is refused with 503 when the pending forget can't be read"] =
+      refusedEnable.status === 503 && refusedBody?.error === "adapter_unavailable" && refusedBody?.retry === true && refusedEnable.headers.has("retry-after");
+    const refusedSettings = await call("/adapters/example/settings", {}, unreadable, tok);
+    out["the settings relay is refused the same way"] = refusedSettings.status === 503 && (await body(refusedSettings))?.error === "adapter_unavailable";
+    out["nothing reached the adapter while the pending state was unreadable"] = seen.length === 0;
+    let swallowed: string[] | null | undefined;
+    let threw = false;
+    try {
+      swallowed = await retryPendingForgets(unreadable);
+    } catch {
+      threw = true;
+    }
+    out["the heartbeat retry reports an unreadable state as null and does not throw"] = !threw && swallowed === null;
 
     await index.markAdapterForgetPending(["example"]);
     const missing = await retryPendingForgets({ ...on, ADAPTERS: "" });
-    out["an adapter missing from ADAPTERS keeps its pending forget"] = missing.join() === "example" && (await pending()) === "example";
+    out["an adapter missing from ADAPTERS keeps its pending forget"] = missing?.join() === "example" && (await pending()) === "example";
     await index.clearAdapterForgetPending("example");
     await index.deleteAdapter("example");
   }

@@ -214,8 +214,11 @@ export async function forgetAdapters(env: AppEnv, opts: { forgetTimeoutMs?: numb
 
 // Retries every pending forget (before an owner's adapter request, and on each
 // host's heartbeat) and returns the ids still pending. An id missing from
-// ADAPTERS can't be reached, so it keeps its mark. Never throws.
-export async function retryPendingForgets(env: AppEnv, opts: { forgetTimeoutMs?: number } = {}): Promise<string[]> {
+// ADAPTERS can't be reached, so it keeps its mark. Returns null when the
+// pending state can't be read: callers must not take that for "nothing
+// pending" (forgetBlock refuses the owner's request; only the heartbeat may
+// treat it as nothing to do). Never throws.
+export async function retryPendingForgets(env: AppEnv, opts: { forgetTimeoutMs?: number } = {}): Promise<string[] | null> {
   try {
     const index = ownerIndex(env);
     const pending = await index.adapterForgetPending();
@@ -231,13 +234,16 @@ export async function retryPendingForgets(env: AppEnv, opts: { forgetTimeoutMs?:
     return await index.adapterForgetPending();
   } catch (e) {
     log.error("adapter_forget_retry_failed", { error: e instanceof Error ? e.name : "unknown" });
-    return [];
+    return null;
   }
 }
 
-// The 409 an owner's request for this adapter gets while its forget is pending.
+// The refusal an owner's request for this adapter gets while its forget is
+// pending (409), or while that can't be told (503, the relay's usual shape).
 async function forgetBlock(env: AppEnv, id: string): Promise<Response | null> {
-  if (!(await retryPendingForgets(env)).includes(id)) return null;
+  const pending = await retryPendingForgets(env);
+  if (pending === null) return json({ error: "adapter_unavailable", retry: true }, 503, { "retry-after": RETRY_AFTER_S });
+  if (!pending.includes(id)) return null;
   return json({ error: "invalid_state", reason: "forget_pending", state: "error" }, 409);
 }
 
