@@ -220,10 +220,10 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
 
     answer = () => new Response(JSON.stringify({ errors: [{ field: "poll_minutes", message: "too low" }] }), { status: 422 });
     const refused = await put({ personal: { todos: L2 } });
-    out["an adapter's 422 is relayed and changes no scope"] =
+    out["an adapter's 422 is relayed; the owner's removals apply and nothing is added"] =
       refused.status === 422 &&
       JSON.stringify((await body(refused))?.errors) === JSON.stringify([{ field: "poll_minutes", message: "too low" }]) &&
-      JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L3));
+      JSON.stringify(await scope()) === JSON.stringify(sorted(L3));
 
     seen.length = 0;
     const excluded = await put({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: LX } } });
@@ -235,7 +235,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     const named = await put({ unmapped_teams: { new: "" } });
     out["a list_ref that is not one of the owner's lists, or not a sid or { new }, is 422"] =
       [unknown, shape, named].every((r) => r.status === 422) && seen.length === 0;
-    out["refused PUTs change no scope"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L3));
+    out["PUTs the server refuses change no scope"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L3));
 
     // Two saves at once naming different lists, neither in scope yet: the
     // scope ends as one of them, never both.
@@ -289,7 +289,9 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
       stale.status === 409 && (await errorOf(stale)) === "stale_settings" && seen.length === 0 && (await scope()).length === 0;
   }
 
-  // -- Scope follows the settings revision -------------------------------------------------
+  // -- Scope: the owner's set, never the adapter's ------------------------------------------
+  // Removals the owner asks for apply at once; additions wait for the adapter
+  // to save; nothing the adapter reports can add a list the owner didn't submit.
   {
     await index.deleteAdapter("example");
     const cred = await index.mintAdapterCredential("example");
@@ -299,70 +301,97 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
         headers: { authorization: `Bearer ${cred.token}` },
       }));
     const cursorNow = async () => ((await (await pull(null)).json()) as { cursor: string }).cursor;
-    const form = (values: unknown, rev?: unknown) => () => Response.json({ schema: SCHEMA, values, ...(rev === undefined ? {} : { rev }) });
     const getForm = (values: unknown, rev?: unknown) => {
-      answer = form(values, rev);
+      answer = () => Response.json({ schema: SCHEMA, values, ...(rev === undefined ? {} : { rev }) });
       return call("/adapters/example/settings");
     };
-    const save = (todos: string, reply: Response) => {
-      answer = () => reply.clone();
-      return put({ personal: { todos } });
+    const save = (todos: string | null, reply: () => Response | Promise<Response>, e: AppEnv = on) => {
+      answer = reply;
+      return put({ personal: { todos } }, e);
     };
-
-    // A form with no revision stores none: the first PUT without one applies.
+    const is = async (...sids: string[]) => JSON.stringify(await scope()) === JSON.stringify(sorted(...sids));
+    const saved = () => Response.json({ rev: 1 });
+    const down = () => {
+      throw new Error("adapter unreachable");
+    };
+    // The adapter itself made L3: it stays whatever the owner submits.
     await getForm({});
-    await save(L1, new Response(null, { status: 204 }));
-    out["a 204 save applies the scope when no revision has ever been stored"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L1));
-    await save(L2, Response.json({ rev: 4 }));
+    await save(L1, saved);
+    await index.markListCreatedByAdapter("example", L3);
+
+    out["a save the adapter confirms adds the owner's lists"] = await is(L1, L3);
+    await save(L2, () => new Response(null, { status: 204 }));
+    out["a 204 confirms the save like a 200"] = await is(L2, L3);
+
+    // The adapter can't widen the scope.
     const c0 = await cursorNow();
-    out["a save answering a revision applies, and stores it"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L2));
-    await save(L1, new Response(null, { status: 204 }));
-    await save(L1, Response.json({ rev: "5" }));
-    await save(L1, Response.json({}));
-    out["a 204, or an answer without an integer rev, changes nothing once a revision is stored"] =
-      JSON.stringify(await scope()) === JSON.stringify(sorted(L2)) && (await pull(c0)).status === 200;
+    await getForm({ personal: { todos: L2 }, teams: { [TEAM_A]: { todos: L1, rocks: L3 } } }, 99);
+    out["a GET naming lists the owner didn't submit doesn't widen the scope"] = (await is(L2, L3)) && (await pull(c0)).status === 200;
+    await save(L1, () => Response.json({ rev: Number.MAX_SAFE_INTEGER }));
+    await save(L2, () => Response.json({ rev: 1 }));
+    out["an adapter's huge rev can't block a later owner save"] = await is(L2, L3);
+    await getForm({ personal: { todos: L1 } }, Number.MAX_SAFE_INTEGER);
+    out["an adapter's huge rev on a GET adds nothing"] = await is(L2, L3);
 
-    // Saves complete out of order: B (rev 10) is applied, then A (rev 9) arrives late.
-    await save(L2, Response.json({ rev: 10 }));
+    // Removals apply whatever the adapter answers; additions need its 2xx.
+    for (const [name, reply] of [
+      ["a 503 from the relay", () => new Response("down", { status: 503 })],
+      ["a timeout or a refused connection", down],
+      ["a 409", () => new Response(JSON.stringify({ error: "invalid_state" }), { status: 409 })],
+      ["a 422", () => new Response(JSON.stringify({ errors: [] }), { status: 422 })],
+    ] as const) {
+      await save(L1, saved);
+      await save(L2, saved);
+      await save(L1, saved);
+      const before = await cursorNow();
+      await save(L2, reply);
+      out[`the owner's removal applies even when the adapter answers ${name}, and its addition doesn't`] =
+        (await is(L3)) && (await pull(before)).status === 410;
+    }
+
+    // A newer save supersedes an earlier one still waiting on the adapter.
+    await save(L1, saved);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    seen.length = 0;
+    const slow = save(L2, async () => {
+      await gate;
+      return Response.json({ rev: 7 });
+    });
+    for (let i = 0; i < 200 && seen.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+    const mid = await is(L3);
+    const newer = await save(null, saved);
     const c1 = await cursorNow();
-    const late = await save(L1, Response.json({ rev: 9 }));
-    out["a save with an older rev, arriving late, is relayed and leaves the newer scope"] =
-      late.status === 200 && JSON.stringify(await scope()) === JSON.stringify(sorted(L2));
-    out["a skipped stale save does not reset the adapter's feed"] = (await pull(c1)).status === 200;
-    await save(L1, Response.json({ rev: 10 }));
-    out["a save with an equal rev is a no-op"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L2)) && (await pull(c1)).status === 200;
-    await save(L1, Response.json({ rev: 11 }));
-    out["a save with a newer rev applies, and resets the adapter's feed"] =
-      JSON.stringify(await scope()) === JSON.stringify(sorted(L1)) && (await pull(c1)).status === 410;
+    release();
+    await slow;
+    out["a removal applies before the adapter answers"] = mid;
+    out["a late confirmation of a superseded save adds nothing, and moves no feed"] =
+      newer.status === 200 && (await is(L3)) && (await pull(c1)).status === 200;
 
-    // The settings form repairs a save whose answer never arrived.
+    // The relay timed out: the next GET adds only what the owner submitted and the adapter reports.
+    await save(L1, saved);
+    await save(L2, down);
+    await getForm({ personal: { todos: L1 } });
+    out["a GET after a timed-out save adds the owner's lists the adapter reports, and only those"] = await is(L3);
+    await save(L1, saved);
+    await save(L1, down);
+    await save(L2, down);
     const c2 = await cursorNow();
-    await getForm({ personal: { todos: L3 } }, 12);
-    out["a GET answering a newer rev recomputes the scope from its values"] =
-      JSON.stringify(await scope()) === JSON.stringify(sorted(L3)) && (await pull(c2)).status === 410;
+    await getForm({ personal: { todos: L2 }, teams: { [TEAM_A]: { todos: L1 } } });
+    out["a GET after a timed-out save adds the intersection, never a list outside the owner's set"] =
+      (await is(L2, L3)) && (await pull(c2)).status === 410;
     const c3 = await cursorNow();
-    await getForm({ personal: { todos: L1 } }, 12);
-    await getForm({ personal: { todos: L1 } }, 3);
-    out["a GET answering an equal or older rev changes nothing"] =
-      JSON.stringify(await scope()) === JSON.stringify(sorted(L3)) && (await pull(c3)).status === 200;
-    await index.markListCreatedByAdapter("example", L2);
-    await getForm({ personal: { todos: L1 }, teams: { [TEAM_A]: { todos: LX, rocks: { new: "Fresh" } } } }, 13);
-    out["a GET repair keeps the adapter's own lists, and skips excluded lists and new-list requests"] =
-      JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L2));
-    await getForm({ personal: { todos: L3 } });
-    out["a GET without an integer rev changes nothing"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L1, L2));
+    await getForm({ personal: { todos: L2 }, teams: { [TEAM_A]: { todos: L1 } } });
+    await getForm({ personal: { todos: L2 } });
+    out["a GET with no unconfirmed save changes nothing, and moves no feed"] = (await is(L2, L3)) && (await pull(c3)).status === 200;
 
-    // The relay timed out after the adapter saved: the PUT answers 503, the form's GET repairs.
-    answer = () => new Response("late", { status: 504 });
-    const gone = await put({ personal: { todos: L3 } });
-    await getForm({ personal: { todos: L3 } }, 14);
-    out["after a relayed PUT fails, the next GET with the saved rev repairs the scope"] =
-      gone.status >= 500 && JSON.stringify(await scope()) === JSON.stringify(sorted(L2, L3));
+    // An owner save naming what the scope already holds changes nothing.
+    const c4 = await cursorNow();
+    await save(L2, saved);
+    out["a save that changes no scope doesn't move the adapter's feed"] = (await is(L2, L3)) && (await pull(c4)).status === 200;
 
     await index.deleteAdapter("example");
-    await getForm({});
-    await save(L1, Response.json({ rev: 1 }));
-    out["removing the adapter forgets its stored rev"] = JSON.stringify(await scope()) === JSON.stringify(sorted(L1));
+    out["removing the adapter forgets the pending save"] = (await index.adapterScope("example")).length === 0;
   }
 
   // -- enable -----------------------------------------------------------------------------

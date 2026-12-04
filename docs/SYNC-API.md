@@ -1320,14 +1320,12 @@ owner gets 502 `adapter_bad_response`. A field of type `list_ref` names one of t
 owner's lists. The server remembers where the form's `list_ref` fields are, to check
 the next `PUT`.
 
-The adapter's answer also carries `values` (the settings it holds) and an integer `rev`
-that grows with every save. When `rev` is greater than the revision the stored scope came
-from, the server sets the scope to the lists `values` names (only `sid` values that are in
-`list_choices`; a `{ "new": … }` value and an excluded list add nothing), under the same
-rule as a `PUT`. This repairs a save whose answer the app never got: the relay timed out
-(503) after the adapter had saved. The app reloads the form with this `GET` after any 503,
-so the scope is right by the time the owner sees it. A `rev` equal to or below the stored
-one, or none, changes nothing.
+The adapter's answer also carries `values` (the settings it holds). When an earlier `PUT`
+of the owner's never finished (the relay timed out, 503, after the adapter had saved), the
+server settles it here: the lists in `values` that the owner's `PUT` named join the scope,
+once. The adapter's `values` can confirm lists the owner chose and can never add another.
+The app reloads the form with this `GET` after any 503, so the scope is right by the time
+the owner sees it. A `GET` with no unfinished `PUT` changes nothing.
 
 #### `PUT /api/v1/adapters/{id}/settings`
 
@@ -1341,20 +1339,24 @@ The body is `{ "values": … }`, laid out as the form. Each `list_ref` value is 
 | 409 | `stale_settings` | The server has no form for this adapter. The app reloads the settings with `GET` and tries again. |
 | 422 | `invalid_settings` | A `list_ref` value isn't one of the three forms, or names a list not in `list_choices`. `errors` lists `{ "field", "message" }`, with the field's path, such as `teams.42.todos`. |
 
-When the adapter saves the settings (200 or 204), the server sets the adapter's scope
-to the lists the owner's `values` name. A list the adapter created itself stays in
-scope. A change of scope answers the adapter's next pull with 410 `cursor_reset`
-(section 5.7).
+**How the scope follows the owner's save.** The scope is set by the lists the owner's
+`values` name, never by anything the adapter answers (its `rev` and `values` included).
+The server keeps its own count of the owner's saves per adapter:
 
-Saves are ordered by the settings revision, not by when the server hears of them. The
-adapter's 200 answer carries `{ "rev": n }`, and the server keeps the revision the
-stored scope came from. A save changes the scope only when its `rev` is greater than
-that one, so a save that finishes late can't put an older scope back, and an equal `rev`
-is a no-op. A skipped save still answers the owner as the adapter did, and doesn't move
-the adapter's feed generation. A 204, or a 200 without an integer `rev`, applies the
-scope only while no revision has ever been stored; after that it is skipped, and the
-next `GET` settles the scope. Removing the adapter forgets the stored revision.
-Nothing changes in the app's calls: `rev` is the adapter's, and the app doesn't send or read it.
+- **Removals take effect at once.** Before the adapter is called, every scope list that
+  the owner put there and this `PUT` doesn't name leaves the scope, whatever the adapter
+  then answers: 200, 204, 409, 422, 503 or a timeout. The app shows a removed list as
+  removed immediately.
+- **Additions take effect when the adapter saves.** A list this `PUT` names that isn't in
+  scope yet joins when the adapter answers 200 or 204 (a 204 confirms like a 200), and only
+  while this is still the owner's latest `PUT`. A newer `PUT` supersedes it, and a late
+  answer to the older one adds nothing. If the adapter refuses (409, 422) or can't be
+  reached, the additions don't happen; after a timeout the next `GET` adds the ones the
+  adapter's `values` report. The app shows an added list once the save answers 200 or 204,
+  or after the next `GET` following a 503.
+- A list the adapter created itself stays in scope throughout.
+- A change of scope answers the adapter's next pull with 410 `cursor_reset` (section 5.7);
+  a save that leaves the scope as it is does not.
 
 #### `POST /api/v1/adapters/{id}/actions/{action}`
 

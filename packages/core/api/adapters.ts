@@ -257,20 +257,16 @@ export async function getAdapterSettings(env: AppEnv, caller: Caller, id: string
   const index = ownerIndex(env);
   await index.rememberAdapterListRefPaths(adapter.id, paths);
   const choices = await index.adapterListChoices();
-  // The form carries the settings the adapter holds and their revision. A
-  // revision newer than the one the scope came from means a save the server
-  // never saw finish (the relay timed out after the adapter saved), so the
-  // scope is recomputed from these values. An older or equal one is a no-op.
-  const rev = integerRev((body as { rev?: unknown }).rev);
-  if (rev !== null) {
-    const known = new Set(choices.map((c) => c.sid));
-    const sids = new Set<string>();
-    for (const { value } of listRefValues((body as { values?: unknown }).values, paths)) {
-      const ref = readListRef(value);
-      if (ref?.kind === "sid" && known.has(ref.sid)) sids.add(ref.sid);
-    }
-    await index.replaceAdapterScope(adapter.id, [...sids], rev);
+  // A save of the owner's that never finished (the relay timed out after the
+  // adapter saved) is settled here: the lists the form reports confirm the
+  // owner's pending set, and add nothing outside it (the server never takes
+  // its scope from the adapter).
+  const reported = new Set<string>();
+  for (const { value } of listRefValues((body as { values?: unknown }).values, paths)) {
+    const ref = readListRef(value);
+    if (ref?.kind === "sid") reported.add(ref.sid);
   }
+  await index.repairAdapterScope(adapter.id, [...reported]);
   return json({ ...body, list_choices: choices });
 }
 
@@ -307,22 +303,15 @@ export async function putAdapterSettings(req: Request, env: AppEnv, caller: Call
   }
   if (errors.length) return json({ error: "invalid_settings", errors }, 422);
 
+  // The owner's removals apply before the adapter is asked, and stay whatever
+  // it answers. Additions wait for the adapter to save (200 or 204) and are
+  // dropped if a newer save of the owner's came first. Nothing the adapter
+  // answers, rev included, chooses a list. A list the adapter created itself
+  // stays in scope until the adapter deletes it.
+  const save = await index.beginAdapterScopeUpdate(id, [...refs]);
   const result = await callAdapter(env.adapterTransport, id, adapterRequest("/settings", req, bytes));
-  if (saved(result)) {
-    // The adapter saved the settings. Its answer carries no scope; the
-    // owner's body is the only source. A list the adapter created itself
-    // stays in scope until the adapter deletes it. The answer's `rev` orders
-    // this save against the others; an answer without one (a 204) applies
-    // only while no revision is stored, and the next GET settles the rest.
-    const rev = result.kind === "answer" && result.status === 200 ? integerRev((result.body as { rev?: unknown } | null)?.rev) : null;
-    await index.replaceAdapterScope(id, [...refs], rev);
-  }
+  if (saved(result)) await index.confirmAdapterScopeUpdate(id, save);
   return answer(result);
-}
-
-// A settings revision: a safe integer, else null.
-function integerRev(v: unknown): number | null {
-  return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
 }
 
 // ADAPTERS, or the 500 that names it.

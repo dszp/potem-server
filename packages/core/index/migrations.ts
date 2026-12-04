@@ -862,13 +862,17 @@ const MIGRATIONS: Migration[] = [
   {
     version: 20,
     apply: (sql) => {
-      // The adapter settings revision the stored scope came from, so a late or
-      // repeated save can't put an older scope back (IndexCore.replaceAdapterScope).
-      // No row means no revision has been stored yet.
+      // The owner's latest settings save for an adapter: a counter the server
+      // keeps (the adapter's own revision is never used to order anything), and
+      // the lists that save named, which join the scope only once the adapter
+      // confirms it (IndexCore.beginAdapterScopeUpdate). `confirmed` is 1 once
+      // they have joined. No row means no save yet.
       sql.exec(`
-        CREATE TABLE IF NOT EXISTS adapter_scope_rev (
+        CREATE TABLE IF NOT EXISTS adapter_scope_owner (
           adapter_id TEXT PRIMARY KEY,
-          rev        INTEGER NOT NULL
+          rev        INTEGER NOT NULL,
+          pending    TEXT NOT NULL,
+          confirmed  INTEGER NOT NULL DEFAULT 0
         )
       `);
     },
