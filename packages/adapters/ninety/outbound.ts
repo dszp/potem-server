@@ -110,6 +110,18 @@ function enabledAs(w: Writes, f: WriteField): "dry" | "send" | null {
 const writesKey = (w: Writes) => JSON.stringify(Array.isArray(w) ? [...w].sort() : w);
 const todoIdOf = (s: Snapshot) => s.id.slice("todo-".length);
 
+/** The dry run's recorded writes, oldest first: the last PLANNED_MAX, ids and field names only. */
+export interface PlannedRecord {
+  todo: string;
+  fields: string[];
+  reason: "owner_edit" | "owner_deleted";
+  at: string;
+}
+
+export async function plannedRecords(store: AdapterStore): Promise<PlannedRecord[]> {
+  return (await readJson<PlannedRecord[]>(store, PLANNED_META)) ?? [];
+}
+
 async function readJson<T>(store: AdapterStore, key: string): Promise<T | null> {
   const raw = await store.getMeta(key);
   return raw ? (JSON.parse(raw) as T) : null;

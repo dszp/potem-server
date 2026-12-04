@@ -109,8 +109,23 @@ export type SaveOutcome =
   | { kind: "stale" }
   | { kind: "failed"; reason: FailureReason; message: string };
 
+/**
+ * Re-reads /sync/info through `refresh`, so what the task detail shows of the
+ * adapter (its synced fields) follows a change. A failed read is the next
+ * pull's to repair; it never reaches the owner.
+ */
+export async function refreshQuietly(refresh: (() => Promise<void>) | undefined): Promise<void> {
+  try {
+    await refresh?.();
+  } catch {
+    // Nothing to tell the owner: the settings were saved either way.
+  }
+}
+
 export interface SaveDeps {
   api: ApiFetch;
+  /** Called after a save that went through. */
+  refreshInfo?: () => Promise<void>;
   sealSecret(publicKey: string, adapterId: string, fieldId: string, rev: number, plaintext: string): Promise<SealedSecret>;
 }
 
@@ -151,6 +166,7 @@ export async function saveSettings(
     if (res.ok) {
       outcome = { kind: "saved" };
       reload = true;
+      await refreshQuietly(deps.refreshInfo);
     } else if (res.status === 422 && isObject(answered) && Array.isArray(answered.errors)) {
       const errors: Record<string, string> = {};
       for (const e of answered.errors) if (isObject(e) && typeof e.message === "string") errors[typeof e.field === "string" ? e.field : ""] ??= e.message;
@@ -174,11 +190,20 @@ export async function saveSettings(
 export type ActionResult = { ok: true; status: number; body: unknown } | Failure;
 
 /** POST an action: with a JSON body when `body` is given, else bodiless. */
-export async function runAdapterAction(api: ApiFetch, id: string, action: string, body?: Record<string, unknown>): Promise<ActionResult> {
+export async function runAdapterAction(
+  api: ApiFetch,
+  id: string,
+  action: string,
+  body?: Record<string, unknown>,
+  /** Called after an action that went through. */
+  refreshInfo?: () => Promise<void>,
+): Promise<ActionResult> {
   return guarded(async () => {
     const res = await api(`${base(id)}/actions/${action}`, { method: "POST", ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     const answered = await readJson(res);
-    return res.ok ? { ok: true as const, status: res.status, body: answered } : failureOf(res.status, answered);
+    if (!res.ok) return failureOf(res.status, answered);
+    await refreshQuietly(refreshInfo);
+    return { ok: true as const, status: res.status, body: answered };
   });
 }
 

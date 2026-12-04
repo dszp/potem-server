@@ -188,6 +188,17 @@ async function readPass(store: AdapterStore, key: string): Promise<Pass | null> 
   return raw ? (JSON.parse(raw) as Pass) : null;
 }
 
+/** "admin" or "member" once a deleted-to-do read has told, else null. */
+export async function readRole(store: AdapterStore): Promise<"admin" | "member" | null> {
+  const role = await store.getMeta(ROLE_META);
+  return role === "admin" || role === "member" ? role : null;
+}
+
+/** How many deletions the circuit breaker holds for the owner's confirmation, or null when none. */
+export async function heldDeletions(store: AdapterStore): Promise<number | null> {
+  return (await readPass(store, HELD_META))?.count ?? null;
+}
+
 // The owner's confirm_deletions action, with the count the apps showed.
 export async function confirmDeletions(
   store: AdapterStore,

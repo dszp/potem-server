@@ -38,14 +38,21 @@ export interface AdapterStatusInfo {
   writes: unknown;
   dry_run_completed: boolean;
   token_expires: string | null;
-  last_pass: { at: string; state: string; stopped: string | null; errors: number } | null;
+  /** `blocked_lists` are list sids the last pass refused to sync; no reason is reported. */
+  last_pass: { at: string; state: string; stopped: string | null; errors: number; blocked_lists: string[] } | null;
   removal: { done: number; total: number } | null;
-  /** The fields below are shown only when the adapter reports them. */
-  role: string | null;
-  blocked_lists: Array<{ list: string; reason: string | null }>;
-  planned_writes: Array<{ field: string | null; reason: string | null }> | null;
-  backfill_failing: number;
+  role: "admin" | "member" | null;
+  /** Deletions held for the owner's confirmation; 0 when none. */
   pending_deletions: number;
+  /** The dry run's records, oldest first; null unless writes is dry_run. */
+  planned_writes: PlannedWrite[] | null;
+}
+
+export interface PlannedWrite {
+  todo: string;
+  fields: string[];
+  reason: "owner_edit" | "owner_deleted";
+  at: string;
 }
 
 export interface SettingsAnswer {
@@ -93,34 +100,38 @@ function parseField(v: unknown): SchemaField | null {
   };
 }
 
+function parsePlanned(v: unknown): PlannedWrite[] | null {
+  if (!Array.isArray(v)) return null;
+  return v.flatMap((p) =>
+    isObject(p) && typeof p.todo === "string" && Array.isArray(p.fields) && (p.reason === "owner_edit" || p.reason === "owner_deleted")
+      ? [{ todo: p.todo, fields: p.fields.filter((f): f is string => typeof f === "string"), reason: p.reason, at: str(p.at) ?? "" }]
+      : [],
+  );
+}
+
 function parseStatus(v: unknown): AdapterStatusInfo {
   const s = isObject(v) ? v : {};
   const last = isObject(s.last_pass) && typeof s.last_pass.at === "string" ? s.last_pass : null;
   const removal = isObject(s.removal) && typeof s.removal.done === "number" && typeof s.removal.total === "number" ? s.removal : null;
-  const blocked = Array.isArray(s.blocked_lists)
-    ? s.blocked_lists.flatMap((b) => {
-        if (typeof b === "string") return [{ list: b, reason: null }];
-        if (!isObject(b)) return [];
-        const list = str(b.list) ?? str(b.name) ?? str(b.sid);
-        return list === null ? [] : [{ list, reason: str(b.reason) }];
-      })
-    : [];
-  const planned = Array.isArray(s.planned_writes)
-    ? s.planned_writes.map((p) => (isObject(p) ? { field: str(p.field), reason: str(p.reason) } : { field: str(p), reason: null }))
-    : null;
   const count = (n: unknown) => (typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0);
   return {
     state: str(s.state) ?? "off",
     writes: s.writes ?? "off",
     dry_run_completed: s.dry_run_completed === true,
     token_expires: str(s.token_expires),
-    last_pass: last ? { at: last.at as string, state: str(last.state) ?? "", stopped: str(last.stopped), errors: count(last.errors) } : null,
+    last_pass: last
+      ? {
+          at: last.at as string,
+          state: str(last.state) ?? "",
+          stopped: str(last.stopped),
+          errors: count(last.errors),
+          blocked_lists: Array.isArray(last.blocked_lists) ? last.blocked_lists.filter((b): b is string => typeof b === "string") : [],
+        }
+      : null,
     removal: removal ? { done: removal.done as number, total: removal.total as number } : null,
-    role: str(s.role),
-    blocked_lists: blocked,
-    planned_writes: planned,
-    backfill_failing: count(s.backfill_failing),
+    role: s.role === "admin" || s.role === "member" ? s.role : null,
     pending_deletions: count(s.pending_deletions),
+    planned_writes: parsePlanned(s.planned_writes),
   };
 }
 

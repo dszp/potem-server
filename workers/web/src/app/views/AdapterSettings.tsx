@@ -13,7 +13,7 @@ import {
   setAt,
   tokenWarning,
 } from "../adapter-form.ts";
-import { loadAdapters, loadSettings, runAdapterAction, saveSettings } from "../adapter-api.ts";
+import { loadAdapters, loadSettings, refreshQuietly, runAdapterAction, saveSettings } from "../adapter-api.ts";
 import { RouteLink } from "./RouteLink.tsx";
 
 const NEW_LIST = "__new__";
@@ -332,6 +332,8 @@ export function AdapterStatus({
 }) {
   const s = answer.status;
   const warning = tokenWarning(s.token_expires, today);
+  // The adapter reports ids only; the names are the server's own.
+  const blocked = (s.last_pass?.blocked_lists ?? []).map((sid) => answer.list_choices.find((c) => c.sid === sid)?.name ?? sid);
   return (
     <section className="adapter-status" aria-label={`${name} status`}>
       {notice?.kind === "stale" && (
@@ -354,13 +356,13 @@ export function AdapterStatus({
           : `Last sync: ${formatWhen(s.last_pass.at, timeZone)}${s.last_pass.errors > 0 ? `, ${plural(s.last_pass.errors, "error", "errors")}` : ""}.`}
       </p>
       {s.last_pass?.stopped != null && <p>The last sync stopped early: {s.last_pass.stopped}.</p>}
-      {s.role !== null && <p>Role: {s.role}</p>}
-      {s.blocked_lists.length > 0 && (
+      {s.role !== null && <p>Role: {s.role === "admin" ? "Admin" : "Member"}</p>}
+      {blocked.length > 0 && (
         <div>
-          <p>Blocked lists:</p>
+          <p>Lists not synced yet, because their links haven't all been read:</p>
           <ul>
-            {s.blocked_lists.map((b) => (
-              <li key={b.list}>{b.reason === null ? b.list : `${b.list}: ${b.reason}`}</li>
+            {blocked.map((name, i) => (
+              <li key={i}>{name}</li>
             ))}
           </ul>
         </div>
@@ -375,14 +377,11 @@ export function AdapterStatus({
           {s.planned_writes.length > 0 && (
             <ul>
               {s.planned_writes.slice(0, 20).map((w, i) => (
-                <li key={i}>{[w.field, w.reason].filter((x) => x !== null).join(": ")}</li>
+                <li key={i}>{`To-do ${w.todo}: ${w.fields.join(", ")} (${w.reason === "owner_deleted" ? "deleted in Potem" : "edited in Potem"})`}</li>
               ))}
             </ul>
           )}
         </div>
-      )}
-      {s.backfill_failing > 0 && (
-        <p>Backfill stopped short: {plural(s.backfill_failing, "task", "tasks")} failed to load their steps, links or files.</p>
       )}
       {s.removal !== null && (
         <p>
@@ -495,6 +494,7 @@ export function AdapterSettings({
   id,
   api,
   sealSecret,
+  refreshInfo,
   today,
   timeZone,
   onBack,
@@ -502,6 +502,8 @@ export function AdapterSettings({
   id: string;
   api: ApiFetch;
   sealSecret: Host["sealSecret"];
+  /** Re-reads the server's info (the loader's refreshInfo). */
+  refreshInfo: () => Promise<void>;
   today: string;
   timeZone: string;
   onBack(): void;
@@ -521,6 +523,12 @@ export function AdapterSettings({
       mounted.current = false;
     };
   }, []);
+
+  // The adapter reports its synced fields after the save or action answered,
+  // so the read made then can be early: read again when the page closes.
+  const refreshRef = useRef(refreshInfo);
+  refreshRef.current = refreshInfo;
+  useEffect(() => () => void refreshQuietly(refreshRef.current), []);
 
   const adopt = useCallback((answer: SettingsAnswer) => {
     setLoad({ status: "ready", answer });
@@ -582,7 +590,7 @@ export function AdapterSettings({
     setNotice(null);
     setErrors({});
     try {
-      const r = await saveSettings({ api, sealSecret }, id, answer, values, secrets);
+      const r = await saveSettings({ api, sealSecret, refreshInfo }, id, answer, values, secrets);
       if (!mounted.current) return;
       const o = r.outcome;
       if (r.answer) adopt(r.answer);
@@ -602,7 +610,7 @@ export function AdapterSettings({
     setNotice(null);
     try {
       const body = action === "confirm_deletions" ? { count: answer.status.pending_deletions } : undefined;
-      const r = await runAdapterAction(api, id, action, body);
+      const r = await runAdapterAction(api, id, action, body, refreshInfo);
       if (!mounted.current) return;
       if (!r.ok) {
         // A refused count carries the current one.
@@ -638,7 +646,7 @@ export function AdapterSettings({
     if (remove === null) return;
     setWorking(true);
     try {
-      const r = await runAdapterAction(api, id, "remove", { confirm: remove.typed });
+      const r = await runAdapterAction(api, id, "remove", { confirm: remove.typed }, refreshInfo);
       if (!mounted.current) return;
       if (!r.ok) {
         say("error", r.message);

@@ -375,6 +375,7 @@ function Ready() {
           id={route.id}
           api={transport.api}
           sealSecret={(...a) => host.sealSecret(...a)}
+          refreshInfo={() => loader.refreshInfo()}
           today={today}
           timeZone={timeZone}
           onBack={() => navigate({ view: "smart", list: "my_day" })}

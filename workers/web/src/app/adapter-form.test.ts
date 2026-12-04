@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { type ApiFetch, NetworkError } from "./host.ts";
 import { type SettingsAnswer, formRows, parseSettingsAnswer, removeConfirmed, tokenWarning, writesMode } from "./adapter-form.ts";
-import { loadSettings, runAdapterAction, saveSettings } from "./adapter-api.ts";
+import { loadSettings, refreshQuietly, runAdapterAction, saveSettings } from "./adapter-api.ts";
 import { adaptersOn } from "./loader.ts";
 import { AdapterActions, AdapterForm, AdapterLinks, AdapterStatus } from "./views/AdapterSettings.tsx";
 
@@ -353,37 +353,60 @@ describe("actions", () => {
 });
 
 describe("status block", () => {
-  it("shows last sync, role, blocked lists with why, planned writes and the backfill count", () => {
+  it("shows last sync, role, blocked lists by name, planned writes and held deletions", () => {
     const a = parsed({
       status: {
         state: "active",
         writes: "dry_run",
         dry_run_completed: true,
         token_expires: "2026-12-10",
-        last_pass: { at: "2026-12-03T14:30:00.000Z", state: "active", stopped: null, errors: 2 },
+        last_pass: { at: "2026-12-03T14:30:00.000Z", state: "active", stopped: null, errors: 2, blocked_lists: ["list-2", "list-unknown"] },
         removal: null,
-        role: "owner",
-        blocked_lists: [{ list: "Team Alpha", reason: "Its links aren't read yet." }, "Team Beta"],
-        planned_writes: [{ field: "title", reason: "edited" }, { field: "due", reason: "edited" }],
-        backfill_failing: 3,
+        role: "admin",
+        pending_deletions: null,
+        planned_writes: [
+          { todo: "t-1", fields: ["title", "completed"], reason: "owner_edit", at: "2026-12-03T14:00:00.000Z" },
+          { todo: "t-2", fields: ["archived"], reason: "owner_deleted", at: "2026-12-03T14:01:00.000Z" },
+        ],
       },
     });
     const html = renderToStaticMarkup(createElement(AdapterStatus, { answer: a, name: "Ninety", today: "2026-12-03", timeZone: "UTC", notice: null, onReload: noop }));
     expect(html).toContain("2026-12-03 14:30");
     expect(html).toContain("2 errors");
-    expect(html).toContain("owner");
-    expect(html).toContain("Team Alpha");
-    expect(html).toContain("Its links aren&#x27;t read yet.");
-    expect(html).toContain("Team Beta");
+    expect(html).toContain("Role: Admin");
+    // A list the server knows shows its name, one it doesn't shows its id; no reason is made up.
+    expect(html).toContain("<li>Work</li>");
+    expect(html).toContain("<li>list-unknown</li>");
     expect(html).toContain("2 changes");
-    expect(html).toContain("3 tasks");
+    expect(html).toContain("To-do t-1: title, completed (edited in Potem)");
+    expect(html).toContain("To-do t-2: archived (deleted in Potem)");
     expect(html).toContain("expires in 7 days");
+  });
+
+  it("parses the adapter's status exactly as the Ninety adapter reports it", () => {
+    const s = parsed({
+      status: {
+        state: "error",
+        writes: "off",
+        dry_run_completed: false,
+        token_expires: null,
+        last_pass: { at: "2026-12-03T14:30:00.000Z", state: "error", stopped: "deletions_held", errors: 1, blocked_lists: [] },
+        removal: null,
+        role: "member",
+        pending_deletions: 4,
+        planned_writes: null,
+      },
+    }).status;
+    expect(s).toMatchObject({ role: "member", pending_deletions: 4, planned_writes: null, last_pass: { blocked_lists: [], stopped: "deletions_held" } });
+    // null from the adapter reads as none held, role unknown, and an old last_pass has no blocked lists.
+    const old = parsed({ status: { state: "active", role: null, pending_deletions: null, last_pass: { at: "2026-12-03T14:30:00.000Z", state: "active", stopped: null, errors: 0 } } }).status;
+    expect(old).toMatchObject({ role: null, pending_deletions: 0, last_pass: { blocked_lists: [] } });
   });
 
   it("omits what the status doesn't report", () => {
     const html = renderToStaticMarkup(createElement(AdapterStatus, { answer: parsed(), name: "Ninety", today: "2026-12-03", timeZone: "UTC", notice: null, onReload: noop }));
-    expect(html).not.toContain("Backfill");
-    expect(html).not.toContain("Blocked");
+    expect(html).not.toContain("Role");
+    expect(html).not.toContain("not synced yet,");
     expect(html).toContain("Not synced yet");
   });
 
@@ -398,7 +421,7 @@ describe("status block", () => {
 
 describe("entry point", () => {
   it("is hidden unless capabilities.adapters is true", () => {
-    const info = (capabilities: Record<string, unknown>) => ({ serverId: "s", timezone: "UTC", capabilities });
+    const info = (capabilities: Record<string, unknown>) => ({ serverId: "s", timezone: "UTC", capabilities, adapters: [] });
     expect(adaptersOn(info({ adapters: true }))).toBe(true);
     expect(adaptersOn(info({ adapters: false }))).toBe(false);
     expect(adaptersOn(info({}))).toBe(false);
@@ -418,5 +441,37 @@ describe("loadSettings", () => {
   it("answers the list choices the server added", async () => {
     const r = await loadSettings(async () => json(answer()), "ninety");
     expect(r.ok && r.answer.list_choices).toEqual(LISTS);
+  });
+});
+
+describe("refreshing the server info", () => {
+  it("refreshes after a save that went through, not after one that was refused", async () => {
+    const refresh = vi.fn(async () => {});
+    const a = parsed();
+    const ok: ApiFetch = async (_p, init) => (init?.method === "PUT" ? json({ rev: 8 }) : json(answer({ rev: 8 })));
+    await saveSettings({ api: ok, sealSecret: vi.fn(), refreshInfo: refresh }, "ninety", a, a.values, {});
+    expect(refresh).toHaveBeenCalledTimes(1);
+    const stale: ApiFetch = async () => json({ error: "stale_settings" }, 409);
+    await saveSettings({ api: stale, sealSecret: vi.fn(), refreshInfo: refresh }, "ninety", a, a.values, {});
+    const invalid: ApiFetch = async () => json({ error: "invalid_settings", errors: [] }, 422);
+    await saveSettings({ api: invalid, sealSecret: vi.fn(), refreshInfo: refresh }, "ninety", a, a.values, {});
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes after an action that went through, not after a refused one", async () => {
+    const refresh = vi.fn(async () => {});
+    await runAdapterAction(async () => json({ state: "enabling" }), "ninety", "enable", undefined, refresh);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await runAdapterAction(async () => json({ error: "busy" }, 409), "ninety", "enable", undefined, refresh);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("never lets a failed refresh undo or hide the save", async () => {
+    const a = parsed();
+    const api: ApiFetch = async (_p, init) => (init?.method === "PUT" ? json({ rev: 8 }) : json(answer({ rev: 8 })));
+    const r = await saveSettings({ api, sealSecret: vi.fn(), refreshInfo: async () => Promise.reject(new Error("offline")) }, "ninety", a, a.values, {});
+    expect(r.outcome).toEqual({ kind: "saved" });
+    await expect(refreshQuietly(async () => Promise.reject(new Error("x")))).resolves.toBeUndefined();
+    await expect(refreshQuietly(undefined)).resolves.toBeUndefined();
   });
 });
