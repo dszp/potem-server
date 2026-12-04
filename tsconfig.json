@@ -16,5 +16,5 @@
     "paths": { "@potem/core/*": ["./packages/core/*"], "@potem/ninety/*": ["./packages/ninety/*"], "@potem/adapters/*": ["./packages/adapters/*"] },
     "noEmit": true
   },
-  "include": ["workers/server/src/**/*", "packages/**/*", "workers/server/test/**/*", "workers/server/test-node/**/*", "workers/server/worker-configuration.d.ts"]
+  "include": ["workers/server/src/**/*", "workers/adapter-ninety/**/*", "packages/**/*", "workers/server/test/**/*", "workers/server/test-node/**/*", "workers/server/worker-configuration.d.ts"]
 }

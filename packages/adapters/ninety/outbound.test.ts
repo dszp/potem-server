@@ -20,8 +20,16 @@ function sources(d: string): string[] {
 
 const SETTINGS_WRITE = /\bputSettings\(/g;
 // Settings are saved through lifecycle.ts saveSettings, which starts a new
-// writes generation; only the stores implement putSettings.
-const SETTINGS_WRITERS = ["packages/adapters/ninety/lifecycle.ts", "packages/adapters/ninety/memory-store.ts", "packages/adapters/ninety/ports.ts", "packages/adapters/ninety/store-contract.ts"];
+// writes generation; only the stores implement putSettings. Each host's store
+// is named here, so a new file that calls it fails this test instead of
+// matching a pattern (the Node host's store joins the list in Task 20).
+const SETTINGS_WRITERS = [
+  "packages/adapters/ninety/lifecycle.ts",
+  "packages/adapters/ninety/memory-store.ts",
+  "packages/adapters/ninety/ports.ts",
+  "packages/adapters/ninety/store-contract.ts",
+  "workers/adapter-ninety/src/state-do.ts",
+];
 
 function filesMatching(re: RegExp): string[] {
   const hits: string[] = [];
@@ -36,7 +44,7 @@ function filesMatching(re: RegExp): string[] {
 
 describe("settings", () => {
   it("are written only by saveSettings and the stores", () => {
-    const outside = [...new Set(filesMatching(SETTINGS_WRITE))].filter((f) => !SETTINGS_WRITERS.includes(f) && !/\/hosts\/.*store/.test(f));
+    const outside = [...new Set(filesMatching(SETTINGS_WRITE))].filter((f) => !SETTINGS_WRITERS.includes(f));
     expect(outside).toEqual([]);
   });
 });
