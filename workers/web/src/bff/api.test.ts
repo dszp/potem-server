@@ -1237,3 +1237,169 @@ describe("apiRoute", () => {
     expect(apiRoute("tasks/" + "a".repeat(128))?.path).toBe("/api/v1/tasks/" + "a".repeat(128));
   });
 });
+
+describe("the adapters route kind (SYNC-API 5.8)", () => {
+  const call = (jar: Jar, path: string, method: string, body?: BodyInit | null, headers: Record<string, string> = POST_HEADERS, extra: RequestInit = {}) =>
+    jar.api(path, { method, headers: method === "GET" ? {} : headers, body: body ?? null, ...extra });
+  const adapterCalls = () => server.apiRequests.filter((r) => r.path.startsWith("/api/v1/adapters"));
+  const reply = (status: number, body: unknown, headers: Record<string, string> = {}) => {
+    server.apiReply = () =>
+      new Response(body === null ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+  };
+
+  it("allows the four adapter paths and refuses others", async () => {
+    const jar = await signedIn();
+    expect((await call(jar, "adapters", "GET")).status).toBe(200);
+    expect((await call(jar, "adapters/example/settings", "GET")).status).toBe(200);
+    expect((await call(jar, "adapters/example/settings", "PUT", '{"values":{}}')).status).toBe(200);
+    expect((await call(jar, "adapters/example/actions/pause", "POST", "{}")).status).toBe(200);
+    expect(adapterCalls().map((r) => `${r.method} ${r.path}`)).toEqual([
+      "GET /api/v1/adapters",
+      "GET /api/v1/adapters/example/settings",
+      "PUT /api/v1/adapters/example/settings",
+      "POST /api/v1/adapters/example/actions/pause",
+    ]);
+    server.apiRequests.length = 0;
+    for (const path of ["adapters/", "adapters/example", "adapters/example/other", "adapters/example/settings/x", "adapters/example/actions", "adapters/example/actions/pause/x"]) {
+      expect((await call(jar, path, "GET")).status, path).toBe(404);
+    }
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("answers 405 naming the path's methods for any other", async () => {
+    const jar = await signedIn();
+    const cases: [string, string, string][] = [
+      ["adapters", "POST", "GET"],
+      ["adapters", "PUT", "GET"],
+      ["adapters/example/settings", "POST", "GET, PUT"],
+      ["adapters/example/settings", "DELETE", "GET, PUT"],
+      ["adapters/example/actions/enable", "GET", "POST"],
+      ["adapters/example/actions/enable", "PUT", "POST"],
+    ];
+    for (const [path, method, allow] of cases) {
+      const res = await call(jar, path, method, method === "GET" ? null : "{}");
+      expect(res.status, `${method} ${path}`).toBe(405);
+      expect(res.headers.get("allow"), `${method} ${path}`).toBe(allow);
+    }
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("PUT and POST need CSRF headers", async () => {
+    const jar = await signedIn();
+    const targets: [string, string][] = [
+      ["adapters/example/settings", "PUT"],
+      ["adapters/example/actions/pause", "POST"],
+    ];
+    for (const [path, method] of targets) {
+      for (const [label, headers] of [
+        ["no X-Potem", { origin: WEB, "content-type": "application/json" }],
+        ["no Origin", { "x-potem": "1", "content-type": "application/json" }],
+        ["foreign Origin", { ...POST_HEADERS, origin: "https://evil.example.com" }],
+      ] as const) {
+        expect((await call(jar, path, method, "{}", headers)).status, `${method} ${label}`).toBe(403);
+      }
+    }
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("rejects a bad id or action with 400", async () => {
+    const jar = await signedIn();
+    for (const path of ["adapters/Example/settings", "adapters/1x/settings", "adapters/a/settings", `adapters/a${"b".repeat(32)}/settings`, "adapters/ex-ample/settings", "adapters/example/actions/launch", "adapters/example/actions/Enable"]) {
+      const res = await call(jar, path, path.includes("actions") ? "POST" : "PUT", "{}");
+      expect(res.status, path).toBe(400);
+    }
+    expect(server.apiRequests).toHaveLength(0);
+  });
+
+  it("passes adapter 409, 422, 502 and 503 through unchanged, Retry-After included", async () => {
+    const jar = await signedIn();
+    const cases: [number, unknown, Record<string, string>][] = [
+      [409, { error: "stale_settings" }, {}],
+      [422, { error: "invalid_settings", errors: [{ field: "teams.42.todos", message: "not a list" }] }, {}],
+      [502, { error: "adapter_bad_response" }, {}],
+      [503, { error: "adapter_unavailable", retry: true }, { "retry-after": "30" }],
+      [409, { error: "busy", retry: true }, {}],
+    ];
+    for (const [status, body, headers] of cases) {
+      reply(status, body, headers);
+      const res = await call(jar, "adapters/example/settings", "PUT", '{"values":{}}');
+      expect(res.status).toBe(status);
+      expect(await res.json()).toEqual(body);
+      expect(res.headers.get("retry-after")).toBe(headers["retry-after"] ?? null);
+    }
+  });
+
+  it("passes a 204 through with no body and never forwards Set-Cookie", async () => {
+    const jar = await signedIn();
+    server.apiReply = () => new Response(null, { status: 204, headers: { "set-cookie": "a=b" } });
+    const res = await call(jar, "adapters/example/actions/pause", "POST", "{}");
+    expect(res.status).toBe(204);
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(await res.text()).toBe("");
+  });
+
+  it("still replaces an upstream 401 and 3xx", async () => {
+    const jar = await signedIn();
+    server.apiReply = () => new Response('{"error":"x"}', { status: 401, headers: { location: "https://elsewhere.example.com" } });
+    let res = await call(jar, "adapters", "GET");
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "session_refresh_needed" });
+    server.apiReply = () => new Response(null, { status: 302, headers: { location: "https://team.cloudflareaccess.com/x" } });
+    res = await call(jar, "adapters/example/settings", "PUT", "{}");
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "upstream_redirect" });
+    expect(res.headers.get("location")).toBeNull();
+  });
+
+  it("forwards the exact bytes with the bearer token and JSON type only", async () => {
+    const jar = await signedIn();
+    const session = (await jar.unseal<Session>(SESSION_COOKIE))!;
+    const text = '{ "values":\n {"token":"é"} }';
+    await call(jar, "adapters/example/settings", "PUT", text, { ...POST_HEADERS, "content-type": "application/json; charset=utf-8", cookie: "x=y" });
+    const [seen] = adapterCalls();
+    expect(new TextDecoder().decode(seen.body!)).toBe(text);
+    expect(seen.headers.get("authorization")).toBe(`Bearer ${session.access_token}`);
+    expect(seen.headers.get("content-type")).toBe("application/json");
+    expect(seen.headers.get("cookie")).toBeNull();
+  });
+
+  it("allows a bodiless action but refuses a non-JSON body with 415", async () => {
+    const jar = await signedIn();
+    expect((await call(jar, "adapters/example/actions/enable", "POST", null, { "x-potem": "1", origin: WEB })).status).toBe(200);
+    const res = await call(jar, "adapters/example/actions/enable", "POST", "x", { ...POST_HEADERS, "content-type": "text/plain" });
+    expect(res.status).toBe(415);
+    expect(adapterCalls()).toHaveLength(1);
+  });
+
+  it("refuses a body over 64 KiB before reading it upstream", async () => {
+    const jar = await signedIn();
+    const declared = await call(jar, "adapters/example/settings", "PUT", batchOfSize(64 * 1024 + 1));
+    expect(declared.status).toBe(413);
+    const { stream, state } = chunkedBody(100, 1024);
+    const chunked = await call(jar, "adapters/example/settings", "PUT", stream, POST_HEADERS, { duplex: "half" } as RequestInit);
+    expect(chunked.status).toBe(413);
+    expect(state.pulled).toBeLessThan(100);
+    expect(adapterCalls()).toHaveLength(0);
+    expect((await call(jar, "adapters/example/settings", "PUT", batchOfSize(64 * 1024))).status).toBe(200);
+  });
+
+  it("answers signed-out and refresh-needed before reading a write body", async () => {
+    const jar = await signedIn();
+    now += 11.5 * 3600; // past the refresh window
+    const res = await call(jar, "adapters/example/actions/pause", "POST", "{}");
+    expect([401]).toContain(res.status);
+    expect(adapterCalls()).toHaveLength(0);
+  });
+});
+
+describe("apiRoute for adapters", () => {
+  it("names the methods each path takes", () => {
+    expect(apiRoute("adapters")).toEqual({ path: "/api/v1/adapters", methods: ["GET"], kind: "adapters" });
+    expect(apiRoute("adapters/example/settings")).toEqual({ path: "/api/v1/adapters/example/settings", methods: ["GET", "PUT"], kind: "adapters" });
+    expect(apiRoute("adapters/example/actions/confirm_deletions")).toEqual({
+      path: "/api/v1/adapters/example/actions/confirm_deletions",
+      methods: ["POST"],
+      kind: "adapters",
+    });
+  });
+});
