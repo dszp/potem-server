@@ -76,6 +76,35 @@ describe("NinetyClient", () => {
     expect(calls[0].body).toMatchObject({ dueDateFrom: "2026-01-01", dueDateTo: "2026-02-01" });
   });
 
+  it("queryTodos sends isPersonal when asked, for the caller's personal to-dos", async () => {
+    const { client, calls } = mk([json({ items: [todo(1)], totalCount: 1 })]);
+    expect(await client.queryTodos({ isPersonal: true })).toHaveLength(1);
+    expect(calls[0].body).toMatchObject({ isPersonal: true });
+  });
+
+  it("pages that repeat ids on two walks in a row are bad_response, never a short list", async () => {
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, k) => todo(from + k));
+    // The second page repeats 50 of the first: 150 rows, 100 to-dos. Both walks see it.
+    const short = [json({ items: page(1, 100), totalCount: 150 }), json({ items: page(51, 50), totalCount: 150 })];
+    const { client, calls } = mk([...short, ...short]);
+    expect((await caught(client.queryTodos({}))).code).toBe("bad_response");
+    expect(calls.map((c) => c.body.page), "one retry of the whole walk").toEqual([1, 2, 1, 2]);
+  });
+
+  it("a walk that comes up short is retried once from the first page", async () => {
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, k) => todo(from + k));
+    const { client, calls } = mk([
+      json({ items: page(1, 100), totalCount: 150 }),
+      json({ items: page(51, 50), totalCount: 150 }), // short: repeats 50
+      json({ items: page(1, 100), totalCount: 150 }),
+      json({ items: page(101, 50), totalCount: 150 }),
+    ]);
+    const out = await client.queryTodos({});
+    expect(out).toHaveLength(150);
+    expect(new Set(out.map((t) => t.id)).size).toBe(150);
+    expect(calls.map((c) => c.body.page)).toEqual([1, 2, 1, 2]);
+  });
+
   it("a short page before totalCount is bad_response", async () => {
     const { client } = mk([json({ items: [todo(1)], totalCount: 150 })]);
     expect((await caught(client.queryTodos({}))).code).toBe("bad_response");
@@ -158,6 +187,55 @@ describe("NinetyClient", () => {
     expect(m).toMatchObject({ id: ID(7), userId: ID(90) });
     expect(m).not.toHaveProperty("_id");
     expect(m).not.toHaveProperty("ownedByUserId");
+  });
+
+  it("queryRocks sends archived and every future scope", async () => {
+    const { client, calls } = mk([json({ items: [], totalCount: 0 })]);
+    await client.queryRocks({ userIds: [ID(90)], archived: true });
+    expect(calls[0].body).toMatchObject({ archived: true, futureScope: "all", userIds: ID(90) });
+  });
+
+  it("rockMilestones takes an array or the single object the spec documents", async () => {
+    const m = (n: number) => ({ _id: ID(n), rockId: ID(3), companyId: ID(91), teamId: ID(5), ownedByUserId: ID(90), title: `M${n}`, dueDate: "2026-02-01T00:00:00.000Z", isDone: false, isDeleted: false });
+    // The spec types GET /rocks/{id}/milestones as one MilestoneResponseDTO while
+    // describing it as "all Milestones"; both shapes are read.
+    expect((await mk([json(m(7))]).client.rockMilestones(ID(3))).map((x) => x.id)).toEqual([ID(7)]);
+    expect((await mk([json([m(7), m(8)])]).client.rockMilestones(ID(3))).map((x) => x.id)).toEqual([ID(7), ID(8)]);
+    expect((await caught(mk([json("nope")]).client.rockMilestones(ID(3)))).code).toBe("bad_response");
+  });
+
+  it("rockMilestones reads {}, null and [] as no milestones", async () => {
+    for (const body of [{}, null, []]) expect(await mk([json(body)]).client.rockMilestones(ID(3))).toEqual([]);
+    // An object with fields but no id is still malformed.
+    expect((await caught(mk([json({ title: "M" })]).client.rockMilestones(ID(3)))).code).toBe("bad_response");
+  });
+
+  it("companyMilestones walks the cursor by id with limit 100 and maps the owner", async () => {
+    const row = (n: number) => ({ id: ID(n), companyId: ID(91), rockId: ID(3), teamId: ID(5), userId: ID(90), title: `M${n}`, isDone: false, dueDate: "2026-02-01T00:00:00.000Z", rockTitle: "R" });
+    const { client, calls } = mk([
+      json({ data: [row(1)], pagination: { nextToken: "cursor-2" } }),
+      json({ data: [row(2)], pagination: { nextToken: null } }),
+    ]);
+    const out = await client.companyMilestones({ deleted: true });
+    expect(out.map((m) => [m.id, m.userId, m.isDeleted])).toEqual([[ID(1), ID(90), false], [ID(2), ID(90), false]]);
+    const q = new URL(calls[0].url).searchParams;
+    expect([calls[0].path, q.get("limit"), q.get("deleted"), q.get("sortBy"), q.get("sortOrder"), q.get("nextToken")]).toEqual(["/milestones/company", "100", "true", "id", "asc", null]);
+    expect(new URL(calls[1].url).searchParams.get("nextToken")).toBe("cursor-2");
+    expect((await caught(mk([json({}, 403)]).client.companyMilestones({ deleted: false }))).code).toBe("forbidden");
+  });
+
+  it("getRock and getMilestone read by id and return null on 404", async () => {
+    const rock = { _id: ID(3), userId: ID(90), teamId: ID(5), companyId: ID(91), title: "R", archived: false, deleted: false, completed: false, dueDate: "2026-03-31T00:00:00.000Z", statusCode: "ON_TRACK" };
+    const ms = { _id: ID(7), rockId: ID(3), companyId: ID(91), teamId: ID(5), ownedByUserId: ID(90), title: "M", dueDate: "2026-02-01T00:00:00.000Z", isDone: false, isDeleted: false };
+    const a = mk([json(rock)]);
+    expect(await a.client.getRock(ID(3))).toMatchObject({ id: ID(3), userId: ID(90) });
+    expect(a.calls[0]).toMatchObject({ method: "GET", path: `/rocks/${ID(3)}` });
+    const b = mk([json(ms)]);
+    expect(await b.client.getMilestone(ID(7))).toMatchObject({ id: ID(7), userId: ID(90) });
+    expect(b.calls[0]).toMatchObject({ method: "GET", path: `/milestones/${ID(7)}` });
+    expect(await mk([json({}, 404)]).client.getRock(ID(3))).toBeNull();
+    expect(await mk([json({}, 404)]).client.getMilestone(ID(7))).toBeNull();
+    expect((await caught(mk([]).client.getRock("bad"))).code).toBe("bad_request");
   });
 
   it("maps 401 to unauthorized and never retries it", async () => {
@@ -274,8 +352,9 @@ describe("NinetyClient", () => {
   it("a client without allowWrites sends only GET and the two query POSTs", async () => {
     const { client, calls } = mk((c) => {
       if (c.path === "/todos/query/paged" || c.path === "/rocks/query/paged") return json({ items: [], totalCount: 0 });
-      if (c.path === "/todos/company") return json({ data: [], pagination: { nextToken: null } });
+      if (c.path === "/todos/company" || c.path === "/milestones/company") return json({ data: [], pagination: { nextToken: null } });
       if (c.path === `/todos/${ID(1)}`) return json(todo(1));
+      if (c.path === `/rocks/${ID(3)}` || c.path === `/milestones/${ID(7)}`) return json({}, 404);
       return json([]);
     });
     const methods: Array<[string, () => Promise<unknown>]> = [
@@ -286,14 +365,20 @@ describe("NinetyClient", () => {
       ["getTodo", () => client.getTodo(ID(1))],
       ["companyTodos", () => client.companyTodos({ deleted: false })],
       ["queryRocks", () => client.queryRocks({})],
+      ["getRock", () => client.getRock(ID(3))],
       ["rockMilestones", () => client.rockMilestones(ID(3))],
+      ["getMilestone", () => client.getMilestone(ID(7))],
+      ["companyMilestones", () => client.companyMilestones({ deleted: false })],
       ["updateTodo", () => client.updateTodo(ID(1), { title: "x" }).catch(() => undefined)],
     ];
     for (const [name, run] of methods) await run().catch((e) => { if (name !== "updateTodo") throw e; });
     // Every method on the interface is in the walk.
     expect(methods.map(([n]) => n).sort()).toEqual(Object.keys(client).sort());
-    const seen = new Set(calls.map((c) => `${c.method} ${c.path.replace(ID(1), "{id}").replace(ID(3), "{id}")}`));
+    const seen = new Set(calls.map((c) => `${c.method} ${c.path.replace(ID(1), "{id}").replace(ID(3), "{id}").replace(ID(7), "{id}")}`));
     expect([...seen].sort()).toEqual([
+      "GET /milestones/company",
+      "GET /milestones/{id}",
+      "GET /rocks/{id}",
       "GET /rocks/{id}/milestones",
       "GET /teams",
       "GET /todos/company",
@@ -302,5 +387,26 @@ describe("NinetyClient", () => {
       "POST /rocks/query/paged",
       "POST /todos/query/paged",
     ]);
+  });
+});
+
+describe("request deadline", () => {
+  it("a fetch that never answers is cut off and reported as network", async () => {
+    let seen: AbortSignal | null | undefined;
+    const c = createNinetyClient({
+      token: TOKEN,
+      timeoutMs: 20,
+      fetch: (_url, init) => {
+        seen = init?.signal;
+        return new Promise<Response>(() => {});
+      },
+    });
+    await expect(c.teams()).rejects.toMatchObject({ name: "NinetyError", code: "network" });
+    expect(seen?.aborted).toBe(true);
+  });
+
+  it("a body that never ends is cut off and reported as network", async () => {
+    const c = createNinetyClient({ token: TOKEN, timeoutMs: 20, fetch: async () => new Response(new ReadableStream({ start() {} }), { status: 200 }) });
+    await expect(c.teams()).rejects.toMatchObject({ name: "NinetyError", code: "network" });
   });
 });

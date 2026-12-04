@@ -95,6 +95,26 @@ describe("adapter writes (standalone)", () => {
     await h.handler.drain();
   });
 
+  it("re-marking its own task outside scope applies; a different mark is adapter_scope", async () => {
+    const h = await setup();
+    const out = sid(20);
+    const link = sid(21);
+    expect((await h.adapter("task.create", sid(22), {
+      list_id: LIST_IN, title: "Mine", source_external_id: "example:m1",
+      link: { url: "https://app.example.com/r/m1", external_id: "example:m1" },
+    })).status).toBe("applied");
+    await h.core.applyStandalone({ op: "list.create", sid: out, name: "Elsewhere" });
+    await h.core.applyStandalone({ op: "task.move", task: sid(22), list: out });
+    await h.core.applyStandalone({ op: "link.delete", link: h.links(sid(22))[0].id });
+    await h.core.applyStandalone({ op: "link.create", sid: link, task: sid(22), url: "https://app.example.com/r/m1", title: "M1", application_name: "Example" });
+    const other = await h.adapter("link.update", link, { external_id: "example:m2", url: "https://app.example.com/r/m1" });
+    expect(other).toMatchObject({ status: "rejected", error: "adapter_scope" });
+    const same = await h.adapter("link.update", link, { external_id: "example:m1", url: "https://app.example.com/r/m1" });
+    expect(same.status).toBe("applied");
+    expect(h.links(sid(22))).toMatchObject([{ id: link, external_id: "example:m1" }]);
+    await h.handler.drain();
+  });
+
   it("list.delete reads emptiness from the index", async () => {
     const h = await setup();
     expect((await h.adapter("list.create", sid(10), { name: "Adapter list" })).status).toBe("applied");

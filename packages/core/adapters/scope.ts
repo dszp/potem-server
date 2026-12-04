@@ -1,8 +1,9 @@
 // What an adapter may change through POST /sync/mutations. The owner's
 // mutations pass through applyBatch unchecked; an adapter's each go through
 // checkAdapterMutation first (sync/mutations.ts CallerRules), inside the
-// batch's write lease. An adapter writes only into the lists the owner put in
-// its scope and only to tasks it owns; everything else is adapter_scope.
+// batch's write lease. An adapter creates, moves and adopts tasks only within
+// the lists the owner put in its scope, and edits or deletes only tasks it
+// owns, wherever they are; everything else is adapter_scope.
 // Every refusal is the same `adapter_scope` (but for a create of a sid the
 // adapter itself owns), decided before the batch resolves any sid, so the
 // answers never tell an adapter whether something outside its scope exists.
@@ -110,15 +111,18 @@ export async function checkAdapterMutation(
       const kind = m.op === "step.create" ? "step" : "link";
       return allowedIf(attempt.retry || !(await ctx.known(kind, m.sid)) || (await owns(await ctx.taskOf(kind, m.sid))));
     }
-    // With external_id this is an adoption (sync/executor.ts): the link's task
-    // is in a scope list and no adapter, or this one, owns it yet. Without,
-    // an edit of its own task's link.
+    // With external_id this is an adoption (sync/executor.ts) of a task no
+    // adapter owns, which must be in a scope list, or the adapter marking a
+    // link of its own task again, wherever the task is: the executor
+    // (adoptLink) then requires the mark to be the task's own. Without, an
+    // edit of its own task's link.
     case "link.update": {
       const task = await ctx.taskOf("link", m.sid);
       if (f.external_id === undefined) return allowedIf(await owns(task));
-      if (task === null || !inScope(await ctx.listOf(task))) return SCOPE_ERROR;
+      if (task === null) return SCOPE_ERROR;
       const owner = await ctx.ownerOf(task);
-      return allowedIf(owner === null || owner === ctx.adapterId);
+      if (owner === ctx.adapterId) return null;
+      return allowedIf(owner === null && inScope(await ctx.listOf(task)));
     }
     // Only a list the adapter made; the executor checks, under the lease,
     // that it isn't excluded and holds no task.

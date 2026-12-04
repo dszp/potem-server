@@ -1,0 +1,486 @@
+// The adapter's relay surface and tick (handler.ts) against the real Node
+// handler, with a stub Ninety. Nothing here reaches Ninety.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { NinetyError } from "@potem/ninety/client";
+import type { NinetyTodo } from "@potem/ninety/types";
+import { fromBase64Url } from "../base64url";
+import { sealSecret } from "../seal";
+import { createNinetyAdapter, type NinetyAdapter } from "./handler";
+import { IDENTITY_META } from "./identity";
+import { localState, saveSettings, syncPass } from "./lifecycle";
+import { ninetyWorld } from "./lifecycle-harness.test-support";
+import { LIST_A, LIST_B, NOW, ORIGIN, createdFor, setup, todo, todoId } from "./node-harness.test-support";
+import { StaleSettings, type AdapterDeps } from "./ports";
+import { createPotemApi, PotemError } from "./potem-api";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const MIN = 60_000;
+const at = (ms: number) => new Date(NOW.getTime() + ms);
+const snapId = (n: number) => `todo-${todoId(n)}`;
+
+type Answer = { status: number; body: any };
+
+function request(method: string, path: string, body?: unknown, headers: Record<string, string> = {}, signal?: AbortSignal): Request {
+  return new Request(`https://adapter.internal${path}`, {
+    method,
+    headers: { "content-type": "application/json", "x-potem-request-id": crypto.randomUUID(), ...headers },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+async function call(a: NinetyAdapter, method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Answer> {
+  return read(await a.relay(request(method, path, body, headers)));
+}
+
+async function read(res: Response): Promise<Answer> {
+  return { status: res.status, body: res.status === 204 ? null : await res.json() };
+}
+
+// The form as the apps would read it, and a token sealed to its key.
+async function sealed(a: NinetyAdapter, token: string, rev?: number) {
+  const g = await call(a, "GET", "/settings");
+  const pub = fromBase64Url(g.body.public_key as string);
+  if (!pub) throw new Error("no public key");
+  return { form: g.body, token: await sealSecret(pub, "ninety", "token", rev ?? (g.body.rev as number), token) };
+}
+
+async function world(todos: NinetyTodo[] = [todo(1)]) {
+  const h = await setup();
+  const n = ninetyWorld(h, todos);
+  return { h, n };
+}
+
+async function active(todos: NinetyTodo[] = [todo(1)]) {
+  const { h, n } = await world(todos);
+  await n.enabled("active");
+  expect((await syncPass(n.deps())).inbound?.created).toBe(todos.length);
+  return { h, n };
+}
+
+// Deps whose Potem API uses whichever credential the adapter holds.
+const withCredentials = (h: Awaited<ReturnType<typeof setup>>, d: AdapterDeps): AdapterDeps => ({
+  ...d,
+  potem: (credential: string) => createPotemApi({ origin: ORIGIN, credential, send: (req: Request) => h.handler.adapterApi(req) }),
+});
+
+describe("GET /settings", () => {
+  it("GET settings never returns the token", async () => {
+    const { h, n } = await world();
+    await n.enabled("active");
+    await h.store.putSecret("token", "tok-0123456789-not-for-the-server");
+    const a = createNinetyAdapter(n.deps());
+    const r = await call(a, "GET", "/settings");
+    expect(r.status).toBe(200);
+    expect(Object.keys(r.body).sort()).toEqual(["public_key", "rev", "schema", "status", "values"]);
+    expect(r.body.values.token).toEqual({ set: true, expires: null });
+    expect(r.body.rev).toBe(1);
+    expect(r.body.schema.fields.map((f: { id: string }) => f.id)).toContain("teams");
+    // P-256 uncompressed, 65 bytes, base64url.
+    expect(fromBase64Url(r.body.public_key)?.length).toBe(65);
+    const text = JSON.stringify(r.body);
+    expect(text).not.toContain("tok-0123456789-not-for-the-server");
+    expect(text).not.toContain(h.token);
+    const jwk = JSON.parse((await h.store.getSecret("private_key"))!) as { d: string };
+    expect(text).not.toContain(jwk.d);
+    // The same key on the next read.
+    expect((await call(a, "GET", "/settings")).body.public_key).toBe(r.body.public_key);
+    await h.handler.drain();
+  });
+
+  it("shows an unset token, list refs as stored and no list names", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const r = await call(a, "GET", "/settings");
+    expect(r.body.values.token).toEqual({ set: false, expires: null });
+    expect(r.body.values.teams).toEqual({
+      bbbbbbbbbbbbbbbbbbbbbbb1: { todos: LIST_A, rocks: null, milestones: "off" },
+      bbbbbbbbbbbbbbbbbbbbbbb2: { todos: LIST_B, rocks: null, milestones: "off" },
+    });
+    expect(JSON.stringify(r.body)).not.toContain("Team A");
+    expect(r.body.status).toMatchObject({ state: "off", writes: "off", last_pass: null });
+    await h.handler.drain();
+  });
+});
+
+describe("the sealing key", () => {
+  it("a removal's wipe takes the key with it: the next read makes a new one", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const first = (await call(a, "GET", "/settings")).body.public_key;
+    await h.store.wipe();
+    const next = (await call(a, "GET", "/settings")).body.public_key;
+    expect(next).not.toBe(first);
+    const jwk = JSON.parse((await h.store.getSecret("private_key"))!) as { x: string };
+    expect(fromBase64Url(next)!.slice(1, 33)).toEqual(fromBase64Url(jwk.x));
+    await h.handler.drain();
+  });
+
+  it("no key is made while removing: public_key is null", async () => {
+    const { h, n } = await world();
+    await h.store.putMeta("state", "removing");
+    const a = createNinetyAdapter(n.deps());
+    const r = await call(a, "GET", "/settings");
+    expect(r.status).toBe(200);
+    expect(r.body.public_key).toBeNull();
+    expect(await h.store.getSecret("private_key")).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("two first reads at once make one key", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const [x, y] = await Promise.all([call(a, "GET", "/settings"), call(a, "GET", "/settings")]);
+    expect(x.body.public_key).toBe(y.body.public_key);
+    expect((await call(a, "GET", "/settings")).body.public_key).toBe(x.body.public_key);
+    await h.handler.drain();
+  });
+});
+
+describe("PUT /settings", () => {
+  it("is refused while removing", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const g = await call(a, "GET", "/settings");
+    await h.store.putMeta("state", "removing");
+    expect(await call(a, "PUT", "/settings", { rev: g.body.rev, values: g.body.values })).toEqual({ status: 409, body: { error: "invalid_state", state: "removing" } });
+    await h.handler.drain();
+  });
+
+  it("PUT with a stale rev is 409 stale_settings", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const g = await call(a, "GET", "/settings");
+    const r = await call(a, "PUT", "/settings", { rev: g.body.rev - 1, values: { ...g.body.values, poll_minutes: 30 } });
+    expect(r).toEqual({ status: 409, body: { error: "stale_settings" } });
+    expect(await h.store.getSettings()).toMatchObject({ rev: 1, settings: { poll_minutes: 5 } });
+    await h.handler.drain();
+  });
+
+  it("PUT with a sealed secret for another rev is 422 on the token field", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const { form, token } = await sealed(a, "tok-new", 7);
+    const r = await call(a, "PUT", "/settings", { rev: form.rev, values: form.values, sealed_secrets: { token } });
+    expect(r.status).toBe(422);
+    expect(r.body.error).toBe("invalid_settings");
+    expect(r.body.errors.map((e: { field: string }) => e.field)).toEqual(["token"]);
+    expect(await h.store.getSecret("token")).toBeNull();
+    expect((await h.store.getSettings()).rev).toBe(1);
+    await h.handler.drain();
+  });
+
+  it("saves the settings and a token Ninety accepts, and answers the new rev", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const { form, token } = await sealed(a, "tok-new");
+    const r = await call(a, "PUT", "/settings", { rev: form.rev, values: { ...form.values, poll_minutes: 15 }, sealed_secrets: { token } });
+    expect(r).toEqual({ status: 200, body: { rev: 2 } });
+    expect(await h.store.getSecret("token")).toBe("tok-new");
+    expect(await h.store.getMeta(IDENTITY_META)).toContain("aaaaaaaaaaaaaaaaaaaaaaa9");
+    expect(await h.store.getSettings()).toMatchObject({ rev: 2, settings: { poll_minutes: 15 } });
+    expect((await call(a, "GET", "/settings")).body.values.token).toEqual({ set: true, expires: null });
+    await h.handler.drain();
+  });
+
+  it("a save refused as stale stores no identity and no token", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const { form, token } = await sealed(a, "tok-new");
+    // Another process saved between this one's rev check and its save.
+    h.store.putSettings = async (_s, rev) => {
+      throw new StaleSettings(rev + 1, rev);
+    };
+    const r = await call(a, "PUT", "/settings", { rev: form.rev, values: { ...form.values, poll_minutes: 15 }, sealed_secrets: { token } });
+    expect(r).toEqual({ status: 409, body: { error: "stale_settings" } });
+    expect(await h.store.getMeta(IDENTITY_META)).toBeNull();
+    expect(await h.store.getSecret("token")).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("a token Ninety refuses is 422 on the token field and nothing is saved", async () => {
+    const { h, n } = await world();
+    h.ninety.usersByEmail = async () => {
+      throw new NinetyError("unauthorized", "refused", 401);
+    };
+    const a = createNinetyAdapter(n.deps());
+    const { form, token } = await sealed(a, "tok-bad");
+    const r = await call(a, "PUT", "/settings", { rev: form.rev, values: { ...form.values, poll_minutes: 15 }, sealed_secrets: { token } });
+    expect(r.status).toBe(422);
+    expect(r.body.errors.map((e: { field: string }) => e.field)).toEqual(["token"]);
+    expect(await h.store.getSecret("token")).toBeNull();
+    expect(await h.store.getSettings()).toMatchObject({ rev: 1, settings: { poll_minutes: 5 } });
+    await h.handler.drain();
+  });
+
+  it("answers invalid values as field errors", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    const g = await call(a, "GET", "/settings");
+    const r = await call(a, "PUT", "/settings", { rev: g.body.rev, values: { ...g.body.values, poll_minutes: 1, surprise: true } });
+    expect(r.status).toBe(422);
+    expect(r.body.errors.map((e: { field: string }) => e.field).sort()).toEqual(["poll_minutes", "surprise"]);
+    await h.handler.drain();
+  });
+
+  it("takes the current writes from the store, never from the request", async () => {
+    const { h, n } = await world();
+    const { settings, rev } = await h.store.getSettings();
+    await saveSettings(h.store, { ...settings, writes: ["title"] }, rev);
+    const a = createNinetyAdapter(n.deps());
+    const g = await call(a, "GET", "/settings");
+    // The same fields, kept while saving something else: no dry run needed.
+    expect((await call(a, "PUT", "/settings", { rev: g.body.rev, values: { ...g.body.values, poll_minutes: 10 } })).status).toBe(200);
+    // A body can't say what the current writes are, or that a dry run finished.
+    const r = await call(a, "PUT", "/settings", {
+      rev: g.body.rev + 1,
+      values: { ...g.body.values, writes: ["title", "due"] },
+      currentWrites: ["title", "due"],
+      dryRunCompleted: true,
+    });
+    expect(r.status).toBe(422);
+    expect(r.body.errors.map((e: { field: string }) => e.field)).toEqual(["writes"]);
+    await h.handler.drain();
+  });
+});
+
+describe("POST /actions", () => {
+  it("a retried enable replaces the stored credential", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    expect(await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": "pad_first" })).toEqual({ status: 200, body: { state: "enabling" } });
+    expect(await h.store.getSecret("credential")).toBe("pad_first");
+    // The server didn't keep that enable; the owner's next one reaches an adapter still enabling.
+    expect(await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": "pad_second" })).toEqual({ status: 200, body: { state: "enabling" } });
+    expect(await h.store.getSecret("credential")).toBe("pad_second");
+    await h.handler.drain();
+  });
+
+  it("enable forgets the last report, so the next one is sent", async () => {
+    const { h, n } = await active();
+    await h.store.putMeta("state", "error");
+    await h.store.putMeta("reported", JSON.stringify({ state: "active", synced_fields: [] }));
+    const a = createNinetyAdapter(n.deps());
+    expect((await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": h.token })).status).toBe(200);
+    expect(await h.store.getMeta("reported")).toBe("");
+    await h.handler.drain();
+  });
+
+  it("passes the credential only to enable", async () => {
+    const { h, n } = await active();
+    await h.store.putMeta("state", "error");
+    const a = createNinetyAdapter(n.deps());
+    expect((await call(a, "POST", "/actions/pause", {}, { "x-potem-adapter-credential": "pad_other" })).body).toEqual({ state: "paused" });
+    expect(await h.store.getSecret("credential")).toBe(h.token);
+    await h.handler.drain();
+  });
+});
+
+describe("the tick", () => {
+  it("tick moves enabling to active", async () => {
+    const { h, n } = await world();
+    await n.enabled("enabling");
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(NOW);
+    expect(await localState(h.store)).toBe("active");
+    expect(h.task(createdFor(1))).not.toBeNull();
+    expect((await h.core.adapterStates()).map((s) => s.state)).toEqual(["active"]);
+    await h.handler.drain();
+  });
+
+  it("tick does nothing while paused", async () => {
+    const { h, n } = await active();
+    const a = createNinetyAdapter(n.deps());
+    expect((await call(a, "POST", "/actions/pause", {})).body).toEqual({ state: "paused" });
+    const builds = n.builds.length;
+    h.requests.length = 0;
+    await a.tick(at(60 * MIN));
+    expect(n.builds.length).toBe(builds);
+    expect(h.requests).toEqual([]);
+    expect(await localState(h.store)).toBe("paused");
+    await h.handler.drain();
+  });
+
+  it("tick does nothing while off", async () => {
+    const { h, n } = await world();
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(NOW);
+    expect(n.builds).toEqual([]);
+    expect(h.requests).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("tick runs a pass while active only when poll_minutes says it is due", async () => {
+    const { h, n } = await active();
+    const a = createNinetyAdapter(n.deps());
+    const passes = () => n.builds.length;
+    let before = passes();
+    await a.tick(NOW);
+    expect(passes()).toBeGreaterThan(before);
+    before = passes();
+    await a.tick(at(MIN));
+    await a.tick(at(4 * MIN));
+    expect(passes()).toBe(before);
+    await a.tick(at(5 * MIN));
+    expect(passes()).toBeGreaterThan(before);
+    expect((await call(a, "GET", "/settings")).body.status.last_pass).toMatchObject({ at: at(5 * MIN).toISOString(), stopped: null });
+    await h.handler.drain();
+  });
+
+  it("tick drives removal forward", async () => {
+    const todos = Array.from({ length: 30 }, (_, i) => todo(i + 1));
+    const { h, n } = await active(todos);
+    // Each read of the clock is 15 s later: a tick stops after 20 s of removal.
+    let t = NOW.getTime();
+    const deps = { ...n.deps(), now: () => new Date((t += 15_000)) };
+    const a = createNinetyAdapter(deps);
+    expect((await call(a, "POST", "/actions/remove", { confirm: "Ninety.io" })).body).toMatchObject({ state: "removing" });
+    await a.tick(NOW);
+    expect(await localState(h.store)).toBe("removing");
+    expect(h.task(createdFor(1))).toBeNull();
+    expect(h.task(createdFor(30))).toBeNull();
+    expect((await call(a, "GET", "/settings")).body.status.removal).toEqual({ done: 30, total: 30 });
+    await a.tick(at(MIN));
+    expect(await localState(h.store)).toBe("off");
+    expect(await h.store.getSecret("token")).toBeNull();
+    expect(await h.core.adapterStates()).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("tick resends a report the server deferred", async () => {
+    const { h, n } = await active();
+    const real = h.potem.reportSelf;
+    h.potem.reportSelf = async () => {
+      throw new PotemError(409, "invalid_state");
+    };
+    const a = createNinetyAdapter(n.deps());
+    expect((await call(a, "POST", "/actions/pause", {})).body).toEqual({ state: "paused" });
+    expect((await h.core.adapterStates()).map((s) => s.state)).toEqual(["active"]);
+    // Still deferred: tried again next tick, not an error.
+    await a.tick(NOW);
+    expect(await localState(h.store)).toBe("paused");
+    h.potem.reportSelf = real;
+    await a.tick(at(MIN));
+    expect((await h.core.adapterStates()).map((s) => s.state)).toEqual(["paused"]);
+    await h.handler.drain();
+  });
+
+  it("tick sends a token warning not yet sent while in error", async () => {
+    const { h, n } = await active();
+    await h.store.putMeta("token_warning:refused", JSON.stringify({ key: "k1", sid: "0190a1b2-c3d4-7e5f-8a9b-00000000e777", done: false }));
+    await h.store.putMeta("state", "error");
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(NOW);
+    const warning = (await h.tasksIn(LIST_A)).find((t) => t.source?.external_id === "warning-token");
+    expect(warning?.title).toBe("Ninety sync stopped: the token was refused");
+    await h.handler.drain();
+  });
+});
+
+describe("one thing at a time", () => {
+  // A pass held inside its first feed read until the test lets it go.
+  async function heldPass() {
+    const { h, n } = await active();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inPass = new Promise<void>((r) => (entered = r));
+    const changes = h.potem.changes;
+    h.potem.changes = async (c) => {
+      entered();
+      await gate;
+      return changes(c);
+    };
+    const go = () => {
+      h.potem.changes = changes;
+      release();
+    };
+    return { h, n, inPass, go };
+  }
+
+  it("an owner's action waits for a pass in progress", async () => {
+    const { h, n, inPass, go } = await heldPass();
+    const a = createNinetyAdapter(n.deps());
+    const ticking = a.tick(NOW);
+    await inPass;
+    const acting = a.relay(request("POST", "/actions/pause", {}));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await localState(h.store)).toBe("active");
+    go();
+    await ticking;
+    expect((await read(await acting)).body).toEqual({ state: "paused" });
+    expect(await localState(h.store)).toBe("paused");
+    await h.handler.drain();
+  });
+
+  it("an action that can't start in time answers busy and never runs", async () => {
+    const { h, n, inPass, go } = await heldPass();
+    const a = createNinetyAdapter(n.deps(), { actionWaitMs: 20 });
+    const ticking = a.tick(NOW);
+    await inPass;
+    expect(await call(a, "POST", "/actions/pause", {})).toEqual({ status: 409, body: { error: "busy", retry: true } });
+    go();
+    await ticking;
+    expect(await localState(h.store)).toBe("active");
+    await h.handler.drain();
+  });
+
+  it("an action whose request was given up while waiting never runs", async () => {
+    const { h, n, inPass, go } = await heldPass();
+    const a = createNinetyAdapter(n.deps());
+    const ticking = a.tick(NOW);
+    await inPass;
+    const abort = new AbortController();
+    const acting = a.relay(request("POST", "/actions/pause", {}, {}, abort.signal));
+    abort.abort();
+    go();
+    await ticking;
+    expect((await acting).status).toBe(409);
+    expect(await localState(h.store)).toBe("active");
+    await h.handler.drain();
+  });
+});
+
+describe("enable again after the server removed the adapter alone", () => {
+  it("adopts the tasks again by their marked links and syncs them", async () => {
+    const { h, n } = await active([todo(1), todo(2)]);
+    const a = createNinetyAdapter(withCredentials(h, n.deps()));
+    await h.core.deleteAdapter("ninety");
+    await a.tick(NOW);
+    expect(await localState(h.store)).toBe("error");
+
+    // The owner deletes task 2's link meanwhile: nothing marks it as the to-do's.
+    await h.core.applyStandalone({ op: "link.delete", link: h.task(createdFor(2))!.links[0].id });
+
+    // The owner enables it again on the server.
+    const begun = await h.core.beginAdapterEnable("ninety");
+    if (!begun.ok) throw new Error("enable refused");
+    const minted = await h.core.mintAdapterCredential("ninety");
+    expect((await call(a, "POST", "/actions/enable", {}, { "x-potem-adapter-credential": minted.token })).status).toBe(200);
+    expect(await h.core.commitAdapterEnable("ninety", minted.pendingHash, begun.startedMs)).toBe(true);
+
+    // Its scope is empty until the owner saves the settings again: every
+    // task is out of reach and nothing is sent for any of them.
+    await a.tick(at(MIN));
+    expect((await h.store.snapshot(snapId(1)))?.missing).toBe(true);
+
+    await h.core.addAdapterScope("ninety", [LIST_A, LIST_B]);
+    n.todos[0].title = "Edited in Ninety";
+    n.todos[1].title = "Also edited in Ninety";
+    await a.tick(at(20 * MIN));
+    expect(await localState(h.store)).toBe("active");
+    expect((await h.core.adapterStates()).map((s) => s.state)).toEqual(["active"]);
+    // Task 1 is the adapter's again, and syncs.
+    expect(await h.core.taskSource(createdFor(1))).toMatchObject({ adapter_id: "ninety", external_id: todoId(1) });
+    expect((await h.store.snapshot(snapId(1)))?.missing).toBe(false);
+    expect(h.task(createdFor(1))?.title).toBe("Edited in Ninety");
+    // Task 2 has no link to adopt it by: it stays the owner's, untouched.
+    expect(await h.core.taskSource(createdFor(2))).toBeNull();
+    expect((await h.store.snapshot(snapId(2)))?.missing).toBe(true);
+    expect(h.task(createdFor(2))?.title).toBe("To-do 2");
+    await h.handler.drain();
+  });
+});
