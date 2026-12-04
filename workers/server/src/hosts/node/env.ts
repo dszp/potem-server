@@ -7,6 +7,8 @@ import { sqlDb, transactor } from "./sqlite-db";
 import { sqliteKv, type OAuthKvStore } from "./sqlite-kv";
 import { stateStore } from "./state-store";
 import { inProcessAdapters } from "./adapter-transport";
+import { AdaptersConfigError, parseAdapters } from "@potem/core/adapters/registry";
+import { SealKeyError, checkSealKey } from "@potem/adapters/at-rest";
 
 // The env the Node host hands core and the OAuth library. OAUTH_KV carries the
 // extra Workers KV spellings the library calls (see OAuthKvStore).
@@ -74,6 +76,28 @@ export function parsePublicOrigin(raw: string | undefined, key = "SERVICE_BASE_U
   }
   if (url.username || url.password) throw new InvalidConfigError(key, "must not contain credentials");
   return url.origin;
+}
+
+// Adapters are enabled by ADAPTERS naming at least one; each seals its secrets
+// at rest under ADAPTER_SEAL_KEY, so the process refuses to start without a
+// usable one. An ADAPTERS that doesn't parse enables none (the adapter paths
+// answer the configuration error), so it needs no key. Names only, never the
+// value. main.ts calls it with the other configuration checks, before the
+// database is opened.
+export function checkAdapterSealKey(vars: Record<string, string | undefined>): void {
+  try {
+    if (parseAdapters(vars.ADAPTERS).length === 0) return;
+  } catch (e) {
+    if (e instanceof AdaptersConfigError) return;
+    throw e;
+  }
+  if (!vars.ADAPTER_SEAL_KEY) throw new MissingConfigError(["ADAPTER_SEAL_KEY"]);
+  try {
+    checkSealKey(vars.ADAPTER_SEAL_KEY);
+  } catch (e) {
+    if (!(e instanceof SealKeyError)) throw e;
+    throw new InvalidConfigError("ADAPTER_SEAL_KEY", "at least 32 characters");
+  }
 }
 
 // vars: process.env on a real start. Throws MissingConfigError (names only,
