@@ -20,6 +20,7 @@ const WEB_HOST_FILES = new Set([
   "./web-host.ts",
   "./main.tsx",
   "./crypt.ts",
+  "./adapter-seal.ts",
   "./idb-storage.ts",
   "./open-storage.ts",
   "./active-tab.ts",
@@ -77,7 +78,7 @@ function resolve(dir: string, file: string, specifier: string): string | null {
   return withoutExtension(new URL(specifier, new URL(file, `file:///${dir}/`)).pathname.slice(1));
 }
 
-const TOKENS = ["/bff/", "/auth/", "localStorage"] as const;
+const TOKENS = ["/bff/", "/auth/", "localStorage", "crypto.subtle"] as const;
 
 /** Whether the file constructs a WebSocket: `new WebSocket(…)` or `new <anything>.WebSocket(…)`. */
 function constructsWebSocket(sf: ts.SourceFile): boolean {
@@ -163,6 +164,10 @@ describe("host boundary checker", () => {
     { label: "a /bff/ path in code", src: "const u = `/bff/api/${id}`;", bad: true },
     { label: "an /auth/ path in code", src: `const u = "/auth/login";`, bad: true },
     { label: "localStorage in code", src: `const v = localStorage.getItem("k");`, bad: true },
+    { label: "crypto.subtle in code", src: `const k = await crypto.subtle.generateKey(a, false, u);`, bad: true },
+    { label: "window.crypto.subtle in code", src: `const s = window.crypto.subtle;`, bad: true },
+    { label: "crypto.randomUUID", src: `const id = crypto.randomUUID();`, bad: false },
+    { label: "crypto.subtle in a comment", src: `// uses crypto.subtle\nexport const x = 1;`, bad: false },
     { label: "new WebSocket in code", src: `const s = new WebSocket(u);`, bad: true },
     { label: "new window.WebSocket", src: `const s = new window.WebSocket(u);`, bad: true },
     { label: "new win.WebSocket with no arguments", src: `const s = new win.WebSocket;`, bad: true },
@@ -191,6 +196,10 @@ describe("app files outside the web host", () => {
   it("finds app files on both sides", () => {
     expect(outside.length).toBeGreaterThanOrEqual(10);
     for (const f of WEB_HOST_FILES) expect(Object.keys(appFiles), f).toContain(f);
+  });
+  it("lists adapter-seal.ts among the web host files, the one place that seals", () => {
+    expect(WEB_HOST_FILES.has("./adapter-seal.ts")).toBe(true);
+    expect(appViolations("./adapter-seal.ts", appFiles["./adapter-seal.ts"]!)).toContain("contains crypto.subtle");
   });
   for (const [path, src] of outside) {
     it(`${path} reaches the BFF only through the host`, () => {

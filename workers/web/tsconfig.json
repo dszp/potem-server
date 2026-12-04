@@ -4,7 +4,7 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
     "types": [],
-    "paths": { "@potem/core/*": ["../../packages/core/*"] }
+    "paths": { "@potem/core/*": ["../../packages/core/*"], "@potem/adapters/*": ["../../packages/adapters/*"] }
   },
   "include": ["src/**/*", "spike/**/*", "build.test.ts", "vite.config.ts"]
 }
