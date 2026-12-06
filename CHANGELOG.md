@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the server alone; tasks and lists stay.
 
 ### Fixed
+- On Cloudflare, the Ninety adapter couldn't reach Ninety, and the Cloudflare Access check couldn't fetch its keys: both asked `fetch` for `redirect: "error"`, which Workers refuse. They now use `redirect: "manual"` and refuse a redirect answer themselves.
 - Adapters, fixes from the final review of the Ninety adapter:
   - Removing an adapter is explicit. Sending the adapter's name as `confirm` only forwards the
     removal; it never falls back to removing the server's side alone, whatever the adapter

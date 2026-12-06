@@ -59,14 +59,18 @@ export function goodClaims(nowMs = Date.now(), over: Record<string, unknown> = {
 }
 
 // Answers the certs URL with whatever keys() returns at the time; counts calls.
-// `fail` makes it answer 503. Any other URL goes to `fallback` (or 404).
+// `fail` makes it answer 503, `redirect` a 302. Any other URL goes to `fallback` (or 404).
 export function certsEndpoint(keys: () => TestKey[]) {
-  const state: { calls: number; fail: boolean; lastInit?: RequestInit } = { calls: 0, fail: false };
+  const state: { calls: number; fail: boolean; redirect: boolean; lastInit?: RequestInit } = { calls: 0, fail: false, redirect: false };
   const answer = (url: string, init?: RequestInit): Response | undefined => {
     if (url !== CERTS_URL) return undefined;
+    // Validates the init as the host's fetch would: workerd refuses
+    // redirect: "error", which a bare stub would accept.
+    new Request(url, init);
     state.calls++;
     state.lastInit = init;
     if (state.fail) return new Response("unavailable", { status: 503 });
+    if (state.redirect) return new Response(null, { status: 302, headers: { location: "https://elsewhere.example.com/certs" } });
     return Response.json({ keys: keys().map((k) => k.jwk), public_cert: {}, public_certs: [] });
   };
   return { state, answer };
