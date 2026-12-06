@@ -457,7 +457,7 @@ describe("beforeRequest", () => {
 });
 
 describe("redirects", () => {
-  it("never follows one with the bearer token: every request asks for redirect: error", async () => {
+  it("never follows one with the bearer token: every request asks for redirect: manual", async () => {
     const inits: RequestInit[] = [];
     const c = createNinetyClient({
       token: TOKEN,
@@ -470,6 +470,24 @@ describe("redirects", () => {
     await c.users().catch(() => undefined);
     await c.queryTodos({}).catch(() => undefined);
     expect(inits.length).toBeGreaterThan(0);
-    for (const init of inits) expect(init.redirect).toBe("error");
+    // Not "error": Cloudflare Workers refuse it in fetch and in new Request.
+    for (const init of inits) expect(init.redirect).toBe("manual");
+  });
+
+  it("refuses a redirect answer without requesting its location", async () => {
+    const urls: string[] = [];
+    const c = createNinetyClient({
+      token: TOKEN,
+      sleep: async () => undefined,
+      fetch: async (url) => {
+        urls.push(url);
+        return new Response(null, { status: 302, headers: { location: "https://elsewhere.example.com/" } });
+      },
+    });
+    const e = await c.usersByEmail("owner@example.com").catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(NinetyError);
+    expect((e as NinetyError).code).toBe("bad_response");
+    expect(urls).toHaveLength(1);
+    expect(urls[0].startsWith("https://api.public.ninety.io/")).toBe(true);
   });
 });

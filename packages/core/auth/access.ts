@@ -99,12 +99,14 @@ export function resetAccessKeyCache(): void {
 async function fetchKeys(certsUrl: string): Promise<Map<string, CryptoKey>> {
   // Bounded and never redirected: the keys come from the team's own host. The
   // timer is cleared once the body is in, so no timer outlives the fetch.
+  // redirect: "manual", not "error": Cloudflare Workers refuse "error". A 3xx
+  // (or an opaque redirect, status 0) fails the status check below.
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(new Error("certs fetch timed out")), KEYS_FETCH_TIMEOUT_MS);
   let res: Response;
   let text: string;
   try {
-    res = await fetch(certsUrl, { headers: { accept: "application/json" }, redirect: "error", signal: abort.signal });
+    res = await fetch(certsUrl, { headers: { accept: "application/json" }, redirect: "manual", signal: abort.signal });
     if (res.status !== 200) throw new Error(`certs answered ${res.status}`);
     text = await res.text();
   } finally {

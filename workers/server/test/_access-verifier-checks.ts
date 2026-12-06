@@ -26,7 +26,7 @@ export function defineAccessVerifierTests() {
   let k2: TestKey;
   let other: TestKey;
   let published: TestKey[];
-  let certs: { calls: number; fail: boolean; lastInit?: RequestInit };
+  let certs: { calls: number; fail: boolean; redirect: boolean; lastInit?: RequestInit };
 
   beforeEach(async () => {
     resetAccessKeyCache();
@@ -173,9 +173,15 @@ export function defineAccessVerifierTests() {
 
     it("fetches the keys without following redirects, with a timeout", async () => {
       await verify(await signJwt(k1, goodClaims(T0)));
-      expect(certs.lastInit?.redirect).toBe("error");
+      expect(certs.lastInit?.redirect).toBe("manual");
       expect(certs.lastInit?.signal).toBeInstanceOf(AbortSignal);
       expect(KEYS_FETCH_TIMEOUT_MS).toBe(5000);
+    });
+
+    it("fails closed on a redirect answer, without following it", async () => {
+      certs.redirect = true;
+      expect(await verify(await signJwt(k1, goodClaims(T0)))).toEqual({ ok: false, reason: "keys_unavailable" });
+      expect(certs.calls).toBe(1);
     });
 
     it("fails closed when the keys can't be fetched at all", async () => {

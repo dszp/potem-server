@@ -147,8 +147,11 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
     if (isWrite && !allowWrites) throw new NinetyError("write_refused", `Ninety ${method} ${path} refused: writes are off`);
     const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query).toString()}` : "";
     const headers: Record<string, string> = { Authorization: `Bearer ${o.token}`, Accept: "application/json" };
-    // A redirect would carry the Bearer token to wherever it points: refused, never followed.
-    const init: RequestInit = { method, headers, signal, redirect: "error" };
+    // A redirect would carry the Bearer token to wherever it points: never
+    // followed. "manual" hands back the 3xx, refused below; "error" would say
+    // the same, but Cloudflare Workers refuse it ("does not make sense at the
+    // edge"), in fetch and in new Request.
+    const init: RequestInit = { method, headers, signal, redirect: "manual" };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -162,6 +165,12 @@ export function createNinetyClient(o: NinetyClientOptions): NinetyClient {
     } catch {
       // The underlying message is dropped: it could echo the request.
       throw new NinetyError("network", `Ninety ${method} ${path} could not be reached`);
+    }
+    // workerd and Node's fetch return the 3xx itself; a spec-strict fetch
+    // returns an opaque redirect, whose status is 0.
+    if (res.status === 0 || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel().catch(() => {});
+      throw badResponse(path, `redirect (${res.status}) refused`);
     }
     if (res.status === 429 && !retried) {
       await res.body?.cancel().catch(() => {});
