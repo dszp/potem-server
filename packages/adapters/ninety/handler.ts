@@ -41,8 +41,11 @@ import {
   syncPass,
   type LifecycleAction,
 } from "./lifecycle";
-import { StaleSettings, UnreadableSecret, type AdapterDeps } from "./ports";
+import { StaleSettings, UnreadableSecret, type AdapterDeps, type ListRef, type NinetySettings } from "./ports";
+import type { NinetyTeam } from "@potem/ninety/types";
 import { settingsSchema, validateSettings } from "./settings";
+import { readTeams, rememberTeams, teamRows } from "./teams";
+import { newListKey } from "./inbound";
 
 export interface NinetyAdapter {
   relay(req: Request): Promise<Response>;
@@ -249,15 +252,31 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       pending_deletions: await heldDeletions(store),
       planned_writes: settings.writes === "dry_run" ? await plannedRecords(store) : null,
     };
+    const seen = await readTeams(store);
     return answer(200, {
-      schema: settingsSchema(),
-      // The token only as whether one is stored; list refs as stored (the
-      // server adds the owner's list names as list_choices).
-      values: { ...settings, token: { set: token !== null, expires: settings.token_expires } },
+      schema: settingsSchema(teamRows(seen, Object.keys(settings.teams)), seen !== null),
+      // The token only as whether one is stored; list refs as stored, except a
+      // { new } list the adapter has made, shown as that list (the server adds
+      // the owner's list names as list_choices).
+      values: { ...(await madeListsAsSids(settings)), token: { set: token !== null, expires: settings.token_expires } },
       public_key: sealing ? toBase64Url(sealing.pubRaw) : null,
       status,
       rev,
     });
+  }
+
+  // Each { new: name } the adapter has made, as the made list's sid, so the
+  // form shows the list and a save sends the sid.
+  async function madeListsAsSids(s: NinetySettings): Promise<NinetySettings> {
+    const made = async (r: ListRef | null): Promise<ListRef | null> => {
+      if (r === null || typeof r === "string") return r;
+      const raw = await store.getMeta(newListKey(r.new));
+      const m = raw ? (JSON.parse(raw) as { sid: string | null; made: boolean }) : null;
+      return m?.made && m.sid ? m.sid : r;
+    };
+    const teams: NinetySettings["teams"] = {};
+    for (const [id, t] of Object.entries(s.teams)) teams[id] = { ...t, todos: await made(t.todos), rocks: await made(t.rocks) };
+    return { ...s, personal: { todos: await made(s.personal.todos) }, teams, unmapped_teams: await made(s.unmapped_teams) };
   }
 
   async function saveForm(body: unknown, signal?: AbortSignal): Promise<Response> {
@@ -291,6 +310,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     const settings = checked.ok;
 
     let identity: Identity | null = null;
+    let seenTeams: NinetyTeam[] | null = null;
     if (token !== null) {
       if (token.trim() === "") return invalid([{ field: "token", message: "Paste a Ninety API token." }]);
       // A new token must be the owner's, by the email these settings give.
@@ -311,6 +331,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
         return invalid([settings.ninety_email === "" && e.field === "ninety_email" ? { field: "ninety_email", message: "Enter the email you sign in to Ninety with." } : e]);
       }
       identity = found.identity;
+      seenTeams = found.teams;
       // Ninety's answer can take seconds, and the server gives up after 10:
       // a save applied after that would leave the adapter holding settings
       // and a token the server never committed.
@@ -327,6 +348,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     // between them loses only the pasted token; the tick's identity check
     // stores the identity again from the token it then has.
     if (identity) await rememberIdentity(store, identity);
+    if (seenTeams) await rememberTeams(store, seenTeams, deps.now());
     if (token !== null) await store.putSecret("token", token);
     return answer(200, { rev: next });
   }

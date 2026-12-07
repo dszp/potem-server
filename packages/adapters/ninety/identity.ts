@@ -7,7 +7,7 @@
 // read as every to-do reassigned, and deletions would follow.
 
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
-import type { NinetyTodo } from "@potem/ninety/types";
+import type { NinetyTeam, NinetyTodo } from "@potem/ninety/types";
 import type { AdapterStore } from "./ports";
 
 export interface Identity {
@@ -97,12 +97,23 @@ async function check<E extends string>(store: AdapterStore, found: Identity | { 
 // Nothing is stored: the caller stores the identity with rememberIdentity
 // once the settings it goes with are saved, so a save refused as stale
 // leaves none behind.
-export async function acceptToken(ninety: NinetyClient, store: AdapterStore, email: string): Promise<{ identity: Identity } | { error: IdentityError | "token_other_user" }> {
+// Also reads the teams the token sees, for the settings form (teams.ts).
+export async function acceptToken(
+  ninety: NinetyClient,
+  store: AdapterStore,
+  email: string,
+): Promise<{ identity: Identity; teams: NinetyTeam[] } | { error: IdentityError | "token_other_user" }> {
   const found = await resolveIdentity(ninety, email);
   if ("error" in found) return found;
   const was = await stored(store);
   if (was && !same(was, found)) return { error: "token_other_user" };
-  return { identity: { userId: found.userId, companyId: found.companyId ?? was?.companyId ?? null } };
+  let teams: NinetyTeam[];
+  try {
+    teams = await ninety.teams();
+  } catch (e) {
+    return mapError(e);
+  }
+  return { identity: { userId: found.userId, companyId: found.companyId ?? was?.companyId ?? null }, teams };
 }
 
 // Stores what acceptToken accepted.

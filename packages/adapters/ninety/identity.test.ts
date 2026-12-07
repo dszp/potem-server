@@ -1,18 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { NinetyError, type NinetyClient } from "@potem/ninety/client";
-import type { NinetyTodo, NinetyUser } from "@potem/ninety/types";
+import type { NinetyTodo, NinetyUser, NinetyTeam } from "@potem/ninety/types";
 import { acceptToken, checkTickIdentity, rememberIdentity, resolveIdentity, type Identity } from "./identity";
 import { createMemoryStore } from "./memory-store";
 
 const COMPANY = "aaaaaaaaaaaaaaaaaaaaaaa0";
 const OTHER_CO = "aaaaaaaaaaaaaaaaaaaaaaa1";
 const ME = "aaaaaaaaaaaaaaaaaaaaaaa9";
+const TEAM = "bbbbbbbbbbbbbbbbbbbbbbb1";
 const SOMEONE = "aaaaaaaaaaaaaaaaaaaaaaa8";
 const user = (id: string, primaryEmail = "Owner@Example.com"): NinetyUser => ({ id, primaryEmail, teamIds: [] });
 let next = 0;
 const todo = (userId = ME, companyId = COMPANY) => ({ id: `c${String(next++).padStart(23, "0")}`, userId, companyId }) as NinetyTodo;
 
-function client(o: { users?: NinetyUser[] | NinetyError; todos?: NinetyTodo[] | NinetyError } = {}): NinetyClient & { calls: string[] } {
+function client(o: { users?: NinetyUser[] | NinetyError; todos?: NinetyTodo[] | NinetyError; teams?: NinetyTeam[] | NinetyError } = {}): NinetyClient & { calls: string[] } {
   const calls: string[] = [];
   const answer = <T>(v: T | NinetyError) => (v instanceof NinetyError ? Promise.reject(v) : Promise.resolve(v));
   return {
@@ -24,6 +25,10 @@ function client(o: { users?: NinetyUser[] | NinetyError; todos?: NinetyTodo[] | 
     queryTodos: (q: object) => {
       calls.push(`queryTodos ${JSON.stringify(q)}`);
       return answer(o.todos ?? [todo()]);
+    },
+    teams: () => {
+      calls.push("teams");
+      return answer(o.teams ?? [{ id: TEAM, name: "Finance" }]);
     },
   } as unknown as NinetyClient & { calls: string[] };
 }
@@ -78,7 +83,7 @@ describe("acceptToken (settings PUT)", () => {
 
   it("accepts the first token's identity and stores nothing itself", async () => {
     const s = store();
-    expect(await acceptToken(client(), s, "owner@example.com")).toEqual({ identity: { userId: ME, companyId: COMPANY } });
+    expect(await acceptToken(client(), s, "owner@example.com")).toEqual({ identity: { userId: ME, companyId: COMPANY }, teams: [{ id: TEAM, name: "Finance" }] });
     expect(await s.getMeta("identity")).toBeNull();
     await rememberIdentity(s, { userId: ME, companyId: COMPANY });
     expect(JSON.parse((await s.getMeta("identity"))!)).toEqual({ userId: ME, companyId: COMPANY });
@@ -93,7 +98,13 @@ describe("acceptToken (settings PUT)", () => {
     expect(await acceptToken(client({ todos: [todo(ME, OTHER_CO)] }), s, "owner@example.com")).toEqual({ error: "token_other_user" });
     expect(JSON.parse((await s.getMeta("identity"))!)).toEqual({ userId: ME, companyId: COMPANY });
     // The same user again is accepted.
-    expect(await acceptToken(client(), s, "owner@example.com")).toEqual({ identity: { userId: ME, companyId: COMPANY } });
+    expect(await acceptToken(client(), s, "owner@example.com")).toMatchObject({ identity: { userId: ME, companyId: COMPANY } });
+  });
+
+  it("a team read Ninety can't answer is identity_unavailable; a refused one is token_refused", async () => {
+    const s = store();
+    expect(await acceptToken(client({ teams: new NinetyError("server", "down", 503) }), s, "owner@example.com")).toEqual({ error: "identity_unavailable" });
+    expect(await acceptToken(client({ teams: new NinetyError("unauthorized", "no", 401) }), s, "owner@example.com")).toEqual({ error: "token_refused" });
   });
 });
 

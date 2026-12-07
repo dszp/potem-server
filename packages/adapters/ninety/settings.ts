@@ -10,6 +10,7 @@ import {
   type ListRef,
   type MilestoneMode,
   type NinetySettings,
+  type SchemaRow,
   type TeamMapping,
   type WriteField,
   type Writes,
@@ -42,7 +43,11 @@ const EMAIL_MAX = 254;
 const TEAMS_MAX = 500;
 const ERRORS_MAX = 50;
 
-export function settingsSchema(): AdapterSchema {
+export const TEAMS_WAITING_HELP = "Save Ninety token to show Teams";
+
+// `teamRows`: the teams group's rows (teams.ts teamRows); `teamsRead`: whether
+// the token's teams have been read yet (else the group says to save a token).
+export function settingsSchema(teamRows: SchemaRow[] = [], teamsRead = false): AdapterSchema {
   return {
     fields: [
       { id: "token", type: "secret", label: "Ninety API token", help: "Paste your Ninety API token. It is encrypted before it leaves this device." },
@@ -81,6 +86,8 @@ export function settingsSchema(): AdapterSchema {
         type: "group",
         repeat: true,
         label: "Teams",
+        rows: teamRows,
+        ...(teamsRead ? {} : { help: TEAMS_WAITING_HELP }),
         fields: [
           { id: "todos", type: "list_ref", label: "To-dos list" },
           { id: "rocks", type: "list_ref", label: "Rocks list" },

@@ -138,6 +138,49 @@ describe("form model", () => {
   });
 });
 
+describe("a repeat group with fixed rows", () => {
+  const T1 = "aaaaaaaaaaaaaaaaaaaaaaa1";
+  const T2 = "aaaaaaaaaaaaaaaaaaaaaaa2";
+  const withRows = (rows: unknown, help?: string, teams: Record<string, unknown> = {}) => {
+    const schema = structuredClone(SCHEMA) as { fields: Array<Record<string, unknown>> };
+    const f = schema.fields.find((x) => x.id === "teams")!;
+    f.rows = rows;
+    if (help !== undefined) f.help = help;
+    return parsed({ schema, values: { ...(answer().values as object), teams } });
+  };
+
+  it("shows one row per entry, in order, titled by its label, with no add or remove", () => {
+    const html = renderForm(withRows([{ key: T2, label: "Sales" }, { key: T1, label: "Finance" }], undefined, { [T1]: { todos: "list-2" } }), { onRemoveRow: noop });
+    expect(html.indexOf("Sales")).toBeGreaterThan(-1);
+    expect(html.indexOf("Sales")).toBeLessThan(html.indexOf("Finance"));
+    // Keys appear only in element ids, never as text.
+    const text = html.replace(/<[^>]*>/g, " ");
+    expect(text).not.toContain(T1);
+    expect(text).not.toContain(T2);
+    expect(html).not.toContain("Remove ");
+    expect(html).not.toContain("Add ");
+  });
+
+  it("gives each row its key's path, so a row without a value edits its own key", () => {
+    const rows = formRows(withRows([{ key: T1, label: "Finance" }]).schema.fields, withRows([{ key: T1, label: "Finance" }]).values, []);
+    const teams = rows.find((r) => r.id === "teams");
+    expect(teams).toMatchObject({ kind: "repeat", fixed: true, rows: [{ key: T1, label: "Finance", keys: ["teams", T1], path: `teams.${T1}` }] });
+  });
+
+  it("with no rows, shows the field's help", () => {
+    const html = renderForm(withRows([], "Save Ninety token to show Teams"));
+    expect(html).toContain("Save Ninety token to show Teams");
+    expect(html).not.toContain("Add ");
+  });
+
+  it("ignores malformed rows", () => {
+    const a = withRows([{ key: T1, label: "Finance" }, { key: 5 }, "x", { label: "no key" }]);
+    const teams = formRows(a.schema.fields, a.values, []).find((r) => r.id === "teams");
+    expect(teams).toMatchObject({ rows: [{ key: T1 }] });
+    expect((teams as { rows: unknown[] }).rows).toHaveLength(1);
+  });
+});
+
 describe("secret field", () => {
   it("shows set/expires, never a value", () => {
     const a = parsed({ values: { ...(answer().values as object), token: { set: true, expires: "2027-01-15", value: "hunter2-secret" } } });

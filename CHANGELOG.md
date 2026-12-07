@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Ninety adapter: the settings list your Ninety teams by name, one row each, once a token is
+  saved, instead of asking for team ids. The adapter reads the teams when you save a token and
+  about once an hour while syncing. A list the adapter made from "New list…" shows as that list
+  in the settings. Schema fields may carry `rows` for a repeat group (SYNC-API section 5.8).
 - Web: a text note that looks like Markdown shows formatted (headings, lists, quotes, code, bold,
   italic, links), as in the Mac app, with a switch to plain text that this browser remembers. Note
   content never renders as HTML, and images show as their alt text.

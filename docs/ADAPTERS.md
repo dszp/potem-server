@@ -128,10 +128,13 @@ sidebar; another app calls the routes in [SYNC-API.md](SYNC-API.md) section 5.8.
 2. Enter the email you sign in to Ninety with. The adapter uses it to find your Ninety user and
    checks it against your own to-dos. If the token belongs to another user or another company,
    the adapter refuses it.
-3. Map your Ninety lists (personal to-dos, each team's to-dos and rocks, other teams' to-dos) to
-   your Potem lists, or choose "New list…". Leave a list unmapped to leave it out. The lists you
-   map are the adapter's scope; nothing else changes it.
-4. Save your settings, then choose Enable. Enable needs a saved token: without one the adapter
+3. Save. The adapter checks the token and reads the Ninety teams it can see.
+4. Map your Ninety lists (personal to-dos, each team's to-dos and rocks, other teams' to-dos) to
+   your Potem lists, or choose "New list…". Each team you can see in Ninety has its own row, by
+   name. Leave a list unmapped to leave it out. The lists you map are the adapter's scope;
+   nothing else changes it. You can change a mapping later: the next sync moves that team's
+   tasks to the new list.
+5. Save your settings, then choose Enable. Enable needs a saved token: without one the adapter
    answers 422 `token_missing`. After the server revokes the adapter's credential (see "Remove the
    adapter" and the revocation note below), paste a fresh token before enabling again.
 
