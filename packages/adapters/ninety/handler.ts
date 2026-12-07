@@ -45,6 +45,7 @@ import { StaleSettings, UnreadableSecret, type AdapterDeps, type ListRef, type N
 import type { NinetyTeam } from "@potem/ninety/types";
 import { settingsSchema, validateSettings } from "./settings";
 import { readTeams, rememberTeams, teamRows } from "./teams";
+import { isExpired, passHeld, release, retrySoon, tokenNeeded } from "./token-hold";
 import { newListKey } from "./inbound";
 
 export interface NinetyAdapter {
@@ -251,6 +252,7 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       budget_too_small: (await store.getMeta(TOO_SMALL_META)) === "1",
       pending_deletions: await heldDeletions(store),
       planned_writes: settings.writes === "dry_run" ? await plannedRecords(store) : null,
+      token_needed: await tokenNeeded(store, settings.token_expires, deps.now()),
     };
     const seen = await readTeams(store);
     return answer(200, {
@@ -313,6 +315,8 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     let seenTeams: NinetyTeam[] | null = null;
     if (token !== null) {
       if (token.trim() === "") return invalid([{ field: "token", message: "Paste a Ninety API token." }]);
+      // The old date would hold the new token at once.
+      if (isExpired(settings.token_expires, deps.now())) return invalid([{ field: "token_expires", message: "Enter the new token's expiry date." }]);
       // A new token must be the owner's, by the email these settings give.
       // The whole check, not only each request, has a deadline.
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -348,6 +352,9 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
     // between them loses only the pasted token; the tick's identity check
     // stores the identity again from the token it then has.
     if (identity) await rememberIdentity(store, identity);
+    // A new token ends a hold; any other save asks for another try at once.
+    if (token !== null) await release(store);
+    else await retrySoon(store);
     if (seenTeams) await rememberTeams(store, seenTeams, deps.now());
     if (token !== null) await store.putSecret("token", token);
     return answer(200, { rev: next });
@@ -426,7 +433,8 @@ export function createNinetyAdapter(deps: AdapterDeps, o: NinetyAdapterOptions =
       return;
     }
     // enabling: every tick until a clean pass makes it active (syncPass).
-    if (state === "enabling" || (state === "active" && (await due(now)))) await pass(d, now);
+    // A token on hold (token-hold.ts) waits without calling Ninety.
+    if (state === "enabling" || (state === "active" && (await due(now)) && !(await passHeld(store, (await store.getSettings()).settings.token_expires, now)))) await pass(d, now);
     // Every state but off and removing (reconcileReport skips those): a
     // report the server refused or never got, and in error a token warning
     // not yet sent.

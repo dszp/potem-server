@@ -51,7 +51,7 @@ export function settingsSchema(teamRows: SchemaRow[] = [], teamsRead = false): A
   return {
     fields: [
       { id: "token", type: "secret", label: "Ninety API token", help: "Paste your Ninety API token. It is encrypted before it leaves this device." },
-      { id: "token_expires", type: "date", label: "Token expires", help: "You get a reminder task 14 days before this date." },
+      { id: "token_expires", type: "date", label: "Token expires", help: "You get a reminder task 14, 7 and 3 days before this date." },
       { id: "ninety_email", type: "text", label: "Ninety sign-in email", help: "The email you sign in to Ninety with. It identifies your to-dos." },
       { id: "poll_minutes", type: "number", label: "Check Ninety every (minutes)", min: POLL_MINUTES_MIN, max: POLL_MINUTES_MAX, default: DEFAULT_SETTINGS.poll_minutes },
       {

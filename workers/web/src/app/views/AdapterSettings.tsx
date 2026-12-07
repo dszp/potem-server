@@ -417,6 +417,8 @@ export function AdapterStatus({
         </p>
       )}
       <p>Status: {STATE_LABELS[s.state] ?? s.state}</p>
+      {s.token_needed === "expired" && <p role="alert">The Ninety token expired. Paste a new token with its expiry date and save.</p>}
+      {s.token_needed === "refused" && <p role="alert">Ninety refused the token. Test it, or paste a new token and save.</p>}
       <p>
         {s.last_pass === null
           ? "Not synced yet."

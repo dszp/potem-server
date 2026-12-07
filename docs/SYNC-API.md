@@ -1386,14 +1386,27 @@ fields below and ignore the rest.
 | `secrets_unreadable` | `true` when a stored secret (the Ninety token or the adapter's sealing key) can't be opened, for example after `ADAPTER_SEAL_KEY` changed; `false` otherwise. The form then shows the token as `{ "set": false }`, the answer is still 200, and a saved token replaces the unreadable one. The app tells the owner to paste the token again or remove the adapter. |
 | `budget_too_small` | `true` while the last sync pass ran out of its call budget and changed nothing, so no number of passes would finish; `false` otherwise. The app tells the owner to ask whoever runs the server to raise the limit. |
 | `pending_deletions` | The count of deletions held for `confirm_deletions`, or `null` when none is held. |
+| `token_needed` | `"expired"`, `"refused"` or `null`. `expired`: the `token_expires` date has begun (from 00:00 UTC that day). `refused`: Ninety answered 401 to the token. Either way the adapter stays in its state (`active`) and syncs nothing until the token works; the app shows that the owner must act. See "The Ninety token" below. |
 | `planned_writes` | `null` unless `writes` is `"dry_run"`. Otherwise the dry run's last 50 records, oldest first, each `{ "todo", "fields", "reason", "at" }`: `todo` a Ninety to-do id, `fields` field names, `reason` `"owner_edit"` or `"owner_deleted"`, `at` an ISO time. Never a title or text. |
 
-`stopped` is one of `credential_revoked`, `token_refused`, `identity_unknown`,
+`stopped` is one of `credential_revoked`, `token_refused`, `token_expired`, `identity_unknown`,
 `identity_mismatch`, `deletions_held`, `not_configured`, `secrets_unreadable` or `exception`.
 An app shows a code it doesn't know as it came. `errors` counts what went wrong in the pass without stopping it: among
 them `budget_exhausted` (the tick spent its share of calls; the next tick goes on, and an
 adapter that is still `enabling` stays so until a pass finishes) and `backfill_failing` (the server keeps failing to
 read some tasks' links; nothing is held back for them).
+
+**The Ninety token.** When the token's expiry date begins, an `active` adapter stops calling
+Ninety and stays `active`, with `token_needed: "expired"` and `last_pass.stopped`
+`token_expired`. It goes on by itself once a new token is saved; a `PUT` with a new token while
+`token_expires` has begun is 422 on `token_expires`, so the owner enters the new date with it.
+When Ninety refuses the token (401), an `active` adapter stays `active` with
+`token_needed: "refused"` and tries the token again every 6 hours. `test_token`, any settings
+`PUT`, or a new token tries it sooner: `test_token` ends the hold when Ninety takes the token,
+and a `PUT` makes the next sync pass try. A token refused while the adapter is `enabling` still
+moves it to `error`, as before. The owner gets one warning task, in the first mapped list,
+renamed and reopened at each stage: 14, 7 and 3 days before the expiry date, when it begins,
+and when Ninety refuses the token.
 
 #### `PUT /api/v1/adapters/{id}/settings`
 

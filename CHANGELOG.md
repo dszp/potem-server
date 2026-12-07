@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Ninety adapter: when the token's expiry date begins, or Ninety refuses the token, the adapter
+  stays enabled, stops calling Ninety, and shows `token_needed` (`expired` or `refused`) in its
+  settings status. A refused token is tried again every 6 hours, and at once after Test token or
+  a save; a new token resumes syncing without Enable. The expiry warning task comes 14, 7 and 3
+  days before the date, and is one task renamed at each stage.
 - Ninety adapter: the settings list your Ninety teams by name, one row each, once a token is
   saved, instead of asking for team ids. The adapter reads the teams when you save a token and
   about once an hour while syncing. A list the adapter made from "New list…" shows as that list
