@@ -481,6 +481,15 @@ describe("status block", () => {
     expect(old).toMatchObject({ role: null, pending_deletions: 0, last_pass: { blocked_lists: [] } });
   });
 
+  it("reads token_needed and says what to do", () => {
+    expect(parsed({ status: { state: "active", token_needed: "expired" } }).status.token_needed).toBe("expired");
+    expect(parsed({ status: { state: "active", token_needed: "other" } }).status.token_needed).toBeNull();
+    const show = (t: string) =>
+      renderToStaticMarkup(createElement(AdapterStatus, { answer: parsed({ status: { state: "active", token_needed: t } }), name: "Ninety", today: "2026-12-03", timeZone: "UTC", notice: null, onReload: noop }));
+    expect(show("expired")).toContain("The Ninety token expired. Paste a new token with its expiry date and save.");
+    expect(show("refused")).toContain("Ninety refused the token. Test it, or paste a new token and save.");
+  });
+
   it("omits what the status doesn't report", () => {
     const html = renderToStaticMarkup(createElement(AdapterStatus, { answer: parsed(), name: "Ninety", today: "2026-12-03", timeZone: "UTC", notice: null, onReload: noop }));
     expect(html).not.toContain("Role");

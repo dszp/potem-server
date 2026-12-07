@@ -172,9 +172,19 @@ confirm most deletions.
 
 ## Token expiry
 
-Enter the token's expiry date in the settings. The adapter creates one task, in the first list
-you mapped, 14 days before that date. If Ninety refuses the token (401), it creates one task saying
-so and stops that pass. Test token answers 422 `token_refused` in the same case.
+Enter the token's expiry date in the settings. Ninety tokens expire at a time of day the settings
+don't record, so the adapter treats the whole date as expired, from 00:00 UTC.
+
+- 14, 7 and 3 days before the date, the adapter warns you with a task in the first list you
+  mapped. It keeps one warning task: each new warning renames it, and reopens it if you completed
+  it.
+- When the date begins, the adapter stops calling Ninety but stays enabled, and the settings show
+  that the token expired. Paste a new token with its new expiry date and save; syncing goes on by
+  itself.
+- If Ninety refuses the token (401), for example because it was revoked, the adapter stays
+  enabled, shows that the token was refused, and tries it again every 6 hours. Test token tries
+  it at once, and so does saving the settings. Test token answers 422 `token_refused` while Ninety
+  refuses it.
 
 ## Remove the adapter
 

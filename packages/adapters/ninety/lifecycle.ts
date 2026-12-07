@@ -33,6 +33,7 @@ import { IDENTITY_META } from "./identity";
 import { ADAPTER, INSTALL_ID_META, STATE_META } from "./ids";
 import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
 import { refreshTeams } from "./teams";
+import { daysLeft, hold, isExpired, release, readHold } from "./token-hold";
 import { DRY_RUN_DONE_META, syncOutbound, WRITES_GEN_META, writesGen, type OutboundResult } from "./outbound";
 import { BudgetExhausted, budgetedPotem, CallBudget, DEFAULT_BUDGET } from "./budget";
 import { UnreadableSecret, type NinetyFactory, type AdapterDeps, type AdapterStateName, type AdapterStore, type ListRef, type Mutation, type NinetySettings, type PotemApi, type SecretName, type Writes } from "./ports";
@@ -48,9 +49,9 @@ const REPORTED_META = "reported";
 const REMOVE_BATCH = 25;
 // The longest one removal plan spends paging the feed in a tick.
 const PLAN_BUDGET_MS = 20_000;
-const WARNING_MARK = `${ADAPTER}:warning-token`;
-const WARN_DAYS = 14;
-const DAY_MS = 86_400_000;
+// Each warning task's own mark: a task the owner deleted keeps its mark on
+// the server, so a new warning task needs another.
+const warningMark = (sid: string) => `${ADAPTER}:warning-token-${sid.slice(0, 8)}`;
 
 type Answer = { status: number; body: unknown };
 const ok = (body: unknown): Answer => ({ status: 200, body });
@@ -143,7 +144,7 @@ export async function reconcileReport(d: AdapterDeps): Promise<void> {
   if (!credential) return;
   const potem = d.potem(credential);
   try {
-    if (state === "error") await retryWarnings(d, potem);
+    await retryWarnings(d, potem);
     await report(d, potem, state);
   } catch (e) {
     if (e instanceof CredentialRevoked) {
@@ -232,12 +233,15 @@ export interface SyncPassResult {
   // the budget is too small for this account (handler.ts reports it).
   progressed?: boolean;
   // Why the pass stopped; the adapter is then in state error.
-  stopped?: InboundReport["stopped"] | OutboundResult["stopped"] | "not_configured" | "secrets_unreadable";
+  stopped?: InboundReport["stopped"] | OutboundResult["stopped"] | "not_configured" | "secrets_unreadable" | "token_expired";
 }
 
 // One pass while active or enabling: inbound, then outbound, then the
-// token-expiry warning and the report to the server. Anything that stops it
-// leaves the adapter in error, and nothing runs again until the owner acts.
+// token-expiry warning and the report to the server. A token that is expired
+// or refused holds an active adapter (token-hold.ts): it stays active, warns,
+// and calls Ninety again only as the hold allows. Anything else that stops it
+// (or a token problem while enabling) leaves the adapter in error, and
+// nothing runs again until the owner acts.
 export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   const { store } = d;
   const state = await localState(store);
@@ -262,6 +266,12 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   }
   const potem = d.potem(credential);
   const now = d.now();
+  // An expiry date that has begun: no call to Ninety at all.
+  const { token_expires } = (await store.getSettings()).settings;
+  if (state === "active" && isExpired(token_expires, now)) {
+    await hold(store, "expired", now);
+    return held(d, potem, "token_expired", {});
+  }
   // One tick's share of calls (budget.ts). The pass works on `capped`;
   // the closing report and warning use the plain `potem`, kept in reserve.
   const feedBefore = await store.getMeta(FEED_META);
@@ -275,12 +285,16 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
     const [snapshot, field] = o.split(":");
     d.log("inbound_overwrote_owner_edit", { snapshot, field });
   }
+  if (inbound.stopped === "token_refused" && state === "active") return refused(d, potem, now, { inbound });
   if (inbound.stopped) return stop(d, potem, token, inbound.stopped, { inbound });
   // Inbound runs first, so a field both sides changed takes Ninety's value
   // there (reported as overwritten); outbound sees a conflict only when
   // Ninety changed between the two reads.
   const outbound = await syncOutbound({ store, potem: capped, ninety, token, now, log: d.log });
+  if (outbound.stopped === "token_refused" && state === "active") return refused(d, potem, now, { inbound, outbound });
   if (outbound.stopped) return stop(d, potem, token, outbound.stopped, { inbound, outbound });
+  // Ninety took the token: a refusal before this one is over.
+  await release(store);
   // The first clean pass after an enable makes the adapter active: the
   // server's enable leaves it enabling until this report. A pass with any
   // error, or without a confirmed identity, leaves it enabling, and the next
@@ -302,6 +316,33 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   return { ran: true, state: next, inbound, outbound, progressed };
 }
 
+async function refused(d: AdapterDeps, potem: PotemApi, now: Date, parts: { inbound?: InboundReport; outbound?: OutboundResult }): Promise<SyncPassResult> {
+  const h = await hold(d.store, "refused", now);
+  return held(d, potem, "token_refused", parts, h.since);
+}
+
+// An active adapter on hold: it warns and reports, and stays active.
+async function held(
+  d: AdapterDeps,
+  potem: PotemApi,
+  why: "token_expired" | "token_refused",
+  parts: { inbound?: InboundReport; outbound?: OutboundResult },
+  since?: string,
+): Promise<SyncPassResult> {
+  d.log("sync_held", { reason: why });
+  try {
+    if (why === "token_refused") await warnRefused(d, potem, since!);
+    else await warnExpiry(d, potem, d.now());
+    await report(d, potem, "active");
+  } catch (e) {
+    if (e instanceof CredentialRevoked) return stop(d, potem, "", "credential_revoked", parts);
+    if (!(e instanceof PotemError)) throw e;
+    // reconcileReport sends the warning again.
+    d.log("held_report_failed", { status: e.status, code: e.code });
+  }
+  return { ran: true, state: "active", ...parts, stopped: why };
+}
+
 async function stop(
   d: AdapterDeps,
   potem: PotemApi,
@@ -316,7 +357,7 @@ async function stop(
     await dropToken(d.store);
   } else {
     try {
-      if (why === "token_refused") await warnRefused(d, potem, token);
+      if (why === "token_refused") await warnRefused(d, potem, `enabling:${sha256Hex(token).slice(0, 16)}`);
       await report(d, potem, "error");
     } catch (e) {
       if (e instanceof CredentialRevoked) {
@@ -361,72 +402,122 @@ async function resolveRef(store: AdapterStore, r: ListRef | null): Promise<strin
   return made?.made && made.sid ? made.sid : null;
 }
 
-// One owned task, with no link, in the first mapped list. Its mark is shared
-// by both warnings, so at most one is open at a time (the server refuses a
-// second as duplicate_link). `key` says what it warns about; each key warns
-// once, recorded once the server has answered. The sid and mutation id are
-// new for each key and stored before sending, so a resend is the same create
-// and a warning after a removal and a new enable isn't answered from the
-// server's record of the old one.
-async function warn(d: AdapterDeps, potem: PotemApi, kind: "refused" | "expiry", key: string, title: string, note: string): Promise<void> {
-  const metaKey = `token_warning:${kind}`;
-  const raw = await d.store.getMeta(metaKey);
-  const stored = raw ? (JSON.parse(raw) as { key: string; sid: string; done: boolean }) : null;
-  if (stored?.key === key && stored.done) return;
-  const sid = stored?.key === key ? stored.sid : crypto.randomUUID();
-  await d.store.putMeta(metaKey, JSON.stringify({ key, sid, done: false }));
-  const { settings } = await d.store.getSettings();
-  const list = await firstMappedList(d.store, settings);
-  if (!list) {
-    d.log("token_warning_no_list", { kind });
-    return;
+// The token warning: one owned task, with no link, in the first mapped list.
+// Each stage (14, 7 and 3 days before the expiry date, expired, refused) has
+// a key; each key warns once, recorded once the server has answered. A new
+// stage renames and reopens the task the last one made, so the owner keeps
+// one warning; when that task is gone, a new one is made. The sid is stored
+// before sending, so a resend is the same mutation, and a warning after a
+// removal and a new enable isn't answered from the server's record of the old
+// one (the store is wiped with it).
+export const TOKEN_WARNING_META = "token_warning";
+interface StoredWarning {
+  key: string;
+  sid: string;
+  done: boolean;
+  // Rename the task `sid` rather than make it.
+  update: boolean;
+  title: string;
+  note: string;
+}
+
+async function storedWarning(store: AdapterStore): Promise<StoredWarning | null> {
+  const raw = await store.getMeta(TOKEN_WARNING_META);
+  if (raw) return JSON.parse(raw) as StoredWarning;
+  // Before the stages, each kind kept its own record; the last made task is renamed.
+  for (const kind of ["refused", "expiry"]) {
+    const old = await store.getMeta(`token_warning:${kind}`);
+    const o = old ? (JSON.parse(old) as { key: string; sid: string; done: boolean }) : null;
+    if (o?.done) return { key: `legacy:${kind}:${o.key}`, sid: o.sid, done: true, update: false, title: "", note: "" };
   }
-  const m: Mutation = {
-    id: `${ADAPTER}-warning-${sid}`,
-    at: d.now().toISOString(),
-    op: "task.create",
-    sid,
-    fields: { list_id: list, title, body: note, source_external_id: WARNING_MARK, link: null },
-  };
+  return null;
+}
+
+async function warn(d: AdapterDeps, potem: PotemApi, key: string, title: string, note: string): Promise<void> {
+  const stored = await storedWarning(d.store);
+  if (stored?.key === key && stored.done) return;
+  const next: StoredWarning =
+    stored?.key === key
+      ? stored
+      : stored?.done
+        ? { key, sid: stored.sid, done: false, update: true, title, note }
+        : { key, sid: crypto.randomUUID(), done: false, update: false, title, note };
+  await d.store.putMeta(TOKEN_WARNING_META, JSON.stringify(next));
+  await sendWarning(d, potem, next);
+}
+
+async function sendWarning(d: AdapterDeps, potem: PotemApi, w: StoredWarning): Promise<void> {
+  let m: Mutation;
+  if (w.update) {
+    m = {
+      id: `${ADAPTER}-warning-${w.sid}-${sha256Hex(w.key).slice(0, 12)}`,
+      at: d.now().toISOString(),
+      op: "task.update",
+      sid: w.sid,
+      fields: { title: w.title, body: w.note, status: "reopen" },
+    };
+  } else {
+    const { settings } = await d.store.getSettings();
+    const list = await firstMappedList(d.store, settings);
+    if (!list) {
+      d.log("token_warning_no_list", { key: w.key });
+      return;
+    }
+    m = {
+      id: `${ADAPTER}-warning-${w.sid}`,
+      at: d.now().toISOString(),
+      op: "task.create",
+      sid: w.sid,
+      fields: { list_id: list, title: w.title, body: w.note, source_external_id: warningMark(w.sid), link: null },
+    };
+  }
   const o = outcome((await potem.mutate([m]))[0]);
   if (!o.ok) {
     if (!o.rejected) return; // not tried: again next time
-    if (errorCode(o.rejected) !== "duplicate_link") d.log("token_warning_refused", { kind, code: errorCode(o.rejected) });
+    if (w.update) {
+      // The last warning's task is gone (the owner deleted it): make a new one.
+      const fresh: StoredWarning = { ...w, sid: crypto.randomUUID(), update: false };
+      await d.store.putMeta(TOKEN_WARNING_META, JSON.stringify(fresh));
+      await sendWarning(d, potem, fresh);
+      return;
+    }
+    if (errorCode(o.rejected) !== "duplicate_link") d.log("token_warning_refused", { key: w.key, code: errorCode(o.rejected) });
   }
-  await d.store.putMeta(metaKey, JSON.stringify({ key, sid, done: true }));
+  await d.store.putMeta(TOKEN_WARNING_META, JSON.stringify({ ...w, done: true }));
 }
 
-const WARNING_TEXT = {
-  refused: (_key: string) => ["Ninety sync stopped: the token was refused", "Paste a new Ninety API token in the Ninety settings."],
-  expiry: (date: string) => [`Ninety token expires on ${date}`, "Create a new Ninety API token and paste it in the Ninety settings."],
-} as const;
-
-async function warnRefused(d: AdapterDeps, potem: PotemApi, token: string): Promise<void> {
-  // Keyed by the token, so a new token that is refused warns again.
-  const key = sha256Hex(token).slice(0, 16);
-  const [title, note] = WARNING_TEXT.refused(key);
-  await warn(d, potem, "refused", key, title, note);
-}
+const RENEW = "Create a new Ninety API token, paste it in the Ninety settings with its expiry date, and save.";
 
 // A warning recorded but not yet answered by the server, sent again.
 async function retryWarnings(d: AdapterDeps, potem: PotemApi): Promise<void> {
-  for (const kind of ["refused", "expiry"] as const) {
-    const raw = await d.store.getMeta(`token_warning:${kind}`);
-    const stored = raw ? (JSON.parse(raw) as { key: string; done: boolean }) : null;
-    if (!stored || stored.done) continue;
-    const [title, note] = WARNING_TEXT[kind](stored.key);
-    await warn(d, potem, kind, stored.key, title, note);
-  }
+  const stored = await storedWarning(d.store);
+  if (stored && !stored.done) await sendWarning(d, potem, stored);
 }
 
+// 14, 7 and 3 days before the expiry date, then when it begins.
 async function warnExpiry(d: AdapterDeps, potem: PotemApi, now: Date): Promise<void> {
   const { settings } = await d.store.getSettings();
-  const expires = settings.token_expires;
-  if (!expires) return;
-  const at = Date.parse(`${expires}T00:00:00.000Z`);
-  if (Number.isNaN(at) || now.getTime() < at - WARN_DAYS * DAY_MS) return;
-  const [title, note] = WARNING_TEXT.expiry(expires);
-  await warn(d, potem, "expiry", expires, title, note);
+  const date = settings.token_expires;
+  const days = daysLeft(date, now);
+  if (date === null || days === null) return;
+  if (days <= 0) {
+    await warn(d, potem, `expired:${date}`, "Ninety sync paused: the token expired", `The Ninety API token expired on ${date}. ${RENEW} Syncing then goes on by itself.`);
+    return;
+  }
+  const stage = [3, 7, 14].find((n) => days <= n);
+  if (stage === undefined) return;
+  const when = days === 1 ? "tomorrow" : `in ${days} days`;
+  await warn(d, potem, `d${stage}:${date}`, `Ninety token expires ${when}`, `The Ninety API token expires on ${date}. ${RENEW}`);
+}
+
+async function warnRefused(d: AdapterDeps, potem: PotemApi, since: string): Promise<void> {
+  await warn(
+    d,
+    potem,
+    `refused:${since}`,
+    "Ninety sync paused: the token was refused",
+    "Ninety refused the API token, as it does when a token is revoked. The adapter tries it again every 6 hours, and Test Token tries it now. If it was revoked, paste a new token in the Ninety settings and save.",
+  );
 }
 
 // --- removal --------------------------------------------------------------------
@@ -638,10 +729,15 @@ export async function runAction(a: LifecycleAction, body: unknown, d: AdapterDep
       if (!token) return { status: 422, body: { error: "token_missing" } };
       try {
         const teams = await d.ninety(token).teams();
+        // Ninety takes it again: a refusal hold ends, and the next due pass syncs.
+        if ((await readHold(store))?.reason === "refused") await release(store);
         return ok({ ok: true, teams: teams.length });
       } catch (e) {
         if (!(e instanceof NinetyError)) throw e;
-        if (e.code === "unauthorized") return { status: 422, body: { error: "token_refused" } };
+        if (e.code === "unauthorized") {
+          if (state === "active") await hold(store, "refused", d.now());
+          return { status: 422, body: { error: "token_refused" } };
+        }
         return { status: 422, body: { error: `ninety_${e.code}` } };
       }
     }

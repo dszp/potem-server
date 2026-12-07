@@ -11,6 +11,7 @@ import { ninetyWorld } from "./lifecycle-harness.test-support";
 import { LIST_A, LIST_B, NOW, ORIGIN, TEAM_A, createdFor, settingsWith, setup, sid, todo, todoId } from "./node-harness.test-support";
 import { FEED_META } from "./feed";
 import { PotemError } from "./potem-api";
+import { TOKEN_HOLD_META, readHold } from "./token-hold";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -19,7 +20,7 @@ afterEach(() => {
 const DAY = 86_400_000;
 const snapId = (n: number) => `todo-${todoId(n)}`;
 const warningTasks = (h: Awaited<ReturnType<typeof setup>>) =>
-  h.tasksIn(LIST_A).then((ts) => ts.filter((t) => t.source?.external_id === "warning-token"));
+  h.tasksIn(LIST_A).then((ts) => ts.filter((t) => t.source?.external_id?.startsWith("warning-token")));
 
 async function active(todos: NinetyTodo[] = [todo(1)], o: Parameters<typeof setup>[0] = {}) {
   const h = await setup(o);
@@ -520,7 +521,7 @@ describe("the state report", () => {
     await h.handler.drain();
   });
 
-  it("a warning not yet sent is sent by reconcileReport while in error", async () => {
+  it("a warning not yet sent is sent by reconcileReport", async () => {
     const { h, n } = await active();
     n.over.queryTodos = async () => {
       throw new NinetyError("unauthorized", "refused", 401);
@@ -530,7 +531,7 @@ describe("the state report", () => {
       throw new PotemError(503, "unavailable");
     };
     await expect(syncPass(n.deps())).resolves.toMatchObject({ stopped: "token_refused" });
-    expect(await localState(h.store)).toBe("error");
+    expect(await localState(h.store)).toBe("active");
     expect(await warningTasks(h)).toHaveLength(0);
     h.potem.mutate = mutate;
     await reconcileReport(n.deps());
@@ -552,20 +553,35 @@ describe("token warnings", () => {
     await h.handler.drain();
   });
 
-  it("401 creates one warning task and stops", async () => {
+  it("401 holds an active adapter: it stays active, warns once, and a pass Ninety answers ends the hold", async () => {
     const { h, n } = await active();
     n.over.queryTodos = async () => {
       throw new NinetyError("unauthorized", "refused", 401);
     };
     const r = await syncPass(n.deps());
-    expect(r).toMatchObject({ ran: true, stopped: "token_refused" });
-    expect(await localState(h.store)).toBe("error");
+    expect(r).toMatchObject({ ran: true, state: "active", stopped: "token_refused" });
+    expect(await localState(h.store)).toBe("active");
+    expect(JSON.parse((await h.store.getMeta(TOKEN_HOLD_META))!)).toMatchObject({ reason: "refused", retry_at: new Date(NOW.getTime() + 6 * 3_600_000).toISOString() });
     const warned = await warningTasks(h);
     expect(warned).toHaveLength(1);
-    expect(warned[0]).toMatchObject({ title: "Ninety sync stopped: the token was refused", list_id: LIST_A, links: [] });
-    // Once: a later refusal of the same token adds none.
-    await h.store.putMeta("state", "active");
-    await syncPass(n.deps());
+    expect(warned[0]).toMatchObject({ title: "Ninety sync paused: the token was refused", list_id: LIST_A, links: [] });
+    // Refused again in the same episode: no second warning.
+    await syncPass(n.deps(new Date(NOW.getTime() + 7 * 3_600_000)));
+    expect(await warningTasks(h)).toHaveLength(1);
+    delete n.over.queryTodos;
+    await syncPass(n.deps(new Date(NOW.getTime() + 14 * 3_600_000)));
+    expect(await readHold(h.store)).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("401 while enabling still stops in error", async () => {
+    const { h, n } = await active();
+    await h.store.putMeta("state", "enabling");
+    n.over.queryTodos = async () => {
+      throw new NinetyError("unauthorized", "refused", 401);
+    };
+    expect(await syncPass(n.deps())).toMatchObject({ state: "error", stopped: "token_refused" });
+    expect(await localState(h.store)).toBe("error");
     expect(await warningTasks(h)).toHaveLength(1);
     await h.handler.drain();
   });
@@ -587,21 +603,48 @@ describe("token warnings", () => {
     await h.handler.drain();
   });
 
-  it("warning task 14 days before token_expires, once", async () => {
+  it("one warning task, renamed 14, 7 and 3 days before the expiry date, reopened if done, then the pass holds at the date", async () => {
     const h = await setup({ settings: settingsWith({ token_expires: "2026-12-20" }) });
     const n = ninetyWorld(h, [todo(1)]);
     await n.enabled("active");
+    const day = (d: number) => new Date(Date.UTC(2026, 11, d, 12));
     // 17 days ahead: no warning yet.
-    await syncPass(n.deps(new Date(NOW.getTime())));
+    await syncPass(n.deps(day(3)));
     expect(await warningTasks(h)).toHaveLength(0);
-    const soon = new Date(Date.UTC(2026, 11, 6, 12));
-    await syncPass(n.deps(soon));
-    const warned = await warningTasks(h);
-    expect(warned).toHaveLength(1);
-    expect(warned[0].title).toBe("Ninety token expires on 2026-12-20");
-    await syncPass(n.deps(new Date(soon.getTime() + DAY)));
-    expect(await warningTasks(h)).toHaveLength(1);
+    await syncPass(n.deps(day(6)));
+    let warned = await warningTasks(h);
+    expect(warned.map((t) => t.title)).toEqual(["Ninety token expires in 14 days"]);
+    expect(JSON.stringify(warned[0].body)).toContain("2026-12-20");
+    await syncPass(n.deps(day(7)));
+    expect((await warningTasks(h)).map((t) => t.title)).toEqual(["Ninety token expires in 14 days"]);
+    // The owner ticks it off; the 7-day stage renames and reopens it.
+    await h.core.applyStandalone({ op: "task.update", task: warned[0].sid, fields: { status: "completed" }, now_ms: Date.now() });
+    await syncPass(n.deps(day(13)));
+    warned = await warningTasks(h);
+    expect(warned.map((t) => [t.title, t.status])).toEqual([["Ninety token expires in 7 days", "notStarted"]]);
+    await syncPass(n.deps(day(17)));
+    expect((await warningTasks(h)).map((t) => t.title)).toEqual(["Ninety token expires in 3 days"]);
+    // The date begins: held without a call to Ninety, still active.
+    const builds = n.builds.length;
+    const r = await syncPass(n.deps(new Date(Date.UTC(2026, 11, 20, 0, 0, 1))));
+    expect(r).toMatchObject({ ran: true, state: "active", stopped: "token_expired" });
+    expect(n.builds.length).toBe(builds);
     expect(await localState(h.store)).toBe("active");
+    expect((await warningTasks(h)).map((t) => t.title)).toEqual(["Ninety sync paused: the token expired"]);
+    await h.handler.drain();
+  });
+
+  it("a stage whose last warning task the owner deleted makes a new one", async () => {
+    const h = await setup({ settings: settingsWith({ token_expires: "2026-12-20" }) });
+    const n = ninetyWorld(h, [todo(1)]);
+    await n.enabled("active");
+    await syncPass(n.deps(new Date(Date.UTC(2026, 11, 6, 12))));
+    const [first] = await warningTasks(h);
+    await h.core.applyStandalone({ op: "task.delete", task: first.sid });
+    await syncPass(n.deps(new Date(Date.UTC(2026, 11, 13, 12))));
+    const warned = await warningTasks(h);
+    expect(warned.map((t) => t.title)).toEqual(["Ninety token expires in 7 days"]);
+    expect(warned[0].sid).not.toBe(first.sid);
     await h.handler.drain();
   });
 });
@@ -613,8 +656,10 @@ describe("actions", () => {
       throw new NinetyError("unauthorized", "refused", 401);
     };
     expect(await runAction("test_token", {}, n.deps())).toEqual({ status: 422, body: { error: "token_refused" } });
+    expect((await readHold(h.store))?.reason).toBe("refused");
     n.over.teams = async () => [{ id: TEAM_A, name: "Example Team" }];
     expect(await runAction("test_token", {}, n.deps())).toEqual({ status: 200, body: { ok: true, teams: 1 } });
+    expect(await readHold(h.store)).toBeNull();
     await h.handler.drain();
   });
 

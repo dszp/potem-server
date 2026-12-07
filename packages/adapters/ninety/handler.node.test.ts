@@ -711,14 +711,92 @@ describe("the tick", () => {
     await h.handler.drain();
   });
 
-  it("tick sends a token warning not yet sent while in error", async () => {
+  it("tick sends a token warning not yet sent", async () => {
     const { h, n } = await active();
-    await h.store.putMeta("token_warning:refused", JSON.stringify({ key: "k1", sid: "0190a1b2-c3d4-7e5f-8a9b-00000000e777", done: false }));
+    await h.store.putMeta(
+      "token_warning",
+      JSON.stringify({ key: "refused:x", sid: "0190a1b2-c3d4-7e5f-8a9b-00000000e777", done: false, update: false, title: "Ninety sync paused: the token was refused", note: "n" }),
+    );
     await h.store.putMeta("state", "error");
     const a = createNinetyAdapter(n.deps());
     await a.tick(NOW);
-    const warning = (await h.tasksIn(LIST_A)).find((t) => t.source?.external_id === "warning-token");
-    expect(warning?.title).toBe("Ninety sync stopped: the token was refused");
+    const warning = (await h.tasksIn(LIST_A)).find((t) => t.source?.external_id?.startsWith("warning-token"));
+    expect(warning?.title).toBe("Ninety sync paused: the token was refused");
+    await h.handler.drain();
+  });
+});
+
+describe("a token on hold", () => {
+  const refuse = (n: Awaited<ReturnType<typeof world>>["n"]) => {
+    let calls = 0;
+    n.over.queryTodos = async () => {
+      calls++;
+      throw new NinetyError("unauthorized", "refused", 401);
+    };
+    return () => calls;
+  };
+
+  it("a refused token is tried again every 6 hours, not every poll", async () => {
+    const { h, n } = await active();
+    const calls = refuse(n);
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(at(10 * MIN));
+    expect(calls()).toBe(1);
+    expect((await call(a, "GET", "/settings")).body.status).toMatchObject({ state: "active", token_needed: "refused" });
+    for (let m = 20; m < 360; m += 30) await a.tick(at(m * MIN));
+    expect(calls()).toBe(1);
+    await a.tick(at(371 * MIN));
+    expect(calls()).toBe(2);
+    expect(await localState(h.store)).toBe("active");
+    await h.handler.drain();
+  });
+
+  it("a settings save tries the token at the next due tick", async () => {
+    const { h, n } = await active();
+    const calls = refuse(n);
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(at(10 * MIN));
+    const g = await call(a, "GET", "/settings");
+    expect((await call(a, "PUT", "/settings", { rev: g.body.rev, values: g.body.values })).status).toBe(200);
+    await a.tick(at(16 * MIN));
+    expect(calls()).toBe(2);
+    await h.handler.drain();
+  });
+
+  it("a new token ends the hold", async () => {
+    const { h, n } = await active();
+    const calls = refuse(n);
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(at(10 * MIN));
+    delete n.over.queryTodos;
+    const { form, token } = await sealed(a, "tok-new");
+    expect((await call(a, "PUT", "/settings", { rev: form.rev, values: form.values, sealed_secrets: { token } })).status).toBe(200);
+    expect((await call(a, "GET", "/settings")).body.status.token_needed).toBeNull();
+    expect(calls()).toBe(1);
+    await h.handler.drain();
+  });
+
+  it("an expired date holds without calling Ninety, and a new token needs a later date", async () => {
+    const { h, n } = await active();
+    const { settings, rev } = await h.store.getSettings();
+    await saveSettings(h.store, { ...settings, token_expires: "2026-12-03" }, rev);
+    const a = createNinetyAdapter(n.deps());
+    const builds = n.builds.length;
+    await a.tick(at(10 * MIN));
+    await a.tick(at(20 * MIN));
+    expect(n.builds.length).toBe(builds);
+    const g = (await call(a, "GET", "/settings")).body;
+    expect(g.status).toMatchObject({ state: "active", token_needed: "expired" });
+    const { form, token } = await sealed(a, "tok-new");
+    const refused = await call(a, "PUT", "/settings", { rev: form.rev, values: form.values, sealed_secrets: { token } });
+    expect(refused.status).toBe(422);
+    expect(refused.body.errors.map((e: { field: string }) => e.field)).toEqual(["token_expires"]);
+    const again = await sealed(a, "tok-new");
+    const ok = await call(a, "PUT", "/settings", { rev: again.form.rev, values: { ...again.form.values, token_expires: "2027-03-01" }, sealed_secrets: { token: again.token } });
+    expect(ok.status).toBe(200);
+    expect((await call(a, "GET", "/settings")).body.status.token_needed).toBeNull();
+    await a.tick(at(30 * MIN));
+    expect(n.builds.length).toBeGreaterThan(builds);
     await h.handler.drain();
   });
 });

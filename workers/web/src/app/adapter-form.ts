@@ -48,6 +48,8 @@ export interface AdapterStatusInfo {
   secrets_unreadable: boolean;
   /** The last pass ran out of its call budget and changed nothing: the budget is too small for this account. */
   budget_too_small: boolean;
+  /** Why the adapter waits for its token: "expired", "refused", or null. */
+  token_needed: "expired" | "refused" | null;
   /** Deletions held for the owner's confirmation; 0 when none. */
   pending_deletions: number;
   /** The dry run's records, oldest first; null unless writes is dry_run. */
@@ -143,6 +145,7 @@ function parseStatus(v: unknown): AdapterStatusInfo {
     role: s.role === "admin" || s.role === "member" ? s.role : null,
     secrets_unreadable: s.secrets_unreadable === true,
     budget_too_small: s.budget_too_small === true,
+    token_needed: s.token_needed === "expired" || s.token_needed === "refused" ? s.token_needed : null,
     pending_deletions: count(s.pending_deletions),
     planned_writes: parsePlanned(s.planned_writes),
   };
