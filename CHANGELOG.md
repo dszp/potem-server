@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Adapter problems in the main window: an adapter reports a short `problem` code with its
+  state (`PUT /adapter/self`), `/sync/info` and `GET /adapters` list it (migration v22), and
+  the web app shows a bar across the window linking to the adapter's settings. The Ninety
+  adapter reports `token_expired`, `token_refused`, `deletions_held` and `budget_too_small`,
+  and completes its token warning task once the token works again.
 - Ninety adapter: when the token's expiry date begins, or Ninety refuses the token, the adapter
   stays enabled, stops calling Ninety, and shows `token_needed` (`expired` or `refused`) in its
   settings status. A refused token is tried again every 6 hours, and at once after Test token or

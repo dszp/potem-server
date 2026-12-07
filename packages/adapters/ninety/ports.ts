@@ -20,7 +20,7 @@ export interface PotemApi {
   task(sid: string): Promise<FeedTask | null>;
   // From GET /adapter/self.
   info(): Promise<{ sub_resources: boolean; backfill_remaining: number; backfill_failing?: number }>;
-  reportSelf(s: { state: AdapterStateName; synced_fields: string[]; removed?: boolean }): Promise<void>;
+  reportSelf(s: { state: AdapterStateName; synced_fields: string[]; problem?: string | null; removed?: boolean }): Promise<void>;
 }
 
 // The Ninety token, the adapter's Potem credential, and the private half of

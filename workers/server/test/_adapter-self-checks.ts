@@ -115,7 +115,20 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
     const ok = await putSelf({ state: "paused", synced_fields: ["status", "body"] });
     const after = await stateOf();
     out["PUT self stores the state and synced_fields"] =
-      ok.status === 204 && after?.state === "paused" && after.synced_fields.join() === "status,body";
+      ok.status === 204 && after?.state === "paused" && after.synced_fields.join() === "status,body" && after.problem === null;
+
+    const badProblems = [
+      (await putSelf({ state: "active", synced_fields: [], problem: "Has Spaces" })).status,
+      (await putSelf({ state: "active", synced_fields: [], problem: 5 })).status,
+      (await putSelf({ state: "active", synced_fields: [], problem: "" })).status,
+      (await putSelf({ state: "active", synced_fields: [], problem: "x".repeat(41) })).status,
+    ];
+    out["self route rejects a problem that isn't a short code"] = badProblems.every((s) => s === 400) && (await stateOf())?.state === "paused";
+    const withProblem = await putSelf({ state: "active", synced_fields: [], problem: "token_refused" });
+    const stored = await stateOf();
+    const cleared = await putSelf({ state: "active", synced_fields: [] });
+    out["PUT self stores a problem, and a report without one clears it"] =
+      withProblem.status === 204 && stored?.problem === "token_refused" && cleared.status === 204 && (await stateOf())?.problem === null;
   }
 
   // -- Out of enabling ------------------------------------------------------------------
@@ -171,7 +184,15 @@ export async function runAdapterSelfChecks(h: AdapterApiHarness): Promise<Record
     out["sync/info lists adapters and capabilities.adapters"] =
       info.capabilities.adapters === true &&
       JSON.stringify(info.adapters) ===
-        JSON.stringify([{ id: "example", name: "Example", icon: "star", state: "active", synced_fields: ["title"] }]);
+        JSON.stringify([{ id: "example", name: "Example", icon: "star", state: "active", synced_fields: ["title"], problem: null }]);
+    await putSelf({ state: "active", synced_fields: ["title"], problem: "token_expired" });
+    const withProblem = (await (await asOwner("/sync/info")).json()) as { adapters: { problem: unknown }[] };
+    const listed = (await (await asOwner("/adapters")).json()) as { problem: unknown }[];
+    out["sync/info and GET /adapters carry the adapter's problem"] = withProblem.adapters[0]?.problem === "token_expired" && listed[0]?.problem === "token_expired";
+    // A state the server sets itself (here, as revoke would) clears the problem.
+    await index.setAdapterState("example", { state: "error", synced_fields: ["title"] });
+    out["a state the server sets clears the problem"] = (await stateOf())?.problem === null;
+    await index.setAdapterState("example", { state: "active", synced_fields: ["title"] });
     for (const [label, e] of [["empty", { ...on, ADAPTERS: "" }], ["invalid", { ...on, ADAPTERS: "not json" }]] as const) {
       const res = await asOwner("/sync/info", {}, e);
       const off = (await res.json()) as { capabilities: { adapters?: boolean }; adapters?: unknown };

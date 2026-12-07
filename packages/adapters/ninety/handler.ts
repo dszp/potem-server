@@ -33,6 +33,7 @@ import {
   dryRunCompleted,
   localState,
   reconcileReport,
+  TOO_SMALL_META,
   removalProgress,
   removeStep,
   runAction,
@@ -97,7 +98,6 @@ const LAST_PASS_META = "last_pass";
 const MORE_META = "pass_more";
 // "1" while the last pass ran out of budget and changed nothing: no number of
 // ticks will finish the import at this budget (status.budget_too_small).
-const TOO_SMALL_META = "budget_too_small";
 // Named for Cloudflare, whose tail redaction covers header names that contain "token".
 const CREDENTIAL_HEADER = "x-potem-adapter-token";
 const ACTIONS: readonly LifecycleAction[] = ["enable", "pause", "resume", "test_token", "remove", "confirm_deletions"];

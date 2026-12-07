@@ -22,12 +22,16 @@ import { ImagePreview } from "./views/ImagePreview.tsx";
 import { SignInControls } from "./views/SignIn.tsx";
 import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx";
 import { AdapterLinks, AdapterSettings, useAdapters } from "./views/AdapterSettings.tsx";
+import { ProblemBar } from "./views/ProblemBar.tsx";
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 import type { Host } from "./host.ts";
 import { type Connectivity, networkUp } from "./offline.ts";
 import { type StartState, type StorageGate, afterHello, createStart, reconnect, retryUnfinishedStart } from "./start.ts";
+
+// How often a shown page reads /sync/info again (adapter problems, SYNC-API 5.8).
+const INFO_REFRESH_MS = 5 * 60_000;
 
 export interface AppDeps {
   host: Host;
@@ -131,13 +135,22 @@ export function App() {
       },
       random: Math.random,
       log: (e) => console.warn("push", e),
-      onHello: () => afterHello({ startUnfinished: offlineRef.current, start, flush: () => editing.outbox.flush() }),
+      onHello: () => {
+        afterHello({ startUnfinished: offlineRef.current, start, flush: () => editing.outbox.flush() });
+        // /sync/info isn't in the feed: an adapter's problem arrives by reading it again.
+        void loader.refreshInfo().catch(() => undefined);
+      },
       online: window,
     });
+    // And every 5 minutes while the page is shown, for a problem that begins between hellos.
+    const infoTimer = setInterval(() => {
+      if (document.visibilityState === "visible") void loader.refreshInfo().catch(() => undefined);
+    }, INFO_REFRESH_MS);
     return () => {
       stopActivity();
       stopFocus();
       stopLive();
+      clearInterval(infoTimer);
     };
   }, [status, host, session, loader, start, editing]);
 
@@ -336,6 +349,7 @@ function Ready() {
 
   return (
     <div className="app" data-pane={pane} data-detail={task !== null ? "open" : "closed"}>
+      <ProblemBar store={store} current={route.view === "adapter" ? route.id : null} />
       <Sidebar
         store={store}
         route={route}

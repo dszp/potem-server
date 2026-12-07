@@ -28,7 +28,7 @@
 import { NinetyError } from "@potem/ninety/client";
 import { sha256Hex } from "../sha256";
 import { FEED_META, type Mirror } from "./feed";
-import { confirmDeletions } from "./gone";
+import { confirmDeletions, heldDeletions } from "./gone";
 import { IDENTITY_META } from "./identity";
 import { ADAPTER, INSTALL_ID_META, STATE_META } from "./ids";
 import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
@@ -110,7 +110,7 @@ async function dropToken(store: AdapterStore): Promise<void> {
 async function report(d: AdapterDeps, potem: PotemApi, state: AdapterStateName): Promise<void> {
   if (state === "enabling") return;
   const { settings } = await d.store.getSettings();
-  const s = { state, synced_fields: syncedFields(settings.writes) };
+  const s = { state, synced_fields: syncedFields(settings.writes), problem: await problemCode(d.store) };
   const key = JSON.stringify(s);
   if ((await d.store.getMeta(REPORTED_META)) === key) return;
   try {
@@ -120,6 +120,20 @@ async function report(d: AdapterDeps, potem: PotemApi, state: AdapterStateName):
     if (!(e instanceof PotemError)) throw e;
     d.log(e.status === 409 ? "report_self_deferred" : "report_self_refused", { state, status: e.status, code: e.code });
   }
+}
+
+// Set when the last pass ran out of its call budget and changed nothing
+// (status.budget_too_small); written by the handler after each pass.
+export const TOO_SMALL_META = "budget_too_small";
+
+// What needs the owner while the adapter stays in its state, for the apps'
+// bar (SYNC-API 5.8 `problem`): the token first, since nothing syncs without it.
+async function problemCode(store: AdapterStore): Promise<string | null> {
+  const h = await readHold(store);
+  if (h) return h.reason === "expired" ? "token_expired" : "token_refused";
+  if ((await heldDeletions(store)) !== null) return "deletions_held";
+  if ((await store.getMeta(TOO_SMALL_META)) === "1") return "budget_too_small";
+  return null;
 }
 
 // A secret the store can't open counts as absent where the caller can go on
@@ -145,6 +159,7 @@ export async function reconcileReport(d: AdapterDeps): Promise<void> {
   const potem = d.potem(credential);
   try {
     await retryWarnings(d, potem);
+    await resolveWarning(d, potem);
     await report(d, potem, state);
   } catch (e) {
     if (e instanceof CredentialRevoked) {
@@ -419,6 +434,8 @@ interface StoredWarning {
   update: boolean;
   title: string;
   note: string;
+  // The task was completed because its warning no longer applies.
+  resolved?: boolean;
 }
 
 async function storedWarning(store: AdapterStore): Promise<StoredWarning | null> {
@@ -492,6 +509,40 @@ const RENEW = "Create a new Ninety API token, paste it in the Ninety settings wi
 async function retryWarnings(d: AdapterDeps, potem: PotemApi): Promise<void> {
   const stored = await storedWarning(d.store);
   if (stored && !stored.done) await sendWarning(d, potem, stored);
+}
+
+// The stage key a warning would have now, or null when none applies: a hold
+// first, then how close the expiry date is.
+async function currentWarningKey(store: AdapterStore, now: Date): Promise<string | null> {
+  const h = await readHold(store);
+  const { settings } = await store.getSettings();
+  const date = settings.token_expires;
+  if (h?.reason === "refused") return `refused:${h.since}`;
+  const days = daysLeft(date, now);
+  if (date === null || days === null) return null;
+  if (days <= 0) return `expired:${date}`;
+  const stage = [3, 7, 14].find((n) => days <= n);
+  return stage === undefined ? null : `d${stage}:${date}`;
+}
+
+// The warning task is completed once nothing calls for it: the token works
+// again, or a new token's date is more than 14 days away. A later stage
+// renames and reopens it instead (warn). Completing a task the owner deleted
+// is refused, and that is the end of it too.
+async function resolveWarning(d: AdapterDeps, potem: PotemApi): Promise<void> {
+  const w = await storedWarning(d.store);
+  if (!w || !w.done || w.resolved || w.key.startsWith("legacy:")) return;
+  if ((await currentWarningKey(d.store, d.now())) !== null) return;
+  const m: Mutation = {
+    id: `${ADAPTER}-warning-${w.sid}-${sha256Hex(w.key).slice(0, 12)}-resolved`,
+    at: d.now().toISOString(),
+    op: "task.update",
+    sid: w.sid,
+    fields: { status: "completed" },
+  };
+  const o = outcome((await potem.mutate([m]))[0]);
+  if (!o.ok && !o.rejected) return; // not tried: again next tick
+  await d.store.putMeta(TOKEN_WARNING_META, JSON.stringify({ ...w, resolved: true }));
 }
 
 // 14, 7 and 3 days before the expiry date, then when it begins.

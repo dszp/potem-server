@@ -5,6 +5,8 @@
 :root {
   color-scheme: light dark;
   --bg: #f2f2f7;
+  --warning-bg: #fff4ce;
+  --warning-fg: #4a3b00;
   --sidebar-bg: #e9e9ee;
   --pane-bg: #f2f2f7;
   --card: #ffffff;
@@ -57,6 +59,8 @@
   color-scheme: dark;
 
   --bg: #1e1e1e;
+  --warning-bg: #3d3214;
+  --warning-fg: #ffe08a;
   --sidebar-bg: #2a2725;
   --pane-bg: #1e1e1e;
   --card: #2c2c2e;
@@ -101,6 +105,8 @@
     color-scheme: dark;
 
     --bg: #1e1e1e;
+  --warning-bg: #3d3214;
+  --warning-fg: #ffe08a;
     --sidebar-bg: #2a2725;
     --pane-bg: #1e1e1e;
     --card: #2c2c2e;
@@ -189,6 +195,20 @@ button { font: inherit; color: inherit; }
   overflow: hidden;
 }
 .app[data-detail="open"] { grid-template-columns: 260px minmax(0, 1fr) minmax(320px, 380px); }
+/* The problem bar takes the first row across every column; without it the row is empty. */
+.app { grid-template-rows: auto minmax(0, 1fr); }
+.app > .sidebar, .app > .list-pane, .app > .detail-pane { grid-row: 2; }
+.problem-bar {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  padding: 6px 16px;
+  background: var(--warning-bg);
+  color: var(--warning-fg);
+  border-bottom: 1px solid var(--separator);
+  font-size: 14px;
+}
+.problem-bar p { margin: 0; }
+.problem-bar a { color: inherit; font-weight: 600; }
 
 .sidebar, .list-pane, .detail-pane {
   display: flex;
@@ -222,8 +242,8 @@ button { font: inherit; color: inherit; }
 /* Below 900 px one pane shows at a time, each scrolling inside the window's
    height (the task list's virtualizer needs its own scroller). */
 @media (max-width: 899px) {
-  .app, .app[data-detail="open"] { display: block; }
-  .app > .sidebar, .app > .list-pane, .app > .detail-pane { display: none; height: 100dvh; border: 0; }
+  .app, .app[data-detail="open"] { display: flex; flex-direction: column; }
+  .app > .sidebar, .app > .list-pane, .app > .detail-pane { display: none; flex: 1; min-height: 0; border: 0; }
   .app[data-pane="sidebar"] > .sidebar,
   .app[data-pane="list"] > .list-pane,
   .app[data-pane="detail"] > .detail-pane { display: flex; }

@@ -185,6 +185,11 @@ don't record, so the adapter treats the whole date as expired, from 00:00 UTC.
   enabled, shows that the token was refused, and tries it again every 6 hours. Test token tries
   it at once, and so does saving the settings. Test token answers 422 `token_refused` while Ninety
   refuses it.
+- When the token works again, or a new token's date is more than 14 days away, the adapter
+  completes the warning task.
+
+While the token is on hold, deletions wait for you to confirm, or the sync can't finish within
+its call limit, the apps show a bar across the main window with a link to the adapter's settings.
 
 ## Remove the adapter
 

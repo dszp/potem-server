@@ -163,7 +163,7 @@ describe("adaptersOf", () => {
 
   it("drops entries without a string id or name, and non-objects", () => {
     expect(adaptersOf([null, "x", 4, { name: "N" }, { id: "a" }, { id: 1, name: "N" }, { id: "ok", name: "Ok", state: "active", synced_fields: [] }])).toEqual([
-      { id: "ok", name: "Ok", state: "active", synced_fields: [] },
+      { id: "ok", name: "Ok", state: "active", synced_fields: [], problem: null },
     ]);
   });
 

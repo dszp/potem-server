@@ -799,6 +799,49 @@ describe("a token on hold", () => {
     expect(n.builds.length).toBeGreaterThan(builds);
     await h.handler.drain();
   });
+
+  const problem = async (h: Awaited<ReturnType<typeof world>>["h"]) => (await h.core.adapterStates())[0]?.problem;
+  const warning = async (h: Awaited<ReturnType<typeof world>>["h"]) =>
+    (await h.tasksIn(LIST_A)).filter((t) => t.source?.external_id?.startsWith("warning-token"));
+
+  it("reports the hold to the server as its problem, and clears it when the token works", async () => {
+    const { h, n } = await active();
+    refuse(n);
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(at(10 * MIN));
+    expect(await problem(h)).toBe("token_refused");
+    delete n.over.queryTodos;
+    expect((await call(a, "POST", "/actions/test_token")).status).toBe(200);
+    await a.tick(at(16 * MIN));
+    expect(await problem(h)).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("completes the paused warning task once the token works again", async () => {
+    const { h, n } = await active();
+    refuse(n);
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(at(10 * MIN));
+    expect((await warning(h)).map((t) => t.status)).toEqual(["notStarted"]);
+    delete n.over.queryTodos;
+    await call(a, "POST", "/actions/test_token");
+    await a.tick(at(16 * MIN));
+    expect((await warning(h)).map((t) => t.status)).toEqual(["completed"]);
+    // Done once: a later tick sends nothing more.
+    await a.tick(at(40 * MIN));
+    expect((await warning(h)).map((t) => t.status)).toEqual(["completed"]);
+    await h.handler.drain();
+  });
+
+  it("reports an expired date as token_expired", async () => {
+    const { h, n } = await active();
+    const { settings, rev } = await h.store.getSettings();
+    await saveSettings(h.store, { ...settings, token_expires: "2026-12-03" }, rev);
+    const a = createNinetyAdapter(n.deps());
+    await a.tick(at(10 * MIN));
+    expect(await problem(h)).toBe("token_expired");
+    await h.handler.drain();
+  });
 });
 
 describe("one thing at a time", () => {

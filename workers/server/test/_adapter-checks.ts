@@ -149,7 +149,7 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     // Its credential is gone, so the adapter can only be enabled again, and
     // enable starts only from off or error.
     out["revoke_all_connections puts an adapter that was not off into error, keeping its synced fields"] =
-      JSON.stringify(await core.adapterStates()) === JSON.stringify([{ id: "example", state: "error", synced_fields: ["title"] }]);
+      JSON.stringify(await core.adapterStates()) === JSON.stringify([{ id: "example", state: "error", synced_fields: ["title"], problem: null }]);
     const again = await core.beginAdapterEnable("example");
     out["after revoke_all_connections an enable begins, with the scope intact"] =
       again.ok && again.prior === "error" && (await core.adapterScope("example")).length === 1;
@@ -204,8 +204,8 @@ export async function runAdapterChecks(make: Make): Promise<Record<string, boole
     out["setAdapterState replaces the adapter's state"] =
       JSON.stringify(states) ===
       JSON.stringify([
-        { id: "example", state: "active", synced_fields: ["title", "due"] },
-        { id: "other_one", state: "paused", synced_fields: [] },
+        { id: "example", state: "active", synced_fields: ["title", "due"], problem: null },
+        { id: "other_one", state: "paused", synced_fields: [], problem: null },
       ]);
     let refused = false;
     try {
