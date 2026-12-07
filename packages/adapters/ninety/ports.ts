@@ -167,6 +167,12 @@ export interface SchemaOption {
   label: string;
 }
 
+// A fixed row of a repeat group: its key and the name the apps show for it.
+export interface SchemaRow {
+  key: string;
+  label: string;
+}
+
 export interface SchemaField {
   id: string;
   type: SchemaFieldType;
@@ -182,6 +188,10 @@ export interface SchemaField {
   // group: its fields; with repeat, one row of them per key.
   fields?: SchemaField[];
   repeat?: true;
+  // repeat: when present, the only rows there are; the apps show one per entry,
+  // titled by label, and add or remove none. Absent: rows are keyed by what
+  // the owner types.
+  rows?: SchemaRow[];
 }
 
 export interface AdapterSchema {

@@ -1345,6 +1345,32 @@ while the adapter is removing; the app then offers no secret input. `rev` is the
 revision the form was read at. A secret field in `values` is `{ "set": boolean,
 "expires": "YYYY-MM-DD" | null }` and never holds the secret.
 
+**Schema fields the apps render.** Each field has `id`, `type` (`secret`, `boolean`, `number`,
+`date`, `text`, `list_ref`, `choice`, `multi_choice` or `group`), `label`, and optionally
+`help`, `default`, `min`, `max`, `options` and `exclusive` (`[{ "value", "label" }]`) and
+`fields` (a group's own fields). A group with `repeat: true` holds one set of its fields per
+key, and its value is an object keyed by row key. When that group also has `rows`
+(`[{ "key", "label" }]`), those are the only rows: the app shows one per entry, in the order
+given, titles each by `label`, never shows the key, and offers no way to add or remove a row.
+A row with no value in `values` is shown empty, and the app sends nothing for it until the
+owner fills it in. With `rows: []` the app shows the group's `help` in its place. A repeat
+group without `rows` takes keys the owner types.
+
+The Ninety adapter's `teams` group always has `rows`: the teams the saved token can see, by
+name, then any mapped team the token can't see, labelled `"<id> (not found in Ninety)"` so
+the owner can clear it. Setup is two saves. The first stores the token and
+`ninety_email`, and the adapter reads the token's teams as part of the token check (a team
+read Ninety can't answer fails the save like the rest of the check). After it, the `GET`
+lists the teams to map. Before any token has been read, `rows` holds only mapped teams, by
+id, and `help` reads "Save Ninety token to show Teams". The adapter
+reads the teams again during a sync pass at most once an hour.
+
+A `list_ref` value is a list `sid`, `{ "new": "<name>" }` or `null`. Once the adapter has made
+a list it was asked for as `{ "new": "<name>" }`, the `GET` answers that list's `sid` in its
+place, so the form shows the list. Saving the same name again uses that list. The owner can
+change a mapping at any time: another list, or "New list…". The next sync pass moves the
+team's synced tasks to the new list.
+
 **The Ninety adapter's `status`.** An adapter chooses its own `status`; the apps show the
 fields below and ignore the rest.
 

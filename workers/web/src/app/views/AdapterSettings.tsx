@@ -340,21 +340,21 @@ function Row({ row, p }: { row: FormRow; p: FormProps }) {
           <legend>{row.label}</legend>
           {row.rows.map((r) => (
             <fieldset key={r.path} className="field-group field-row">
-              <legend>{r.key}</legend>
+              <legend>{r.label}</legend>
               <Rows rows={r.rows} p={p} />
               {p.errors[r.path] !== undefined && (
                 <span className="field-error" role="alert">
                   {p.errors[r.path]}
                 </span>
               )}
-              {p.onRemoveRow && (
+              {p.onRemoveRow && !row.fixed && (
                 <button type="button" className="text-button link" disabled={p.disabled} onClick={() => p.onRemoveRow?.(r.keys)}>
                   Remove {r.key}
                 </button>
               )}
             </fieldset>
           ))}
-          <AddRow label={row.label} disabled={p.disabled} onAdd={(key) => p.onValue([...row.keys, key], {})} />
+          {!row.fixed && <AddRow label={row.label} disabled={p.disabled} onAdd={(key) => p.onValue([...row.keys, key], {})} />}
           {notes}
         </fieldset>
       );

@@ -9,7 +9,8 @@ import { createNinetyAdapter, type NinetyAdapter } from "./handler";
 import { IDENTITY_META } from "./identity";
 import { localState, saveSettings, syncPass } from "./lifecycle";
 import { ninetyWorld } from "./lifecycle-harness.test-support";
-import { LIST_A, LIST_B, NOW, ORIGIN, createdFor, setup, todo, todoId } from "./node-harness.test-support";
+import { LIST_A, LIST_B, NOW, ORIGIN, TEAM_A, TEAM_B, createdFor, setup, todo, todoId } from "./node-harness.test-support";
+import { TEAMS_META } from "./teams";
 import { StaleSettings, type AdapterDeps } from "./ports";
 import { createPotemApi, PotemError } from "./potem-api";
 
@@ -123,6 +124,112 @@ describe("GET /settings", () => {
     });
     expect(JSON.stringify(r.body)).not.toContain("Team A");
     expect(r.body.status).toMatchObject({ state: "off", writes: "off", last_pass: null });
+    await h.handler.drain();
+  });
+});
+
+describe("teams by name", () => {
+  const teamsField = (body: any) => body.schema.fields.find((f: { id: string }) => f.id === "teams");
+  const TEAM_C = "bbbbbbbbbbbbbbbbbbbbbbb3";
+
+  it("before any token, mapped teams show by id with a help line saying to save the token", async () => {
+    const { h, n } = await world();
+    const f = teamsField((await call(createNinetyAdapter(n.deps()), "GET", "/settings")).body);
+    expect(f.repeat).toBe(true);
+    expect(f.rows).toEqual([
+      { key: TEAM_A, label: TEAM_A },
+      { key: TEAM_B, label: TEAM_B },
+    ]);
+    expect(f.help).toBe("Save Ninety token to show Teams");
+    await h.handler.drain();
+  });
+
+  it("with nothing mapped and no token, rows is empty", async () => {
+    const { h, n } = await world();
+    const { settings, rev } = await h.store.getSettings();
+    await saveSettings(h.store, { ...settings, teams: {} }, rev);
+    const f = teamsField((await call(createNinetyAdapter(n.deps()), "GET", "/settings")).body);
+    expect(f.rows).toEqual([]);
+    await h.handler.drain();
+  });
+
+  it("a token save reads the teams; the form then lists them by name, and a mapped team it can't see last", async () => {
+    const { h, n } = await world();
+    n.over.teams = async () => [
+      { id: TEAM_C, name: "Sales" },
+      { id: TEAM_A, name: "Finance" },
+    ];
+    const a = createNinetyAdapter(n.deps());
+    const { form, token } = await sealed(a, "tok-new");
+    expect((await call(a, "PUT", "/settings", { rev: form.rev, values: form.values, sealed_secrets: { token } })).status).toBe(200);
+    const f = teamsField((await call(a, "GET", "/settings")).body);
+    expect(f.rows).toEqual([
+      { key: TEAM_A, label: "Finance" },
+      { key: TEAM_C, label: "Sales" },
+      { key: TEAM_B, label: `${TEAM_B} (not found in Ninety)` },
+    ]);
+    expect(f.help).toBeUndefined();
+    await h.handler.drain();
+  });
+
+  it("a token save whose team read fails saves nothing and says Ninety didn't answer", async () => {
+    const { h, n } = await world();
+    n.over.teams = async () => {
+      throw new NinetyError("server", "down", 503);
+    };
+    const a = createNinetyAdapter(n.deps());
+    const { form, token } = await sealed(a, "tok-new");
+    const r = await call(a, "PUT", "/settings", { rev: form.rev, values: form.values, sealed_secrets: { token } });
+    expect(r.status).toBe(422);
+    expect(r.body.errors.map((e: { field: string }) => e.field)).toEqual(["token"]);
+    expect(await h.store.getSecret("token")).toBeNull();
+    expect(await h.store.getMeta(TEAMS_META)).toBeNull();
+    await h.handler.drain();
+  });
+
+  it("a pass reads the teams when it has none or they are an hour old, and not sooner", async () => {
+    const { h, n } = await world();
+    await n.enabled("active");
+    let reads = 0;
+    n.over.teams = async () => {
+      reads++;
+      return [{ id: TEAM_A, name: `Finance ${reads}` }];
+    };
+    await syncPass(n.deps(at(0)));
+    expect(reads).toBe(1);
+    await syncPass(n.deps(at(40 * MIN)));
+    expect(reads).toBe(1);
+    await syncPass(n.deps(at(61 * MIN)));
+    expect(reads).toBe(2);
+    expect(JSON.parse((await h.store.getMeta(TEAMS_META))!).teams).toEqual([{ id: TEAM_A, name: "Finance 2" }]);
+    await h.handler.drain();
+  });
+
+  it("a pass whose team read fails keeps the old list and syncs anyway", async () => {
+    const { h, n } = await world();
+    await n.enabled("active");
+    n.over.teams = async () => [{ id: TEAM_A, name: "Finance" }];
+    await syncPass(n.deps(at(0)));
+    n.over.teams = async () => {
+      throw new NinetyError("network", "down");
+    };
+    const r = await syncPass(n.deps(at(80 * MIN)));
+    expect(r.state).toBe("active");
+    expect(JSON.parse((await h.store.getMeta(TEAMS_META))!).teams).toEqual([{ id: TEAM_A, name: "Finance" }]);
+    await h.handler.drain();
+  });
+});
+
+describe("a list the adapter made, in the form", () => {
+  it("GET answers a made { new } list as its sid, and an unmade one as { new }", async () => {
+    const { h, n } = await world();
+    const { settings, rev } = await h.store.getSettings();
+    await saveSettings(h.store, { ...settings, personal: { todos: { new: "Ninety-Personal" } }, unmapped_teams: { new: "Not made yet" } }, rev);
+    await h.store.putMeta("new_list:Ninety-Personal", JSON.stringify({ sid: LIST_A, made: true }));
+    await h.store.putMeta("new_list:Not made yet", JSON.stringify({ sid: LIST_B, made: false }));
+    const v = (await call(createNinetyAdapter(n.deps()), "GET", "/settings")).body.values;
+    expect(v.personal.todos).toBe(LIST_A);
+    expect(v.unmapped_teams).toEqual({ new: "Not made yet" });
     await h.handler.drain();
   });
 });

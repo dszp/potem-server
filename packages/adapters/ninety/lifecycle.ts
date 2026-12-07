@@ -32,6 +32,7 @@ import { confirmDeletions } from "./gone";
 import { IDENTITY_META } from "./identity";
 import { ADAPTER, INSTALL_ID_META, STATE_META } from "./ids";
 import { CREATED_LISTS_META, newListKey, syncInbound, type InboundReport } from "./inbound";
+import { refreshTeams } from "./teams";
 import { DRY_RUN_DONE_META, syncOutbound, WRITES_GEN_META, writesGen, type OutboundResult } from "./outbound";
 import { BudgetExhausted, budgetedPotem, CallBudget, DEFAULT_BUDGET } from "./budget";
 import { UnreadableSecret, type NinetyFactory, type AdapterDeps, type AdapterStateName, type AdapterStore, type ListRef, type Mutation, type NinetySettings, type PotemApi, type SecretName, type Writes } from "./ports";
@@ -267,6 +268,8 @@ export async function syncPass(d: AdapterDeps): Promise<SyncPassResult> {
   const budget = new CallBudget(d.budget ?? DEFAULT_BUDGET);
   const capped = budgetedPotem(potem, budget);
   const ninety: NinetyFactory = (t, o) => d.ninety(t, { ...o, beforeRequest: () => budget.spendNinety() });
+  // The form's team names, at most hourly; a failed read changes nothing.
+  await refreshTeams(store, ninety(token), now);
   const inbound = await syncInbound({ potem: capped, ninety: ninety(token), store, now });
   for (const o of inbound.overwritten) {
     const [snapshot, field] = o.split(":");

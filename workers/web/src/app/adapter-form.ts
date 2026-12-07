@@ -26,6 +26,8 @@ export interface SchemaField {
   exclusive?: Option[];
   fields?: SchemaField[];
   repeat?: boolean;
+  /** repeat: the only rows there are, in order, titled by label (no add or remove). */
+  rows?: Array<{ key: string; label: string }>;
 }
 
 export interface ListChoice {
@@ -86,6 +88,10 @@ function parseOptions(v: unknown): Option[] | undefined {
   return v.flatMap((o) => (isObject(o) && typeof o.value === "string" ? [{ value: o.value, label: str(o.label) ?? o.value }] : []));
 }
 
+function parseRows(v: unknown[]): Array<{ key: string; label: string }> {
+  return v.flatMap((r) => (isObject(r) && typeof r.key === "string" && r.key !== "" ? [{ key: r.key, label: str(r.label) ?? r.key }] : []));
+}
+
 function parseField(v: unknown): SchemaField | null {
   if (!isObject(v) || typeof v.id !== "string" || typeof v.type !== "string" || !FIELD_TYPES.includes(v.type)) return null;
   const fields = Array.isArray(v.fields) ? v.fields.map(parseField).filter((f): f is SchemaField => f !== null) : undefined;
@@ -101,6 +107,7 @@ function parseField(v: unknown): SchemaField | null {
     ...(parseOptions(v.exclusive) ? { exclusive: parseOptions(v.exclusive) } : {}),
     ...(fields ? { fields } : {}),
     ...(v.repeat === true ? { repeat: true } : {}),
+    ...(v.repeat === true && Array.isArray(v.rows) ? { rows: parseRows(v.rows) } : {}),
   };
 }
 
@@ -199,7 +206,13 @@ export type FormRow =
       selected: string[];
     })
   | (RowBase & { kind: "group"; rows: FormRow[] })
-  | (RowBase & { kind: "repeat"; field: SchemaField; rows: Array<{ key: string; keys: string[]; path: string; rows: FormRow[] }> });
+  | (RowBase & {
+      kind: "repeat";
+      field: SchemaField;
+      /** The schema fixes the rows: none are added or removed. */
+      fixed: boolean;
+      rows: Array<{ key: string; label: string; keys: string[]; path: string; rows: FormRow[] }>;
+    });
 
 const join = (parent: string, id: string) => (parent === "" ? id : `${parent}.${id}`);
 
@@ -254,12 +267,15 @@ export function formRows(
         const inner = f.fields ?? [];
         if (f.repeat) {
           const map = isObject(raw) ? raw : {};
+          const entries = f.rows ?? Object.keys(map).map((key) => ({ key, label: key }));
           return {
             ...base,
             kind: "repeat",
             field: f,
-            rows: Object.keys(map).map((key) => ({
+            fixed: f.rows !== undefined,
+            rows: entries.map(({ key, label }) => ({
               key,
+              label,
               keys: [...keys, key],
               path: join(path, key),
               rows: formRows(inner, isObject(map[key]) ? (map[key] as Record<string, unknown>) : {}, choices, join(path, key), [...keys, key]),
