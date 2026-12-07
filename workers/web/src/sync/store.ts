@@ -23,6 +23,8 @@ export interface AdapterSummary {
   state: string;
   /** The task fields the adapter keeps in step with its source: from title, body, due and status. */
   synced_fields: readonly string[];
+  /** A short code for what needs the owner (SYNC-API 5.8), or null; absent reads as null. */
+  problem?: string | null;
 }
 
 // In-memory mirror of the feed, read by the UI through useSyncExternalStore.
@@ -246,10 +248,12 @@ export class MirrorStore {
       next.length === this.#adapters.length &&
       next.every((a, i) => {
         const b = this.#adapters[i]!;
-        return a.id === b.id && a.name === b.name && a.state === b.state && a.synced_fields.join("\0") === b.synced_fields.join("\0");
+        return (
+          a.id === b.id && a.name === b.name && a.state === b.state && (a.problem ?? null) === (b.problem ?? null) && a.synced_fields.join("\0") === b.synced_fields.join("\0")
+        );
       });
     if (same) return;
-    this.#adapters = next.map((a) => ({ id: a.id, name: a.name, state: a.state, synced_fields: [...a.synced_fields] }));
+    this.#adapters = next.map((a) => ({ id: a.id, name: a.name, state: a.state, synced_fields: [...a.synced_fields], problem: a.problem ?? null }));
     this.#notify(new Set(["adapters"]));
   }
 

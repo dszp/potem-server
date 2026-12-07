@@ -1284,8 +1284,26 @@ the other kind of caller: an adapter calling an owner route gets
 The apps show adapter settings only when `capabilities.adapters` in `/sync/info` is
 `true` (section 14.1). It is `true` when the server's `ADAPTERS` variable names at least
 one adapter. `/sync/info` also lists them in `adapters`:
-`[{ "id", "name", "icon", "state", "synced_fields" }]`. An empty or invalid `ADAPTERS`
+`[{ "id", "name", "icon", "state", "synced_fields", "problem" }]`. An empty or invalid `ADAPTERS`
 gives `false` and `[]`.
+
+`problem` is `null`, or a short code the adapter reports while something needs the owner
+and it stays in its state: the Ninety adapter sends `token_expired`, `token_refused`,
+`budget_too_small` and `deletions_held`. The apps show a bar across the main window, one
+line per adapter with a link to its settings:
+
+| `problem` | Line |
+|---|---|
+| `token_expired` | "<name> sync is paused: the token expired." |
+| `token_refused` | "<name> sync is paused: <name> refused the token." |
+| `budget_too_small` | "<name> can't finish a sync within its limit of calls." |
+| `deletions_held` | "<name> is holding deletions for you to confirm." |
+| any other code | "<name> needs attention." |
+| `null`, with `state` `error` | "<name> sync stopped with an error." |
+
+An adapter whose `state` is `off` or `removing` gets no line. `/sync/info` isn't part of the
+change feed, so the apps read it again on each push-socket `hello`, every 5 minutes while
+shown, and after any adapter save or action.
 
 An adapter's `state` is one of `off`, `enabling`, `active`, `paused`, `error` and
 `removing`. An adapter the server holds no state for is `off`.
@@ -1312,7 +1330,7 @@ JSON body. The server sets the headers itself, `Content-Type` and
 #### `GET /api/v1/adapters`
 
 Answers every adapter in `ADAPTERS` as `[{ "id", "name", "icon", "state",
-"synced_fields" }]`, the same entries as `/sync/info`'s `adapters`.
+"synced_fields", "problem" }]`, the same entries as `/sync/info`'s `adapters`.
 
 #### `GET /api/v1/adapters/{id}/settings`
 
@@ -1527,10 +1545,12 @@ that no adapter owns (section 5.7).
 
 #### `PUT /api/v1/adapter/self`
 
-The adapter reports its state as `{ "state", "synced_fields", "removed"? }`, where
-`removed` is optional. `state` is one of the six states other than `enabling`, which
+The adapter reports its state as `{ "state", "synced_fields", "problem"?, "removed"? }`, where
+`problem` and `removed` are optional. `state` is one of the six states other than `enabling`, which
 only the server's `enable` enters. `synced_fields` lists the fields it keeps in step,
-each at most once, from `title`, `body`, `due` and `status`. Any other key or value is
+each at most once, from `title`, `body`, `due` and `status`. `problem` is `null` or a code of
+1 to 40 characters, a lowercase letter then lowercase letters, digits and underscores; a
+report without one clears it, and so does any state the server sets itself. Any other key or value is
 400 `bad_self`, and a body over 16 KiB is 413 `body_too_large`. A report the server
 accepts answers 204.
 
@@ -2196,7 +2216,7 @@ to build now:
     "link_rules_rev": "9f2c4e01a7b3d5e6",
     "timezone": "America/New_York",
     "adapters": [{ "id": "example", "name": "Example", "icon": "star",
-                   "state": "active", "synced_fields": ["title", "due"] }]
+                   "state": "active", "synced_fields": ["title", "due"], "problem": null }]
   }
   ```
 

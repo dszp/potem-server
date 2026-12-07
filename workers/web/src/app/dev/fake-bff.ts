@@ -718,6 +718,8 @@ export function fakeBff(): Plugin {
           capabilities: CAPABILITIES,
           link_rules_rev: null,
           timezone: TIMEZONE,
+          // A problem, so the dev page shows the problem bar.
+          adapters: [{ id: "ninety", name: "Ninety.io", icon: "ninety", state: "active", synced_fields: ["title", "due"], problem: "token_refused" }],
         });
       case "POST /bff/api/sync/mutations":
         postMutations(req, res).catch(next);

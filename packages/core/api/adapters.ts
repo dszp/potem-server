@@ -62,6 +62,8 @@ export interface AdapterSummary {
   icon: string;
   state: string;
   synced_fields: string[];
+  // A short code the adapter reports while something needs the owner (SYNC-API 5.8), or null.
+  problem: string | null;
 }
 
 // Every adapter in `known` with its stored state (none stored is off).
@@ -75,6 +77,7 @@ async function summaries(env: AppEnv, known: AdapterEntry[]): Promise<AdapterSum
     icon: a.icon,
     state: states.get(a.id)?.state ?? "off",
     synced_fields: states.get(a.id)?.synced_fields ?? [],
+    problem: states.get(a.id)?.problem ?? null,
   }));
 }
 
@@ -99,7 +102,9 @@ export async function syncInfoAdapters(env: AppEnv): Promise<AdapterSummary[]> {
 // route isn't theirs.
 
 const SELF_MAX_BYTES = 16 * 1024;
-const SELF_KEYS = new Set(["state", "synced_fields", "removed"]);
+const SELF_KEYS = new Set(["state", "synced_fields", "removed", "problem"]);
+// A problem code: lowercase, digits and underscores, at most 40 characters.
+const PROBLEM = /^[a-z][a-z0-9_]{0,39}$/;
 
 // GET /api/v1/adapter/self — what the adapter needs before it writes: its
 // state, whether the feed carries every task's sub-resources, how many of
@@ -123,8 +128,8 @@ export async function getAdapterSelf(env: AppEnv, caller: Caller): Promise<Respo
   });
 }
 
-// PUT /api/v1/adapter/self { state, synced_fields, removed? } — the adapter
-// reports its state. `removed: true` (with state off) ends a remove: the
+// PUT /api/v1/adapter/self { state, synced_fields, problem?, removed? } — the adapter
+// reports its state, and what needs the owner (problem; absent or null is none). `removed: true` (with state off) ends a remove: the
 // server deletes everything it holds for the adapter, its credential included.
 export async function putAdapterSelf(req: Request, env: AppEnv, caller: Caller): Promise<Response> {
   if (caller.kind !== "adapter") return notFound();
@@ -151,13 +156,15 @@ export async function putAdapterSelf(req: Request, env: AppEnv, caller: Caller):
     return bad("synced_fields");
   }
   if (removed !== undefined && typeof removed !== "boolean") return bad("removed");
+  const { problem } = body as Record<string, unknown>;
+  if (problem !== undefined && problem !== null && (typeof problem !== "string" || !PROBLEM.test(problem))) return bad("problem");
   const index = ownerIndex(env);
   if (removed) {
     if (state !== "off") return bad("removed needs state off");
     await index.deleteAdapter(caller.adapterId);
     return noContent();
   }
-  const reported = await index.reportAdapterSelf(caller.adapterId, { state, synced_fields: synced_fields as string[] }, ENABLE_STALE_MS);
+  const reported = await index.reportAdapterSelf(caller.adapterId, { state, synced_fields: synced_fields as string[], problem: (problem as string | null | undefined) ?? null }, ENABLE_STALE_MS);
   if (!reported.ok) return json({ error: "invalid_state", state: reported.state }, 409);
   return noContent();
 }

@@ -61,15 +61,21 @@ export interface ServerInfo {
   adapters: readonly AdapterSummary[];
 }
 
-/** The adapters in /sync/info's answer that carry a string id and name; synced_fields keeps only strings. Anything else is dropped. */
+/** The adapters in /sync/info's answer that carry a string id and name; synced_fields keeps only strings, and problem is a non-empty string or null. Anything else is dropped. */
 export function adaptersOf(v: unknown): AdapterSummary[] {
   if (!Array.isArray(v)) return [];
   const out: AdapterSummary[] = [];
   for (const a of v as unknown[]) {
     if (typeof a !== "object" || a === null) continue;
-    const { id, name, state, synced_fields } = a as Record<string, unknown>;
+    const { id, name, state, synced_fields, problem } = a as Record<string, unknown>;
     if (typeof id !== "string" || typeof name !== "string") continue;
-    out.push({ id, name, state: typeof state === "string" ? state : "off", synced_fields: Array.isArray(synced_fields) ? synced_fields.filter((f): f is string => typeof f === "string") : [] });
+    out.push({
+      id,
+      name,
+      state: typeof state === "string" ? state : "off",
+      synced_fields: Array.isArray(synced_fields) ? synced_fields.filter((f): f is string => typeof f === "string") : [],
+      problem: typeof problem === "string" && problem !== "" ? problem : null,
+    });
   }
   return out;
 }

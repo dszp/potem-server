@@ -108,7 +108,7 @@ export async function runAdapterRelayChecks(h: AdapterApiHarness): Promise<Recor
     out["lists configured adapters with state"] =
       off.status === 200 &&
       JSON.stringify(await off.json()) ===
-        JSON.stringify([{ id: "example", name: "Example", icon: "star", state: "off", synced_fields: [] }]);
+        JSON.stringify([{ id: "example", name: "Example", icon: "star", state: "off", synced_fields: [], problem: null }]);
     await index.setAdapterState("example", { state: "paused", synced_fields: ["title"] });
     const paused = (await (await call("/adapters")).json()) as Array<{ state: string; synced_fields: string[] }>;
     out["lists an adapter's stored state and synced fields"] =

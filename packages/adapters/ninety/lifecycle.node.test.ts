@@ -66,12 +66,12 @@ describe("pause and resume", () => {
       return real(s);
     };
     await runAction("pause", {}, n.deps());
-    expect(reports).toEqual([{ state: "paused", synced_fields: [] }]);
+    expect(reports).toEqual([{ state: "paused", synced_fields: [], problem: null }]);
     await runAction("resume", {}, n.deps());
     await syncPass(n.deps());
     expect(reports).toEqual([
-      { state: "paused", synced_fields: [] },
-      { state: "active", synced_fields: [] },
+      { state: "paused", synced_fields: [], problem: null },
+      { state: "active", synced_fields: [], problem: null },
     ]);
     await h.handler.drain();
   });

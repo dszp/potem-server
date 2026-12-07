@@ -701,25 +701,28 @@ export class IndexCore implements TokenProvider {
     );
   }
 
+  // A state the server sets itself has no problem: only the adapter's own report carries one.
   async setAdapterState(id: string, s: { state: AdapterStateName; synced_fields: string[] }): Promise<void> {
     requireAdapterId(id);
     this.#writeAdapterState(id, s);
   }
 
-  #writeAdapterState(id: string, s: { state: AdapterStateName; synced_fields: string[] }): void {
+  #writeAdapterState(id: string, s: { state: AdapterStateName; synced_fields: string[]; problem?: string | null }): void {
     if (!isAdapterState(s.state)) throw new Error("adapter_state_invalid");
     if (!Array.isArray(s.synced_fields) || !s.synced_fields.every((f) => typeof f === "string")) {
       throw new Error("adapter_synced_fields_invalid");
     }
     this.#sql.exec(
       // A state other than enabling ends any enable in progress.
-      `INSERT INTO adapter_state (adapter_id, state, synced_fields) VALUES (?, ?, ?)
+      `INSERT INTO adapter_state (adapter_id, state, synced_fields, problem) VALUES (?, ?, ?, ?)
          ON CONFLICT (adapter_id) DO UPDATE SET state = excluded.state, synced_fields = excluded.synced_fields,
+           problem = excluded.problem,
            enable_started_ms = CASE WHEN excluded.state = 'enabling' THEN enable_started_ms END,
            enable_prior_state = CASE WHEN excluded.state = 'enabling' THEN enable_prior_state END`,
       id,
       s.state,
       JSON.stringify(s.synced_fields),
+      s.problem ?? null,
     );
   }
 
@@ -825,7 +828,7 @@ export class IndexCore implements TokenProvider {
   // adapter's hands, would never be committed.
   async reportAdapterSelf(
     id: string,
-    s: { state: AdapterStateName; synced_fields: string[] },
+    s: { state: AdapterStateName; synced_fields: string[]; problem?: string | null },
     staleAfterMs: number,
   ): Promise<{ ok: true } | { ok: false; state: AdapterStateName }> {
     requireAdapterId(id);
@@ -870,13 +873,13 @@ export class IndexCore implements TokenProvider {
     );
   }
 
-  async adapterStates(): Promise<{ id: string; state: AdapterStateName; synced_fields: string[] }[]> {
+  async adapterStates(): Promise<{ id: string; state: AdapterStateName; synced_fields: string[]; problem: string | null }[]> {
     return this.#sql
-      .exec<{ adapter_id: string; state: string; synced_fields: string }>(
-        "SELECT adapter_id, state, synced_fields FROM adapter_state ORDER BY adapter_id",
+      .exec<{ adapter_id: string; state: string; synced_fields: string; problem: string | null }>(
+        "SELECT adapter_id, state, synced_fields, problem FROM adapter_state ORDER BY adapter_id",
       )
       .toArray()
-      .map((r) => ({ id: r.adapter_id, state: r.state as AdapterStateName, synced_fields: JSON.parse(r.synced_fields) as string[] }));
+      .map((r) => ({ id: r.adapter_id, state: r.state as AdapterStateName, synced_fields: JSON.parse(r.synced_fields) as string[], problem: r.problem ?? null }));
   }
 
   // The owner's lists an adapter's settings may name: every list that isn't

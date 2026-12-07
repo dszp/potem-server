@@ -902,6 +902,16 @@ const MIGRATIONS: Migration[] = [
         WHEN old.adapter_id IS NOT new.adapter_id OR old.external_id IS NOT new.external_id BEGIN ${log("new")} END`);
     },
   },
+  {
+    version: 22,
+    apply: (sql) => {
+      // What an adapter reports is wrong while it stays in its state (a token
+      // that expired or was refused, a budget too small): a short code the
+      // apps show across the main window. NULL when nothing is.
+      const cols = sql.exec<{ name: string }>("PRAGMA table_info(adapter_state)").toArray().map((c) => c.name);
+      if (!cols.includes("problem")) sql.exec("ALTER TABLE adapter_state ADD COLUMN problem TEXT");
+    },
+  },
 ];
 
 // Gives the server its app_settings entity (section 4.8): a sid, and a row in

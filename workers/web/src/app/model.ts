@@ -8,6 +8,7 @@
 
 import type { FeedLink, FeedSource, FeedTask, SmartList } from "../sync/feed.ts";
 import type { Op } from "../sync/mutation.ts";
+import type { AdapterSummary } from "../sync/store.ts";
 import { compareSidebarOrder as sidebarOrder, orderedSteps } from "../sync/order-key.ts";
 import { bodyText } from "../sync/plain-text.ts";
 import { listTasks, smartListTasks } from "../sync/smart-lists.ts";
@@ -874,6 +875,26 @@ export function olderTasks(
     if (seen.has(h.id) || store.baseTask(h.id) !== undefined) continue;
     seen.add(h.id);
     if (includeCompleted || h.status !== "completed") out.push(h);
+  }
+  return out;
+}
+
+// The adapter problems the main window shows in its bar (SYNC-API 5.8
+// `problem`), with the adapter's own state "error" counted as one. An
+// adapter that is off or being removed shows none.
+const PROBLEM_TEXT: Record<string, (name: string) => string> = {
+  token_expired: (n) => `${n} sync is paused: the token expired.`,
+  token_refused: (n) => `${n} sync is paused: ${n} refused the token.`,
+  budget_too_small: (n) => `${n} can't finish a sync within its limit of calls.`,
+  deletions_held: (n) => `${n} is holding deletions for you to confirm.`,
+};
+
+export function adapterProblems(adapters: readonly AdapterSummary[]): { id: string; text: string }[] {
+  const out: { id: string; text: string }[] = [];
+  for (const a of adapters) {
+    if (a.state === "off" || a.state === "removing") continue;
+    const text = a.problem ? (PROBLEM_TEXT[a.problem]?.(a.name) ?? `${a.name} needs attention.`) : a.state === "error" ? `${a.name} sync stopped with an error.` : null;
+    if (text !== null) out.push({ id: a.id, text });
   }
   return out;
 }
