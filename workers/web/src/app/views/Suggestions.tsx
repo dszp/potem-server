@@ -34,6 +34,7 @@ const KINDS: { kind: SuggestionKind; label: string }[] = [
  * are set at the foot of the panel and kept on this device.
  */
 export function Suggestions({
+  hidden,
   store,
   today,
   timeZone,
@@ -42,6 +43,8 @@ export function Suggestions({
   edits,
   onClose,
 }: {
+  /** Kept mounted but hidden while a task opened from it is shown, so its paging and scroll survive. */
+  hidden: boolean;
   store: MirrorStore;
   today: string;
   timeZone: string;
@@ -80,7 +83,7 @@ export function Suggestions({
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   return (
-    <aside className="detail-pane suggestions" aria-label="Suggestions">
+    <aside className="detail-pane suggestions" aria-label="Suggestions" hidden={hidden}>
       <header className="pane-header detail-header">
         <button type="button" className="back" onClick={onClose}>
           <BackIcon /> My Day
@@ -119,28 +122,55 @@ export function Suggestions({
             <fieldset>
               <legend>Tasks shown at first (0 shows all)</legend>
               {KINDS.map(({ kind, label }) => (
-                <label key={kind}>
-                  <span>{label}</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={999}
-                    step={1}
-                    value={starts[kind]}
-                    onChange={(e) => {
-                      const n = e.currentTarget.valueAsNumber;
-                      if (!Number.isInteger(n) || n < 0 || n > 999) return;
-                      setStarts(writeStartCount(prefs, kind, n));
-                      setChosen((c) => ({ ...c, [kind]: undefined }));
-                    }}
-                  />
-                </label>
+                <CountInput
+                  key={kind}
+                  label={label}
+                  value={starts[kind]}
+                  onCommit={(n) => {
+                    setStarts(writeStartCount(prefs, kind, n));
+                    setChosen((c) => ({ ...c, [kind]: undefined }));
+                  }}
+                />
               ))}
             </fieldset>
           )}
         </section>
       </div>
     </aside>
+  );
+}
+
+/**
+ * A starting count: typed freely (it may be empty while editing), kept on
+ * blur or Enter when it is a whole number from 0 to 999, else put back.
+ */
+function CountInput({ label, value, onCommit }: { label: string; value: number; onCommit: (n: number) => void }) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  const commit = () => {
+    const n = Number(draft.trim());
+    if (draft.trim() !== "" && Number.isInteger(n) && n >= 0 && n <= 999) {
+      if (n !== value) onCommit(n);
+      setDraft(String(n));
+    } else setDraft(String(value));
+  };
+  return (
+    <label>
+      <span>{label}</span>
+      <input
+        type="number"
+        inputMode="numeric"
+        min={0}
+        max={999}
+        step={1}
+        value={draft}
+        onChange={(e) => setDraft(e.currentTarget.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") commit();
+        }}
+      />
+    </label>
   );
 }
 

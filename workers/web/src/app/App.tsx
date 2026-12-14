@@ -290,6 +290,10 @@ function Ready() {
   // opening one of them shows its task, and closing that brings them back.
   const [suggestOpen, setSuggestOpen] = useState(false);
   const myDayShown = route.view === "smart" && route.list === "my_day" && myDay;
+  // Leaving My Day closes them, so coming back shows My Day itself (on a narrow screen they'd cover it).
+  useEffect(() => {
+    if (!myDayShown) setSuggestOpen(false);
+  }, [myDayShown]);
   const suggesting = myDayShown && suggestOpen && task === null;
   const pane = task !== null || suggesting ? "detail" : sidebarShown ? "sidebar" : "list";
 
@@ -463,8 +467,9 @@ function Ready() {
             onDeleted={closeTask}
           />
         ))}
-      {suggesting && (
+      {myDayShown && suggestOpen && (
         <Suggestions
+          hidden={task !== null}
           store={store}
           today={today}
           timeZone={timeZone}

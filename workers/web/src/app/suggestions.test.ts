@@ -56,10 +56,12 @@ const shape = (s: MirrorStore, remembered: string | null = null) =>
   run(s, remembered).map((x) => [x.kind, x.tasks.map((t) => t.id)]);
 
 describe("myDaySuggestions", () => {
-  it("leaves out completed tasks, reference lists and today's My Day", () => {
+  it("leaves out completed tasks, reference and unknown lists, and today's My Day", () => {
     const s = store(
       task("done", { status: "completed", due: TODAY }),
       task("ref", { list_id: "REF", due: TODAY }),
+      task("no-list", { list_id: null, due: TODAY }),
+      task("unknown-list", { list_id: "GONE", due: TODAY }),
       task("mine", { due: TODAY, my_day: committed(TODAY) }),
       task("due", { due: TODAY }),
     );

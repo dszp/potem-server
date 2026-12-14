@@ -615,6 +615,7 @@ button.task-star:hover { color: var(--accent-default); }
 .suggest-toggle { margin-left: auto; }
 .suggest-toggle:hover, .close-suggestions:hover { color: var(--text); }
 .suggest-toggle[aria-pressed="true"] { color: var(--accent-default); }
+.detail-pane.suggestions[hidden] { display: none; }
 .suggestions-title { flex: 1; margin: 0; font-size: 17px; }
 .close-suggestions { font-size: 18px; }
 .suggestion-section h3 { margin: 10px 0 6px; font-size: 14px; }

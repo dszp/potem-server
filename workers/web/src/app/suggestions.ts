@@ -40,8 +40,10 @@ export function myDaySuggestions(store: MirrorStore, o: SuggestionOpts): Suggest
   const { today } = o;
   const candidates = store.tasks().filter((t) => {
     if (t.status === "completed") return false;
-    // A task whose list hasn't arrived counts as in a to-do list, as the smart lists do.
-    return t.list_id === null || store.list(t.list_id)?.sync !== "reference";
+    // Only tasks in a known to-do list, as the Apple apps take them (unlike the
+    // smart lists, a task whose list hasn't arrived is left out).
+    const l = t.list_id === null ? undefined : store.list(t.list_id);
+    return l !== undefined && l.sync !== "reference";
   });
 
   const listKey = (t: MirrorTask) => {
