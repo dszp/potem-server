@@ -21,3 +21,9 @@ verifyDepsBeforeRun: error
 # dependency mismatch for verifyDepsBeforeRun. Pinned so CI=true and an
 # interactive shell agree; the hoisted layout doesn't use it.
 enableGlobalVirtualStore: false
+
+# Floors for transitive packages with advisories whose dependents still allow the
+# vulnerable versions. cross-spawn: GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f
+# (Windows argument and command injection), reached through the MCP SDK's ^7.0.5.
+overrides:
+  cross-spawn: ^7.1.2
