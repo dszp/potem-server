@@ -56,11 +56,12 @@ Each relied-on behaviour is cited in a code comment by its line in `node_modules
 | Behaviour | Relied on in | If it changes |
 |---|---|---|
 | `--env=` (empty) selects no environment and adds no name suffix; `CLOUDFLARE_ENV` and `WRANGLER_CI_OVERRIDE_NAME` redirect the Worker; `.env` loads through dotenv-expand, where a truthy process value wins | `checks.ts` | A deploy can silently reach another Worker |
+| `CLOUDFLARE_AUTH_PROFILE` (new in 4.173) picks which stored login wrangler uses; it can't change the Worker or the account, which the rendered config and `CLOUDFLARE_ACCOUNT_ID` pin, and `check` and `deploy` run wrangler with the same environment | `checks.ts` (not refused, like `CLOUDFLARE_API_TOKEN`) | A deploy could use another login's credentials |
 | The argument parser reads `--flag=value` as one value and treats a separate token starting with `-` as a flag | `args.ts` | A passed-through value can become a flag |
 | `deploy --strict` exists and aborts on non-interactive config prompts | `cli.ts` | Config prompts auto-accept off a TTY |
 | `secret put` on a missing Worker creates a draft Worker | `cli.ts` (`secrets` refuses first) | Harmless: `secrets` refuses before wrangler runs |
 | `auth token --json` output shape and token types | `live.ts` `wranglerToken` | Refuses: "could not read the token" |
-| The Cloudflare API calls and shapes wrangler's SDK uses (script settings, domains list, domain changeset, subdomain; error code 10007 for a missing Worker) | `live.ts` | Refuses: "could not verify the live Worker" |
+| The Cloudflare API calls and shapes wrangler and its `cloudflare` SDK dependency use (script settings, domains list, domain changeset, subdomain; error code 10007 for a missing Worker) | `live.ts` | Refuses: "could not verify the live Worker" |
 | Custom domains are replaced (`replace_state=true`) only when the config has custom-domain routes | `cli.ts` `detachedDomains` | A detach goes unannounced |
 | An explicit `workers_dev: false` / `preview_urls: false` is kept (`getSubdomainValues`, `config ?? default`; the default is on when there are no routes), and deploy sends them as `enabled` / `previews_enabled` (`subdomainDeploy`) | `render.ts` (adapter kind, which must never be public; its live check also refuses attached custom domains, from the account's domains list, and cannot see zone routes) | A routeless adapter Worker would go onto workers.dev |
 | `.dev.vars` is parsed by bundled dotenv 16.3.1 | `dev-vars.ts` (self-check) and `scripts/deployment/test/deployment-dev-vars.test.ts` (parser copy) | `dev` refuses to write the secrets file |

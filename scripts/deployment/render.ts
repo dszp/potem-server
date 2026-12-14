@@ -34,10 +34,10 @@ export function renderConfig(example: WranglerConfig, dep: DeploymentFile, opts:
   out.account_id = dep.account_id;
   // An adapter's two are always false (the schema refuses anything else). They
   // are written explicitly because wrangler's default for an absent workers_dev
-  // is on when there are no routes (cli.js:167285-167292, getSubdomainValues),
+  // is on when there are no routes (cli.js:61750-61755, getSubdomainValues),
   // which would put a Worker with no routes on a public workers.dev address;
   // an explicit false is kept (`??` doesn't replace it), and deploy then sends
-  // enabled and previews_enabled as configured (cli.js:167367-167393,
+  // enabled and previews_enabled as configured (cli.js:61806-61819,
   // subdomainDeploy).
   out.workers_dev = dep.workers_dev;
   out.preview_urls = dep.preview_urls;

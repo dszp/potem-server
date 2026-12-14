@@ -128,7 +128,8 @@ describe("writeResolvedDevVars / removeResolvedDevVars", () => {
   });
 
   // Copy of the dotenv 16.3.1 parse that wrangler bundles for .dev.vars
-  // (node_modules/wrangler/wrangler-dist/cli.js, "function parse17", ~line 164071).
+  // (node_modules/wrangler/wrangler-dist/cli.js, `function parse(src)` in
+  // dotenv@16.3.1/node_modules/dotenv/lib/main.js, line 57013; bundled, not a dependency).
   const LINE =
     /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm;
   const wranglerParse = (src: string): Record<string, string> => {
