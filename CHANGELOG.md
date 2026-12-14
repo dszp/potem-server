@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- My Day order no longer runs ahead of the clock. Moving a task to the top put it a minute above
+  the current top, so many moves in a row pushed the top hours into the future, and a task
+  added afterwards (at the current time) landed near the bottom. The top is now the current
+  time, or one second above the current top when that is later, both for moves to the top and
+  for adds to My Day; CommittedOrder is written in whole seconds, as To Do keeps it.
+
 ### Added
 - Web: My Day suggestions. The lightbulb in My Day opens a panel of tasks to add to today, in
   Microsoft To Do's sections and rules, as the Apple apps show them: Yesterday (the last earlier

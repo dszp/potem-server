@@ -12,6 +12,7 @@
 // two neighbors one second apart, or tied, leave no value between them, and a
 // move there silently becomes a tie the tie-breaker then decides. The planner
 // below works in seconds and, when there is no room, re-spaces the neighbors.
+import { log } from "../log";
 import type { ReorderPosition } from "./position";
 import { orderToMs } from "./reorder";
 import { err, ok, type ToolResult } from "./result";
@@ -51,6 +52,42 @@ export function secondsToCommittedOrder(seconds: number): string {
   return new Date(seconds * 1000).toISOString().replace(".000Z", "Z");
 }
 
+// The top of My Day, in seconds: now, or one second above the head when the
+// head is already at or past now. To Do itself puts new My Day tasks at now;
+// a fixed step above the head instead walks the order ahead of the clock with
+// every move to the top (369 moves at a minute each put it hours ahead), and
+// any task then added at now lands below all of them.
+export function myDayTopSeconds(headSeconds: number | null, nowMs: number): number {
+  const nowS = Math.floor(nowMs / 1000);
+  return headSeconds === null ? nowS : Math.max(nowS, headSeconds + 1);
+}
+
+// The order value for adding `taskId` to My Day for `day`: the top, above the
+// day's other incomplete tasks (read from the cache). A failed read falls back
+// to now, which is what To Do writes.
+export async function myDayAddOrder(
+  index: { queryMyDayReorderSet(day: string, timeZone: string, includeDue: boolean): { rows: MyDayOrderRow[] } | Promise<{ rows: MyDayOrderRow[] }> },
+  day: string,
+  timeZone: string,
+  today: string,
+  taskId: string,
+  nowMs: number,
+): Promise<string> {
+  let head: number | null = null;
+  try {
+    const { rows } = await index.queryMyDayReorderSet(day, timeZone, day === today);
+    for (const r of rows) {
+      if (r.task_id === taskId || !isIncompleteRow(r)) continue;
+      const s = toSeconds(r.committed_order);
+      if (s !== null && (head === null || s > head)) head = s;
+    }
+  } catch (e) {
+    log.warn("myday_add_order_read_failed", { day, error: String(e) });
+    head = null;
+  }
+  return secondsToCommittedOrder(myDayTopSeconds(head, nowMs));
+}
+
 // The mover's new value, in seconds, for `slot` among `rows`: the incomplete
 // neighbors with an order, in display order (top first). Between two
 // neighbors it takes the midpoint when one whole second lies strictly between
@@ -62,7 +99,7 @@ export function planMyDayMove(rows: MyDaySlotRow[], slot: MyDaySlot, nowMs: numb
   const n = rows.length;
   const nowS = Math.floor(nowMs / 1000);
   if (slot.kind === "top" || (slot.kind === "at" && slot.index <= 0)) {
-    return { ok: true, seconds: n ? s[0] + MY_DAY_EDGE_GAP_S : nowS, respace: [] };
+    return { ok: true, seconds: myDayTopSeconds(n ? s[0] : null, nowMs), respace: [] };
   }
   if (slot.kind === "bottom" || slot.index >= n) {
     return { ok: true, seconds: n ? s[n - 1] - MY_DAY_EDGE_GAP_S : nowS, respace: [] };

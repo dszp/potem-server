@@ -12,6 +12,7 @@ import { buildNodeEnv } from "../src/hosts/node/env";
 import { SCOPES, storeTokens } from "@potem/core/auth/microsoft";
 import { createMcpServer } from "@potem/core/mcp/server";
 import { registerTools } from "@potem/core/mcp/register-tools";
+import { todayInTimeZone } from "@potem/core/ops/my-day";
 
 const G = "https://graph.microsoft.com/v1.0/me/todo/lists";
 const S = "https://substrate.office.com/todob2/api/v1";
@@ -479,6 +480,28 @@ describe("My Day and manual-order write tools", () => {
     expect(await h.call("remove_from_my_day", { task_id: "T1", list: "L1" })).toMatchSnapshot();
     expect(h.core.getMyDayFields("T1")).toMatchSnapshot();
     expect(h.calls).toMatchSnapshot();
+  });
+
+  it("adds above a My Day head already ahead of the clock, not at now", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const h = await harness({
+      myDay: true,
+      routes: [
+        on("PATCH", `${S}/taskfolders/L1/tasks/T1`, (b) => {
+          const body = b as Record<string, unknown>;
+          sent.push(body);
+          return json({ Id: "T1", Subject: "t", CommittedDay: `${body.CommittedDay}T00:00:00Z`, CommittedOrder: body.CommittedOrder });
+        }),
+      ],
+    });
+    const today = todayInTimeZone("America/New_York");
+    const ahead = new Date(Math.floor(Date.now() / 1000) * 1000 + 3 * 3600_000).toISOString().replace(".000Z", "Z");
+    h.core.upsertTask(task("T1") as never, "L1");
+    h.core.upsertTask(task("T2") as never, "L1");
+    h.core.updateMyDayFields("T2", { committed_day: today, committed_order: ahead });
+    const added = await h.call("add_to_my_day", { task_id: "T1" });
+    expect(added).toMatchObject({ isError: false });
+    expect(sent[0].CommittedOrder).toBe(new Date(Date.parse(ahead) + 1000).toISOString().replace(".000Z", "Z"));
   });
 
   it("refuses My Day writes when the feature is off", async () => {

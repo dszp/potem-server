@@ -353,6 +353,21 @@ describe("standalone mode: the Microsoft machinery is off (node)", () => {
     expect(removed).toMatchObject({ isError: false, result: { ok: true } });
     expect(fetched).toEqual([]);
   });
+
+  it("add_to_my_day puts a task above a My Day head already ahead of the clock", async () => {
+    const { core, call } = await standaloneHarness({ ENABLE_MY_DAY: "false" });
+    const [L, A, B] = ["1", "2", "3"].map((n) => n.padStart(32, "0"));
+    await core.applyStandalone({ op: "list.create", sid: L, name: "Errands" });
+    for (const t of [A, B]) await core.applyStandalone({ op: "task.create", sid: t, list: L, fields: { title: `T ${t}` }, order: new Date().toISOString(), now_ms: Date.now() });
+    expect(await call("add_to_my_day", { list: "Errands", task_id: A })).toMatchObject({ isError: false });
+    const ahead = new Date(Math.floor(Date.now() / 1000) * 1000 + 3 * 3600_000).toISOString();
+    expect(await call("reorder_my_day_task", { list: "Errands", task_id: A, position: "set", committed_order: ahead })).toMatchObject({ isError: false });
+    expect(await call("add_to_my_day", { list: "Errands", task_id: B })).toMatchObject({ isError: false });
+    expect(Date.parse(core.getMyDayFields(B)!.committed_order!)).toBe(Date.parse(ahead) + 1000);
+    // Re-adding the task at the top measures from the others, not from itself.
+    expect(await call("add_to_my_day", { list: "Errands", task_id: B })).toMatchObject({ isError: false });
+    expect(Date.parse(core.getMyDayFields(B)!.committed_order!)).toBe(Date.parse(ahead) + 1000);
+  });
 });
 
 describe("standalone mode: startup (node)", () => {
