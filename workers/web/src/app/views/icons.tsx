@@ -152,6 +152,11 @@ export const SearchIcon = (p: P) => (
   </Svg>
 );
 
+export const LightbulbIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M9 17.5h6M10 20.5h4M12 3a6 6 0 0 0-3.6 10.8c.7.6 1.1 1.4 1.1 2.2v1.5h5V16c0-.8.4-1.6 1.1-2.2A6 6 0 0 0 12 3z" />
+  </Svg>
+);
 export const XIcon = (p: P) => (
   <Svg {...p}>
     <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />

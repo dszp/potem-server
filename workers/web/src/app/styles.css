@@ -254,6 +254,8 @@ button { font: inherit; color: inherit; }
   .side-count { font-size: 15px; }
   .pane-header { flex-wrap: wrap; }
   .list-pane .list-title { flex-basis: 100%; font-size: 30px; padding: 0 4px; }
+  /* The lightbulb stays on the Back row; the title wraps below both. */
+  .list-pane .list-title { order: 1; }
 }
 
 /* ------------------------------------------------------------ sidebar */
@@ -606,6 +608,29 @@ button { font: inherit; color: inherit; }
 .task-card .icon-button { position: relative; z-index: 1; }
 button.task-circle:hover { color: var(--accent-default); }
 button.task-star:hover { color: var(--accent-default); }
+
+/* ------------------------------------------------------------ My Day suggestions */
+
+.suggest-toggle, .close-suggestions { color: var(--text-2); font-size: 20px; padding: 6px; border-radius: 6px; }
+.suggest-toggle { margin-left: auto; }
+.suggest-toggle:hover, .close-suggestions:hover { color: var(--text); }
+.suggest-toggle[aria-pressed="true"] { color: var(--accent-default); }
+.suggestions-title { flex: 1; margin: 0; font-size: 17px; }
+.close-suggestions { font-size: 18px; }
+.suggestion-section h3 { margin: 10px 0 6px; font-size: 14px; }
+.suggestion-section ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.task-card.suggestion { align-items: center; }
+.task-card.suggestion .task-link { flex: 1; min-width: 0; color: inherit; text-decoration: none; }
+.add-to-my-day { color: var(--accent-default); font-size: 18px; }
+.suggestion-paging { display: flex; gap: 14px; margin: 6px 4px 0; font-size: 14px; }
+.suggestions-empty { text-align: center; color: var(--text-2); padding: 32px 12px 8px; }
+.suggestions-empty .icon { font-size: 32px; }
+.suggestions-empty p { margin: 6px 0; }
+.suggestion-settings { margin-top: 12px; font-size: 14px; }
+.suggestion-settings fieldset { margin: 8px 0 0; border: 1px solid var(--separator); border-radius: 8px; display: grid; gap: 6px; padding: 8px 12px 10px; }
+.suggestion-settings legend { color: var(--text-2); padding: 0 4px; }
+.suggestion-settings label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.suggestion-settings input { width: 5em; }
 
 /* The "Add a task" box under a list, and the "Next step" box in a task. */
 .add-task {

@@ -20,7 +20,7 @@ import { useStoreKey } from "../use-store.ts";
 import { AddTask } from "./AddTask.tsx";
 import { CompletedSummary, SectionHeading } from "./CompletedGroups.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
-import { BackIcon } from "./icons.tsx";
+import { BackIcon, LightbulbIcon } from "./icons.tsx";
 import { SMART_NAMES } from "./Sidebar.tsx";
 import { DragGhost, DragHandle, useSortableRow } from "./Sortable.tsx";
 import { type RowOptions, TaskCard, TaskRow } from "./TaskRow.tsx";
@@ -113,6 +113,7 @@ export function TaskList({
   edits,
   notices,
   myDay,
+  suggestions,
   onBack,
 }: {
   store: MirrorStore;
@@ -124,6 +125,8 @@ export function TaskList({
   notices: Pick<Notices, "add">;
   /** Whether the server has My Day on (capabilities.my_day). */
   myDay: boolean;
+  /** My Day's lightbulb: whether the suggestions are shown, and the toggle. Absent elsewhere. */
+  suggestions?: { open: boolean; onToggle: () => void };
   onBack: () => void;
 }) {
   const tasksV = useStoreKey(store, "tasks");
@@ -294,6 +297,18 @@ export function TaskList({
           <BackIcon /> Lists
         </button>
         <h1 className={`list-title${accent ? ` accent-${accent}` : ""}`}>{title}</h1>
+        {suggestions && (
+          <button
+            type="button"
+            className="icon-button suggest-toggle"
+            aria-pressed={suggestions.open}
+            aria-label="Suggestions"
+            title="Suggestions"
+            onClick={suggestions.onToggle}
+          >
+            <LightbulbIcon />
+          </button>
+        )}
       </header>
       {completedCount !== null && completedCount > 0 && <CompletedSummary count={completedCount} />}
       <div className="task-scroll" ref={scroller} tabIndex={-1}>

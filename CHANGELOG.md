@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Web: My Day suggestions. The lightbulb in My Day opens a panel of tasks to add to today, in
+  Microsoft To Do's sections and rules, as the Apple apps show them: Yesterday (the last earlier
+  My Day, which only moves forward), Later (due today or tomorrow), Earlier (overdue) and
+  Recently added. Each row has a "+" to add it to My Day. Each section starts with To Do's count
+  (all, 7, 7, 5), then Show More, Show All and Show Fewer; the starting counts can be changed in
+  the panel's settings and are kept per device.
 - Adapter problems in the main window: an adapter reports a short `problem` code with its
   state (`PUT /adapter/self`), `/sync/info` and `GET /adapters` list it (migration v22), and
   the web app shows a bar across the window linking to the adapter's settings. The Ninety

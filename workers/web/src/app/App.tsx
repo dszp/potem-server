@@ -24,6 +24,7 @@ import { AppearanceSelect, type Appearance } from "./views/AppearanceSelect.tsx"
 import { AdapterLinks, AdapterSettings, useAdapters } from "./views/AdapterSettings.tsx";
 import { ProblemBar } from "./views/ProblemBar.tsx";
 import { Sidebar, afterListDelete, openTaskListId } from "./views/Sidebar.tsx";
+import { Suggestions } from "./views/Suggestions.tsx";
 import { TaskDetail } from "./views/TaskDetail.tsx";
 import { TaskList } from "./views/TaskList.tsx";
 import type { Host } from "./host.ts";
@@ -285,7 +286,12 @@ function Ready() {
     [smart, listId],
   );
   const task = route.view === "adapter" ? null : (route.task ?? null);
-  const pane = task !== null ? "detail" : sidebarShown ? "sidebar" : "list";
+  // My Day's suggestions take the detail pane while no task is open there;
+  // opening one of them shows its task, and closing that brings them back.
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const myDayShown = route.view === "smart" && route.list === "my_day" && myDay;
+  const suggesting = myDayShown && suggestOpen && task === null;
+  const pane = task !== null || suggesting ? "detail" : sidebarShown ? "sidebar" : "list";
 
   const [signingOut, setSigningOut] = useState(false);
   const signOut = () => {
@@ -348,7 +354,7 @@ function Ready() {
   };
 
   return (
-    <div className="app" data-pane={pane} data-detail={task !== null ? "open" : "closed"}>
+    <div className="app" data-pane={pane} data-detail={task !== null || suggesting ? "open" : "closed"}>
       <ProblemBar store={store} current={route.view === "adapter" ? route.id : null} />
       <Sidebar
         store={store}
@@ -405,6 +411,7 @@ function Ready() {
           edits={editing.edits}
           notices={editing.notices}
           myDay={myDay}
+          suggestions={myDayShown ? { open: suggestOpen, onToggle: () => setSuggestOpen((o) => !o) } : undefined}
           onBack={() => setSidebarShown(true)}
         />
       ) : (
@@ -456,6 +463,17 @@ function Ready() {
             onDeleted={closeTask}
           />
         ))}
+      {suggesting && (
+        <Suggestions
+          store={store}
+          today={today}
+          timeZone={timeZone}
+          loader={loader}
+          prefs={host.prefs}
+          edits={editing.edits}
+          onClose={() => setSuggestOpen(false)}
+        />
+      )}
       {preview !== null && (
         <ImagePreview
           key={preview.href}
