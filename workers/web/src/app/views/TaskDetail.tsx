@@ -82,6 +82,7 @@ export function TaskDetail({
   today,
   timeZone,
   onBack,
+  backTo,
   attachmentUrl,
   onOpenAttachment,
   onPreviewAttachment,
@@ -99,6 +100,12 @@ export function TaskDetail({
   today: string;
   timeZone: string;
   onBack: () => void;
+  /**
+   * Where Back leads when that isn't just the list (My Day's suggestions): its
+   * name labels the button, which then shows at every width, not only on a
+   * narrow screen.
+   */
+  backTo?: string;
   /** The URL a file's link points to. */
   attachmentUrl: (id: string) => string;
   onOpenAttachment: (id: string, name: string) => void;
@@ -149,8 +156,8 @@ export function TaskDetail({
 
   const header = (
     <header className="pane-header detail-header">
-      <button type="button" className="back" onClick={onBack}>
-        <BackIcon /> Back
+      <button type="button" className={backTo === undefined ? "back" : "back always"} onClick={onBack}>
+        <BackIcon /> {backTo ?? "Back"}
       </button>
     </header>
   );

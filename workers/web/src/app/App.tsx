@@ -295,6 +295,13 @@ function Ready() {
     if (!myDayShown) setSuggestOpen(false);
   }, [myDayShown]);
   const suggesting = myDayShown && suggestOpen && task === null;
+  // The lightbulb shows the suggestions (closing an open task, which they then
+  // replace) or, when they are showing, hides them.
+  const toggleSuggestions = () => {
+    if (suggesting) return setSuggestOpen(false);
+    setSuggestOpen(true);
+    if (task !== null) replaceRoute({ view: "smart", list: "my_day" });
+  };
   const pane = task !== null || suggesting ? "detail" : sidebarShown ? "sidebar" : "list";
 
   const [signingOut, setSigningOut] = useState(false);
@@ -415,7 +422,7 @@ function Ready() {
           edits={editing.edits}
           notices={editing.notices}
           myDay={myDay}
-          suggestions={myDayShown ? { open: suggestOpen, onToggle: () => setSuggestOpen((o) => !o) } : undefined}
+          suggestions={myDayShown ? { open: suggesting, onToggle: toggleSuggestions } : undefined}
           onBack={() => setSidebarShown(true)}
         />
       ) : (
@@ -456,6 +463,7 @@ function Ready() {
             today={today}
             timeZone={timeZone}
             onBack={closeTask}
+            backTo={myDayShown && suggestOpen ? "Suggestions" : undefined}
             attachmentUrl={transport.attachmentUrl}
             onOpenAttachment={onOpenAttachment}
             onPreviewAttachment={onPreviewAttachment}
