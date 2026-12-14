@@ -18,8 +18,8 @@
   // from the directory it is started in, which the deployment tool sets to the
   // repository root: with no build.cwd the command runs in the process's working
   // directory (node_modules/wrangler/wrangler-dist/cli.js: runCustomBuild passes
-  // build.cwd to runCommand at line 192705, which hands it to the spawn at line
-  // 192643 unchanged; the config's build.cwd is read at line 214702 with no
+  // build.cwd to runCommand at line 79483, which hands it to the spawn at line
+  // 79441 unchanged; the config's build.cwd is read at line 10767-10771 with no
   // default). Do not set "cwd" here.
   "assets": {
     "directory": "dist",

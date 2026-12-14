@@ -4,7 +4,8 @@
 // the wrong account can never read as "nothing there, go ahead".
 //
 // Endpoint shapes come from wrangler's own bundle (node_modules/wrangler/
-// wrangler-dist/cli.js, wrangler 4.158), the authority for what the API returns.
+// wrangler-dist/cli.js, wrangler 4.173.1) and, for the domains list, the
+// cloudflare SDK it depends on; those are the authority for what the API returns.
 // Every response is { success, errors, result }.
 import { DeploymentRefusal, type DeploymentFile } from "./schema.ts";
 import { normalizeHost, ownFile, WRANGLER_NO_ENV, wranglerEnv } from "./checks.ts";
@@ -59,7 +60,7 @@ export function createCloudflareApi(token: string, fetchImpl: typeof fetch = fet
       throw new CloudflareApiError("request failed");
     }
     if (tolerate404 && res.status === 404) {
-      // Wrangler's isWorkerNotFoundError (cli.js:165489-165497) keys on the API error
+      // Wrangler's isWorkerNotFoundError (cli.js:60562-60564) keys on the API error
       // code 10007, not the status. 10090 there is the legacy-environment code, which
       // the services/environments endpoints raise, not this scripts endpoint. Any
       // other 404 (another code, an empty or non-JSON body) is not a definite not-found.
@@ -94,9 +95,9 @@ export function createCloudflareApi(token: string, fetchImpl: typeof fetch = fet
   };
 
   return {
-    // cli.js:118674, the SDK's scripts settings GET: result.bindings[] with
+    // cli.js:68783-68784, wrangler's scripts settings GET: result.bindings[] with
     // { type: "kv_namespace", name, namespace_id } (the same fields wrangler reads
-    // at cli.js:32640 and 176017). The only call where a 404 with API error code 10007 means "no such Worker".
+    // at cli.js:14505-14508, 67911-67912 and 105879). The only call where a 404 with API error code 10007 means "no such Worker".
     async getWorkerKv(account, worker) {
       const { status, result } = await call(scriptUrl(account, worker, "/settings"), { method: "GET" }, true);
       if (status === 404) return { found: false };
@@ -110,9 +111,12 @@ export function createCloudflareApi(token: string, fetchImpl: typeof fetch = fet
       return { found: true, kv };
     },
 
-    // cli.js:117796, the SDK's account-wide domains list (single page): each entry
-    // has hostname and service (the Worker name), as wrangler reads them at
-    // cli.js:166230 (`domain3.hostname`, `domain3.service`).
+    // The account-wide domains list (single page), from the cloudflare SDK (5.2.0)
+    // wrangler depends on: node_modules/cloudflare/resources/workers/domains.js:41
+    // (DomainsSinglePage), each entry with hostname and service (the Worker name,
+    // domains.d.ts:73 and :77). Wrangler's own code reads domains per record
+    // (/workers/domains/records, cli.js:61044 and 61708). `check` exercises this
+    // call against the live API.
     async listCustomDomains(account) {
       const { result } = await call(accountUrl(account, "/workers/domains"), { method: "GET" });
       if (!Array.isArray(result)) return malformed("domains");
@@ -123,10 +127,10 @@ export function createCloudflareApi(token: string, fetchImpl: typeof fetch = fet
       });
     },
 
-    // cli.js:166145-166170 (publishCustomDomains): POST <script>/domains/changeset
+    // cli.js:61011-61031 (publishCustomDomains): POST <script>/domains/changeset
     // ?replace_state=true with an array of origins ({ hostname, zone_id?, ... });
     // result is { added, removed, updated, conflicting }, each a list of objects
-    // with `hostname` (cli.js:166231). This only computes a diff; it writes nothing.
+    // with `hostname` (cli.js:61068, 61076). This only computes a diff; it writes nothing.
     async domainChangeset(account, worker, wanted) {
       const { result } = await call(scriptUrl(account, worker, "/domains/changeset?replace_state=true"), {
         method: "POST",
@@ -140,8 +144,9 @@ export function createCloudflareApi(token: string, fetchImpl: typeof fetch = fet
       };
     },
 
-    // cli.js:118895, the SDK's per-script subdomain GET (wrangler's deploy reads
-    // the same flags at cli.js:166664-166676): result is { enabled, previews_enabled }.
+    // cli.js:61291, the per-script subdomain GET (wrangler's deploy reads the same
+    // flags from /workers/workers/<name> at cli.js:61285-61296, falling back to this
+    // endpoint on a first deploy): result is { enabled, previews_enabled }.
     async getSubdomain(account, worker) {
       const { result } = await call(scriptUrl(account, worker, "/subdomain"), { method: "GET" });
       if (!isObject(result) || typeof result.enabled !== "boolean" || typeof result.previews_enabled !== "boolean") {
@@ -319,7 +324,7 @@ export async function checkDomainChangeset(api: CloudflareApi, dep: DeploymentFi
 }
 
 // `wrangler auth token --json` prints { type: "api_token" | "oauth", token } or
-// { type: "api_key", key, email } (cli.js:353070-353115). Wrangler also prints
+// { type: "api_key", key, email } (cli.js:207595-207642). Wrangler also prints
 // warnings and sometimes other noise around it, so the JSON object is located in
 // stdout instead of parsing all of it. The token stays in this process: the
 // only consumer is the Authorization header in createCloudflareApi.

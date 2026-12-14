@@ -194,7 +194,7 @@ async function check(ctx: Ctx): Promise<number> {
 }
 
 // Wrangler sends the custom-domain changeset with replace_state=true only when the
-// config has custom-domain routes (cli.js 166957 in wrangler 4.158); with none it
+// config has custom-domain routes (cli.js 61488 gates the call, 61028 sends replace_state=true, in wrangler 4.173.1); with none it
 // leaves attached domains alone, so `removed` detaches something only then.
 const detachedDomains = (dep: DeploymentFile, removed: string[]): string[] =>
   dep.custom_domains.length > 0 ? removed : [];
