@@ -5,7 +5,7 @@
 import type { SubstrateTask } from "../../graph/substrate-client";
 import type { OpsContext } from "../context";
 import { myDayDate, todayInTimeZone, type MyDayResult } from "../my-day";
-import { findMyDayRowById, isIncompleteRow, myDaySlot, planMyDayMove, secondsToCommittedOrder } from "../my-day-order";
+import { findMyDayRowById, isIncompleteRow, myDayAddOrder, myDaySlot, planMyDayMove, secondsToCommittedOrder } from "../my-day-order";
 import type { ReorderPosition } from "../position";
 import { orderToMs } from "../reorder";
 import { err, ok, type ToolResult } from "../result";
@@ -23,7 +23,8 @@ async function storedTask(ctx: OpsContext, task_id: string): Promise<SubstrateTa
 }
 
 // On My Day for `date` (default today), at the top: CommittedOrder is now in
-// whole seconds, above every existing value. PostponedDay is cleared.
+// whole seconds, or one second above the day's highest when that is already
+// ahead of the clock (myDayAddOrder). PostponedDay is cleared.
 export function addToMyDay(
   ctx: OpsContext,
   input: { list_id: string; task_id: string; date?: string },
@@ -38,7 +39,7 @@ export function addToMyDay(
       task: task_id,
       committed_day: day.value,
       postponed_day: null,
-      committed_order: secondsToCommittedOrder(Math.floor(Date.now() / 1000)),
+      committed_order: await myDayAddOrder(ctx.index, day.value, ctx.env.TIMEZONE, todayInTimeZone(ctx.env.TIMEZONE), task_id, Date.now()),
     });
     if (!r.ok) return err("task_not_found", { list_id, task_id });
     return ok({ list_id, task_id, day: day.value, task: await storedTask(ctx, task_id) });

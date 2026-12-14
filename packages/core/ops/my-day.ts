@@ -1,6 +1,6 @@
 import type { SubstrateClient, SubstrateTask } from "../graph/substrate-client";
 import { bestEffort, type OpsContext } from "./context";
-import { findMyDayRowById, isIncompleteRow, myDaySlot, planMyDayMove, secondsToCommittedOrder } from "./my-day-order";
+import { findMyDayRowById, isIncompleteRow, myDayAddOrder, myDaySlot, planMyDayMove, secondsToCommittedOrder } from "./my-day-order";
 import type { ReorderPosition } from "./position";
 import { orderToMs } from "./reorder";
 import { err, ok, type ToolResult } from "./result";
@@ -38,8 +38,9 @@ export function committedDatePart(committed: string | null | undefined): string 
 export type MyDayResult = { list_id: string; task_id: string; day: string; task: SubstrateTask };
 
 // Puts the task on My Day for `date` (default today) at the TOP of My Day:
-// CommittedOrder = now, which is above every existing value, so re-adding a
-// task also bumps it to the top. Clears PostponedDay, which would otherwise
+// CommittedOrder = now, or one second above the day's highest when that is
+// already ahead of the clock (myDayAddOrder), so re-adding a task also bumps it
+// to the top. Clears PostponedDay, which would otherwise
 // hide the task for that day (what the official client does).
 export function addToMyDay(
   ctx: OpsContext,
@@ -50,7 +51,7 @@ export function addToMyDay(
   return ctx.writes.run(async () => {
     const day = myDayDate(ctx, input.date);
     if (!day.ok) return day;
-    const committedOrder = new Date().toISOString();
+    const committedOrder = await myDayAddOrder(ctx.index, day.value, ctx.env.TIMEZONE, todayInTimeZone(ctx.env.TIMEZONE), task_id, Date.now());
     const sub = await ctx.substrate();
     const task = await sub.patchTask(list_id, task_id, {
       CommittedDay: day.value,

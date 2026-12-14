@@ -5,6 +5,7 @@ import {
   secondsToCommittedOrder,
   MY_DAY_RESPACE_MAX,
   findMyDayRowById,
+  myDayTopSeconds,
 } from "@potem/core/ops/my-day-order";
 
 // The reorder neighbor helpers operate on cache rows (TaskRow) returned by
@@ -35,11 +36,32 @@ const at = (task_id: string, second: number) => ({ task_id, list_id: "L", commit
 describe("planMyDayMove", () => {
   const now = Date.parse("2026-05-27T12:00:00Z");
 
-  it("puts top and bottom a minute past the edge, and at now in an empty day", () => {
+  it("puts top at now, bottom a minute below the edge, and at now in an empty day", () => {
     const rows = [at("a", 50), at("b", 10)];
-    expect(planMyDayMove(rows, { kind: "top" }, now)).toEqual({ ok: true, seconds: base + 110, respace: [] });
+    expect(planMyDayMove(rows, { kind: "top" }, now)).toEqual({ ok: true, seconds: now / 1000, respace: [] });
     expect(planMyDayMove(rows, { kind: "bottom" }, now)).toEqual({ ok: true, seconds: base - 50, respace: [] });
     expect(planMyDayMove([], { kind: "at", index: 0 }, now)).toEqual({ ok: true, seconds: now / 1000, respace: [] });
+  });
+
+  it("puts top one second above a head already at or past now, so repeated moves don't run ahead of the clock", () => {
+    const nowS = now / 1000;
+    const ahead = [{ task_id: "a", list_id: "L", committed_order: secondsToCommittedOrder(nowS + 3 * 3600) }, at("b", 10)];
+    expect(planMyDayMove(ahead, { kind: "top" }, now)).toEqual({ ok: true, seconds: nowS + 3 * 3600 + 1, respace: [] });
+    const tied = [{ task_id: "a", list_id: "L", committed_order: secondsToCommittedOrder(nowS) }];
+    expect(planMyDayMove(tied, { kind: "top" }, now)).toEqual({ ok: true, seconds: nowS + 1, respace: [] });
+    let head = nowS - 600;
+    for (let i = 0; i < 369; i++) {
+      const plan = planMyDayMove([{ task_id: "a", list_id: "L", committed_order: secondsToCommittedOrder(head) }], { kind: "top" }, now);
+      if (!plan.ok) throw new Error("no plan");
+      head = plan.seconds;
+    }
+    expect(head - nowS).toBeLessThanOrEqual(369);
+  });
+
+  it("myDayTopSeconds: now, or one second above a later head", () => {
+    expect(myDayTopSeconds(null, now)).toBe(now / 1000);
+    expect(myDayTopSeconds(now / 1000 - 5, now)).toBe(now / 1000);
+    expect(myDayTopSeconds(now / 1000 + 5, now)).toBe(now / 1000 + 6);
   });
 
   it("truncates sub-second neighbors to seconds before taking the midpoint", () => {
