@@ -92,6 +92,9 @@ export interface SavedSync {
 
 /** The storage meta name the last /sync/info read is saved under. */
 export const INFO_META = "info";
+/** My Day suggestions: the day Yesterday last came from (suggestions.ts), kept per account like the rest of meta. */
+export const CATCH_UP_META = "suggest_catch_up_day";
+const BARE_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 export interface Loader {
   /**
@@ -127,6 +130,10 @@ export interface Loader {
   info(): ServerInfo | null;
   /** Today in the server's zone, as YYYY-MM-DD. */
   today(now?: Date): string;
+  /** The day My Day's Yesterday suggestions last came from (meta CATCH_UP_META); null when none or unreadable. */
+  catchUpDay(): Promise<string | null>;
+  /** Remembers that day when it is later than the stored one, so the section only moves forward. */
+  rememberCatchUpDay(day: string): Promise<void>;
 }
 
 /** Whether My Day can be edited: on unless /sync/info says capabilities.my_day is false. */
@@ -312,8 +319,22 @@ export function createLoader(
     });
   }
 
+  async function catchUpDay(): Promise<string | null> {
+    const v = await storage.meta(CATCH_UP_META).catch(() => null);
+    return v !== null && BARE_DAY.test(v) ? v : null;
+  }
+
   return {
     refreshInfo,
+    catchUpDay,
+    async rememberCatchUpDay(day) {
+      if (!BARE_DAY.test(day)) return;
+      const stored = await catchUpDay();
+      if (stored !== null && stored >= day) return;
+      await storage.setMeta(CATCH_UP_META, day).catch((e: unknown) => {
+        if (!session.signedOut) console.warn("could not save the suggestions day", e);
+      });
+    },
     load() {
       const run = (async () => {
         info = await readInfo().catch((e: unknown) => {

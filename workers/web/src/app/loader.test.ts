@@ -231,6 +231,19 @@ describe("createLoader", () => {
     expect(JSON.parse((await storage.meta("info"))!)).toEqual({ serverId: "s", timezone: "America/New_York", capabilities, adapters: [] });
   });
 
+  it("remembers My Day's Yesterday day in storage meta, only ever moving it forward", async () => {
+    const { fn } = server();
+    const storage = memoryStorage();
+    const loader = createLoader(fn, new MirrorStore(), LIVE, storage);
+    expect(await loader.catchUpDay()).toBeNull();
+    await loader.rememberCatchUpDay("2026-12-12");
+    await loader.rememberCatchUpDay("2026-12-10");
+    expect(await loader.catchUpDay()).toBe("2026-12-12");
+    expect(await storage.meta("suggest_catch_up_day")).toBe("2026-12-12");
+    await storage.setMeta("suggest_catch_up_day", "garbage");
+    expect(await loader.catchUpDay()).toBeNull();
+  });
+
   it("discardSaved() empties the mirror and makes the next load a full sync", async () => {
     const { fn, paths } = server();
     const store = new MirrorStore();
