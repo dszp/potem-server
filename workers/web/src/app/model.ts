@@ -833,7 +833,9 @@ function readTask(entry: unknown): MirrorTask | null {
   ) {
     return null;
   }
-  return { ...(d as unknown as FeedTask), id: entry.id };
+  const task = d as unknown as FeedTask;
+  // A server from before the feed carried `source` omits it; the views read null.
+  return { ...task, id: entry.id, source: task.source ?? null };
 }
 
 /** The tasks of a GET /search response, or null when it isn't a results list. */

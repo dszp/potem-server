@@ -54,6 +54,14 @@ const list = (id: string, over: Partial<FeedList> = {}): FeedChange => ({
 const del = (kind: "task" | "list", id: string): FeedChange => ({ kind, id, seq: ++seq, deleted: true });
 
 describe("MirrorStore", () => {
+  it("reads a task row without source (saved before the field existed) as source null", () => {
+    const s = new MirrorStore();
+    const { source: _, ...old } = taskData();
+    s.applyPage([{ kind: "task", id: "t1", seq: 1, deleted: false, data: old as FeedTask, field_clock: {} }]);
+    expect(s.task("t1")?.source).toBeNull();
+    expect(s.baseTask("t1")?.source).toBeNull();
+  });
+
   it("replaces an entity with the newest data", () => {
     const s = new MirrorStore();
     s.applyPage([task("t1", { title: "A" })]);
