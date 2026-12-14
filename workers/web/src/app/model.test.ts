@@ -403,6 +403,12 @@ describe("parseSearchResponse / parseTaskResponse", () => {
     expect(hits.map((t) => [t.id, t.title])).toEqual([["a", "a"], ["b", "b"]]);
   });
 
+  it("reads a task without source as source null", () => {
+    const { source: _, ...old } = taskData({ title: "a" });
+    expect(parseTaskResponse({ kind: "task", id: "a", data: old, field_clock: {} })?.source).toBeNull();
+    expect(parseSearchResponse({ results: [{ kind: "task", id: "a", data: old, field_clock: {} }] })![0]!.source).toBeNull();
+  });
+
   it("drops entries that aren't tasks the page can render", () => {
     const hits = parseSearchResponse({
       results: [

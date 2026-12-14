@@ -87,7 +87,8 @@ export class MirrorStore {
     for (const c of changes) {
       switch (c.kind) {
         case "task":
-          if (c.deleted ? this.#tasks.delete(c.id) : (this.#tasks.set(c.id, { id: c.id, ...c.data }), true)) {
+          // A row saved before the feed carried `source` has no such key; the views read null.
+          if (c.deleted ? this.#tasks.delete(c.id) : (this.#tasks.set(c.id, { id: c.id, ...c.data, source: c.data.source ?? null }), true)) {
             this.#baseArr = this.#taskArr = this.#childIndex = null;
             taskSids.add(c.id);
             dirty.add("tasks").add(MirrorStore.#k({ task: c.id }));
